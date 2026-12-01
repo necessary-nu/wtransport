@@ -39,8 +39,8 @@ impl<'a> Capsule<'a> {
 
         let mut payload = frame.payload();
         let kind = CapsuleKind::parse(payload.get_varint()?)?;
-        let payload_length = payload.get_varint()?;
-        let payload = payload.get_bytes(payload_length.into_inner() as usize)?;
+        let payload_length = usize::try_from(payload.get_varint()?.into_inner()).ok()?;
+        let payload = payload.get_bytes(payload_length)?;
 
         Some(Self { kind, payload })
     }
@@ -72,6 +72,7 @@ mod close_wt_session;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bytes::BytesWriter;
 
     #[test]
     fn capsule_close_wt_session() {
@@ -81,5 +82,19 @@ mod tests {
             capsules::CloseWebTransportSession::with_capsule(&capsule).expect("Should parse");
         assert_eq!(close.error_code(), VarInt::from_u32(0));
         assert_eq!(close.reason(), "");
+    }
+
+    #[test]
+    fn capsule_length_beyond_u32() {
+        // Truncated to 32 bits the length is 4, which the payload that follows satisfies.
+        let mut data = Vec::new();
+        data.put_varint(capsule_types::CAPSULE_TYPE_CLOSE_WEBTRANSPORT_SESSION)
+            .unwrap();
+        data.put_varint(VarInt::try_from((1u64 << 32) + 4).unwrap())
+            .unwrap();
+        data.put_bytes(&[0; 4]).unwrap();
+
+        let frame = Frame::new_data(data.into());
+        assert!(Capsule::with_frame(&frame).is_none());
     }
 }

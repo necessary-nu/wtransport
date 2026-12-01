@@ -210,15 +210,17 @@ impl<'a> Frame<'a> {
             Ok(Some(Self::new_webtransport(session_id)))
         } else {
             let payload_len = match bytes_reader.get_varint() {
-                Some(payload_len) => payload_len.into_inner() as usize,
+                Some(payload_len) => payload_len.into_inner(),
                 None => return Ok(None),
             };
 
-            if payload_len > Self::MAX_PARSE_PAYLOAD_ALLOWED {
+            // Compared before narrowing, which on a 32-bit target would truncate a large
+            // length to a small one that passes the limit.
+            if payload_len > Self::MAX_PARSE_PAYLOAD_ALLOWED as u64 {
                 return Err(ParseError::PayloadTooBig);
             }
 
-            let Some(payload) = bytes_reader.get_bytes(payload_len) else {
+            let Some(payload) = bytes_reader.get_bytes(payload_len as usize) else {
                 return Ok(None);
             };
 
@@ -849,6 +851,26 @@ mod tests {
             ))
             .unwrap();
 
+        assert!(matches!(
+            Frame::read_from_buffer(&mut BufferReader::new(&buffer)),
+            Err(ParseError::PayloadTooBig)
+        ));
+    }
+
+    #[test]
+    fn payload_too_big_beyond_u32() {
+        // Truncated to 32 bits the length is 4, which the payload that follows satisfies.
+        let mut buffer = Vec::new();
+        buffer.put_varint(FrameKind::Data.id()).unwrap();
+        buffer
+            .put_varint(VarInt::try_from((1u64 << 32) + 4).unwrap())
+            .unwrap();
+        buffer.put_bytes(b"next").unwrap();
+
+        assert!(matches!(
+            Frame::read(&mut buffer.as_slice()),
+            Err(ParseError::PayloadTooBig)
+        ));
         assert!(matches!(
             Frame::read_from_buffer(&mut BufferReader::new(&buffer)),
             Err(ParseError::PayloadTooBig)

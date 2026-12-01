@@ -3,6 +3,7 @@ use crate::driver::DriverError;
 use crate::VarInt;
 use std::borrow::Cow;
 use std::fmt::Display;
+use std::fmt::Write;
 use std::net::SocketAddr;
 use wtransport_proto::error::ErrorCode;
 
@@ -250,7 +251,7 @@ impl Display for ApplicationClose {
         if self.reason.is_empty() {
             self.code.fmt(f)?;
         } else {
-            f.write_str(&String::from_utf8_lossy(&self.reason))?;
+            write_peer_reason(f, &self.reason)?;
             f.write_str(" (code ")?;
             self.code.fmt(f)?;
             f.write_str(")")?;
@@ -282,8 +283,40 @@ pub struct ConnectionClose(quinn::ConnectionClose);
 
 impl Display for ConnectionClose {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+        self.0.error_code.fmt(f)?;
+        if !self.0.reason.is_empty() {
+            f.write_str(": ")?;
+            write_peer_reason(f, &self.0.reason)?;
+        }
+        Ok(())
     }
+}
+
+/// Writes a close reason chosen by the peer, escaping every character that could change how
+/// the text around it reads once it is in a log or on a terminal: control characters, such as
+/// newlines and the escape that starts a terminal escape sequence, line and paragraph
+/// separators, and bidirectional formatting characters.
+fn write_peer_reason(f: &mut std::fmt::Formatter<'_>, reason: &[u8]) -> std::fmt::Result {
+    for c in String::from_utf8_lossy(reason).chars() {
+        let disruptive = c.is_control()
+            || matches!(
+                c,
+                '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{061c}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            );
+
+        if disruptive {
+            write!(f, "{}", c.escape_default())?;
+        } else {
+            f.write_char(c)?;
+        }
+    }
+    Ok(())
 }
 
 /// A struct representing an error in the HTTP3 layer.
@@ -355,3 +388,43 @@ impl Display for QuicProtoError {
 #[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
 #[error("cannot derive keying material as requested output length is too large")]
 pub struct ExportKeyingMaterialError;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+
+    const DISRUPTIVE_REASON: &[u8] =
+        b"bye\r\n\x1b[2Jfake log line\xc2\x9b\xe2\x80\xae\xe2\x80\xa8!";
+    const ESCAPED_REASON: &str = r"bye\r\n\u{1b}[2Jfake log line\u{9b}\u{202e}\u{2028}!";
+
+    #[test]
+    fn application_close_escapes_reason() {
+        let close = ApplicationClose::new(VarInt::from_u32(7), DISRUPTIVE_REASON.into());
+        let rendered = close.to_string();
+
+        assert_eq!(rendered, format!("{ESCAPED_REASON} (code 7)"));
+        assert!(!rendered.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn connection_close_escapes_reason() {
+        let close = ConnectionClose(quinn::ConnectionClose {
+            error_code: quinn::TransportErrorCode::APPLICATION_ERROR,
+            frame_type: None,
+            reason: Bytes::from_static(DISRUPTIVE_REASON),
+        });
+        let rendered = close.to_string();
+
+        assert!(rendered.ends_with(&format!(": {ESCAPED_REASON}")));
+        assert!(!rendered.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn printable_reason_is_unchanged() {
+        let reason = "don't \"panic\" \\ café, cafe\u{301}, 日本";
+        let close = ApplicationClose::new(VarInt::from_u32(7), reason.as_bytes().into());
+
+        assert_eq!(close.to_string(), format!("{reason} (code 7)"));
+    }
+}

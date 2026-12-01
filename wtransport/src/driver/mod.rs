@@ -807,9 +807,11 @@ mod tests {
             server_connection.send_datagram(b"datagram"),
             Err(SendDatagramError::Disabled)
         );
+        assert!(server_connection.max_datagram_size().is_some());
         assert_eq!(
             client_connection.send_datagram(b"datagram"),
             Err(SendDatagramError::UnsupportedByPeer)
         );
+        assert_eq!(client_connection.max_datagram_size(), None);
     }
 }

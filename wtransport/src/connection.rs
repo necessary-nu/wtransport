@@ -371,8 +371,13 @@ impl Connection {
     /// Computes the maximum size of datagrams that may be passed to
     /// [`send_datagram`](Self::send_datagram).
     ///
-    /// Returns `None` if datagrams are unsupported by the peer or disabled locally, or if the
-    /// peer's limit is too small to carry the session's datagram header.
+    /// Returns `None` if datagrams are unsupported by the peer, or if the peer's limit is too
+    /// small to carry the session's datagram header.
+    ///
+    /// Only the peer's support is reflected here: with datagrams disabled locally (a transport
+    /// configuration whose `datagram_receive_buffer_size` is `None`) this still returns a size,
+    /// and [`send_datagram`](Self::send_datagram) fails with
+    /// [`SendDatagramError::Disabled`].
     ///
     /// This may change over the lifetime of a connection according to variation in the path MTU
     /// estimate. The peer can also enforce an arbitrarily small fixed limit, but if the peer's

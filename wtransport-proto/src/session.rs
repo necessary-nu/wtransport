@@ -138,6 +138,15 @@ impl SessionRequest {
             return Err(UrlParseError::SchemeNotHttps);
         }
 
+        // Unlike `Url::authority`, this leaves out any userinfo, which RFC 9114 §4.3.1
+        // forbids in `:authority`. `Url::host_str` keeps the brackets of an IPv6 literal,
+        // and `Url::port` is `None` for the scheme's default port.
+        let host = url.host_str().ok_or(UrlParseError::EmptyHost)?;
+        let authority = match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+
         let path = format!(
             "{}{}",
             url.path(),
@@ -148,7 +157,7 @@ impl SessionRequest {
             (":method", "CONNECT"),
             (":scheme", "https"),
             (":protocol", "webtransport"),
-            (":authority", url.authority()),
+            (":authority", &authority),
             (":path", &path),
         ]
         .into_iter()
@@ -369,6 +378,20 @@ mod tests {
         assert_eq!(request.path(), "/foo/bar?p1=1&p2=2");
         assert_eq!(request.get(":method").unwrap(), "CONNECT");
         assert_eq!(request.get(":protocol").unwrap(), "webtransport");
+    }
+
+    #[test]
+    fn authority_from_url() {
+        for (url, authority) in [
+            ("https://alice:s3cret@example.com:4433/", "example.com:4433"),
+            ("https://alice@example.com/", "example.com"),
+            ("https://[::1]:4433/", "[::1]:4433"),
+            ("https://example.com/", "example.com"),
+            ("https://example.com:443/", "example.com"),
+        ] {
+            let request = SessionRequest::new(url).unwrap();
+            assert_eq!(request.authority(), authority, "{url}");
+        }
     }
 
     #[test]

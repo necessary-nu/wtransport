@@ -146,3 +146,6 @@ pub use wtransport_proto as proto;
 pub use quinn;
 
 mod driver;
+
+#[cfg(all(test, feature = "self-signed"))]
+mod test_utils;

@@ -545,7 +545,7 @@ type DynFutureIncomingSession =
 /// [`IntoFuture`] for an in-progress incoming connection attempt.
 ///
 /// Created by [`Endpoint::accept`].
-pub struct IncomingSession(quinn::Incoming);
+pub struct IncomingSession(pub(crate) quinn::Incoming);
 
 impl IncomingSession {
     /// The peer's UDP address.
@@ -845,10 +845,9 @@ fn requirements_not_met(quic_connection: &quinn::Connection) -> ConnectionError 
 #[cfg(all(test, feature = "self-signed"))]
 mod tests {
     use super::*;
-    use crate::tls::client::build_default_tls_config;
+    use crate::test_utils::open_client_control_stream;
+    use crate::test_utils::quic_connection_pair;
     use crate::tls::Identity;
-    use rustls::pki_types::CertificateDer;
-    use rustls::RootCertStore;
     use std::time::Duration;
     use wtransport_proto::bytes::BytesWriter;
     use wtransport_proto::frame::Frame;
@@ -896,45 +895,6 @@ mod tests {
             assert_eq!(headers.get(":status").map(String::as_str), Some("200"));
             assert_eq!(headers.get("x-session-id").map(String::as_str), expected);
         }
-    }
-
-    /// Connects a plain QUIC client to a server [`Endpoint`], returning the server's and
-    /// the client's side of the connection.
-    async fn quic_connection_pair(
-        transport_config: quinn::TransportConfig,
-    ) -> (quinn::Connection, quinn::Connection) {
-        let identity = Identity::self_signed(["localhost"]).unwrap();
-
-        let mut root_store = RootCertStore::empty();
-        for certificate in identity.certificate_chain().as_slice() {
-            root_store
-                .add(CertificateDer::from(certificate.der().to_vec()))
-                .unwrap();
-        }
-
-        let server = Endpoint::server(
-            ServerConfig::builder()
-                .with_bind_address(SocketAddr::from(([127, 0, 0, 1], 0)))
-                .with_identity(identity)
-                .build(),
-        )
-        .unwrap();
-        let server_address = server.local_addr().unwrap();
-
-        let tls_config = build_default_tls_config(Arc::new(root_store), None);
-        let mut client_config = quinn::ClientConfig::new(Arc::new(
-            quinn::crypto::rustls::QuicClientConfig::try_from(tls_config).unwrap(),
-        ));
-        client_config.transport_config(Arc::new(transport_config));
-
-        let mut client = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
-        client.set_default_client_config(client_config);
-
-        let connecting = client.connect(server_address, "localhost").unwrap();
-        let quic_connection = server.accept().await.0.await.unwrap();
-        let client_connection = connecting.await.unwrap();
-
-        (quic_connection, client_connection)
     }
 
     #[tokio::test]
@@ -1032,6 +992,33 @@ mod tests {
                 if close.error_code == varint_w2q(ErrorCode::RequirementsNotMet.to_code())
         ));
         assert!(server.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn client_with_datagrams_is_accepted() {
+        let (quic_connection, client_connection) =
+            quic_connection_pair(quinn::TransportConfig::default()).await;
+
+        let _control = open_client_control_stream(&client_connection).await;
+
+        let (mut request, _response) = client_connection.open_bi().await.unwrap();
+        let mut buffer = Vec::new();
+        SessionRequestProto::new("https://localhost/session")
+            .unwrap()
+            .headers()
+            .generate_frame()
+            .write(&mut buffer)
+            .unwrap();
+        request.write_all(&buffer).await.unwrap();
+
+        let session_request = tokio::time::timeout(
+            Duration::from_secs(5),
+            IncomingSessionFuture::accept(quic_connection),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(session_request.path(), "/session");
     }
 
     #[tokio::test]

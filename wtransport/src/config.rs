@@ -34,8 +34,10 @@
 //!     .build();
 //! ```
 
+use crate::driver::utils::varint_w2q;
 use crate::tls::build_native_cert_store;
 use crate::tls::Identity;
+use crate::VarInt;
 use socket2::Domain as SocketDomain;
 use socket2::Protocol as SocketProtocol;
 use socket2::Socket;
@@ -138,6 +140,22 @@ pub enum Ipv6DualStackConfig {
 /// Invalid idle timeout.
 pub struct InvalidIdleTimeout;
 
+/// Connection receive window of the transport configuration the builders create: eight of
+/// quinn's default 1.25 MB stream receive windows, the same ratio quinn uses for its send
+/// window.
+const DEFAULT_RECEIVE_WINDOW: u32 = 10_000_000;
+
+/// Transport configuration of every builder path that does not take one from the caller.
+///
+/// quinn's own default leaves the connection receive window unlimited, so a peer could make
+/// the endpoint buffer a full stream window on each of the 200 streams it may open, before
+/// anything has accepted them.
+fn default_transport_config() -> quinn::TransportConfig {
+    let mut transport_config = quinn::TransportConfig::default();
+    transport_config.receive_window(quinn::VarInt::from_u32(DEFAULT_RECEIVE_WINDOW));
+    transport_config
+}
+
 /// Server configuration.
 ///
 /// You can create an instance of `ServerConfig` using its builder pattern by calling
@@ -220,6 +238,10 @@ pub struct InvalidIdleTimeout;
 /// - [`max_idle_timeout`](ServerConfigBuilder::max_idle_timeout)
 /// - [`keep_alive_interval`](ServerConfigBuilder::keep_alive_interval)
 /// - [`allow_migration`](ServerConfigBuilder::allow_migration)
+/// - [`receive_window`](ServerConfigBuilder::receive_window)
+/// - [`stream_receive_window`](ServerConfigBuilder::stream_receive_window)
+/// - [`max_concurrent_bidi_streams`](ServerConfigBuilder::max_concurrent_bidi_streams)
+/// - [`max_concurrent_uni_streams`](ServerConfigBuilder::max_concurrent_uni_streams)
 ///
 /// #### Examples:
 /// ```
@@ -393,7 +415,7 @@ impl ServerConfigBuilder<states::WantsIdentity> {
 
         let tls_config = build_default_tls_config(identity);
         let quic_endpoint_config = quinn::EndpointConfig::default();
-        let quic_transport_config = quinn::TransportConfig::default();
+        let quic_transport_config = default_transport_config();
 
         self.with(tls_config, quic_endpoint_config, quic_transport_config)
     }
@@ -435,7 +457,7 @@ impl ServerConfigBuilder<states::WantsIdentity> {
         tls_config: TlsServerConfig,
     ) -> ServerConfigBuilder<states::WantsTransportConfigServer> {
         let quic_endpoint_config = quinn::EndpointConfig::default();
-        let quic_transport_config = quinn::TransportConfig::default();
+        let quic_transport_config = default_transport_config();
 
         self.with(tls_config, quic_endpoint_config, quic_transport_config)
     }
@@ -456,6 +478,15 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     ///   private key. This will be used to generate the default TLS configuration.
     /// - `quic_transport_config`: A custom [`QuicTransportConfig`] instance that allows you to specify
     ///   various QUIC transport-layer settings according to your requirements.
+    ///
+    /// # Receive limits
+    ///
+    /// `quic_transport_config` is used as given, so its limits are the caller's to set.
+    /// [`QuicTransportConfig::default`] leaves the connection receive window unlimited, which
+    /// lets a peer make this endpoint buffer a full stream receive window on every stream it may
+    /// open (about 250 MB per connection with quinn's defaults) before the application reads
+    /// anything. Bound it with [`QuicTransportConfig::receive_window`] or
+    /// [`receive_window`](ServerConfigBuilder::receive_window).
     ///
     /// # Example
     ///
@@ -506,6 +537,15 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     ///   support TLS 1.3 (see the documentation of [`Self::with_custom_tls`]).
     /// - `quic_transport_config`: A custom [`QuicTransportConfig`] instance that allows you to specify
     ///   various QUIC transport-layer settings according to your requirements.
+    ///
+    /// # Receive limits
+    ///
+    /// `quic_transport_config` is used as given, so its limits are the caller's to set.
+    /// [`QuicTransportConfig::default`] leaves the connection receive window unlimited, which
+    /// lets a peer make this endpoint buffer a full stream receive window on every stream it may
+    /// open (about 250 MB per connection with quinn's defaults) before the application reads
+    /// anything. Bound it with [`QuicTransportConfig::receive_window`] or
+    /// [`receive_window`](ServerConfigBuilder::receive_window).
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_custom_tls_and_transport(
@@ -520,6 +560,15 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     /// Directly builds [`ServerConfig`] skipping TLS and transport configuration.
     ///
     /// Both TLS and transport configuration is given by [`quic_config`](QuicServerConfig).
+    ///
+    /// # Receive limits
+    ///
+    /// The transport configuration of `quic_config` is used as given, so its limits are the
+    /// caller's to set. [`QuicTransportConfig::default`], which [`QuicServerConfig`] uses unless
+    /// given another, leaves the connection receive window unlimited: a peer can then make this
+    /// endpoint buffer a full stream receive window on every stream it may open (about 250 MB
+    /// per connection with quinn's defaults) before the application reads anything. Bound it
+    /// with [`QuicTransportConfig::receive_window`].
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn build_with_quic_config(self, quic_config: QuicServerConfig) -> ServerConfig {
@@ -601,6 +650,74 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// [`max_idle_timeout`](Self::max_idle_timeout) of both peers to be effective.
     pub fn keep_alive_interval(mut self, interval: Option<Duration>) -> Self {
         self.0.transport_config.keep_alive_interval(interval);
+        self
+    }
+
+    /// Maximum number of bytes a client may send across all streams of a connection before it
+    /// has to wait for the application to read some of them.
+    ///
+    /// This bounds the stream data each connection buffers: a client can make this endpoint
+    /// hold up to this many bytes per connection before the application reads anything,
+    /// including data on streams the application has not accepted and on connections whose
+    /// session it has not accepted. It also limits a connection's throughput to about this
+    /// many bytes per round trip.
+    ///
+    /// The default is 10,000,000 bytes, unless the caller supplied the transport
+    /// configuration. [`VarInt::MAX`] removes the bound.
+    pub fn receive_window(mut self, value: VarInt) -> Self {
+        self.0.transport_config.receive_window(varint_w2q(value));
+        self
+    }
+
+    /// Maximum number of bytes a client may send on any one stream before it has to wait for
+    /// the application to read from that stream.
+    ///
+    /// A client can make this endpoint buffer up to this many bytes on each stream it opens,
+    /// and in reply on each stream this endpoint opens, until the connection's
+    /// [`receive_window`](Self::receive_window) is used up. Keeping it below the connection
+    /// receive window stops a single stream the application is not reading from taking the
+    /// whole connection window. It also limits a stream's throughput to about this many bytes
+    /// per round trip.
+    ///
+    /// The default is 1,250,000 bytes. HTTP/3 expects at least 1,024 bytes (RFC 9114,
+    /// section 6.2).
+    pub fn stream_receive_window(mut self, value: VarInt) -> Self {
+        self.0
+            .transport_config
+            .stream_receive_window(varint_w2q(value));
+        self
+    }
+
+    /// Maximum number of bidirectional streams a client may have open at once.
+    ///
+    /// A stream counts from the moment the client opens it until it is closed, whether or not
+    /// the application has accepted it. Every WebTransport session takes one for its request,
+    /// so `0` refuses all sessions. Together with
+    /// [`stream_receive_window`](Self::stream_receive_window) this bounds the data a client can
+    /// make this endpoint buffer, within the [`receive_window`](Self::receive_window).
+    ///
+    /// The default is 100.
+    pub fn max_concurrent_bidi_streams(mut self, value: u32) -> Self {
+        self.0
+            .transport_config
+            .max_concurrent_bidi_streams(quinn::VarInt::from_u32(value));
+        self
+    }
+
+    /// Maximum number of unidirectional streams a client may have open at once.
+    ///
+    /// A stream counts from the moment the client opens it until it is closed, whether or not
+    /// the application has accepted it. The client's HTTP/3 control stream takes one for the
+    /// whole connection, and HTTP/3 requires allowing at least 3 (RFC 9114, section 6.2).
+    /// Together with [`stream_receive_window`](Self::stream_receive_window) this bounds the
+    /// data a client can make this endpoint buffer, within the
+    /// [`receive_window`](Self::receive_window).
+    ///
+    /// The default is 100.
+    pub fn max_concurrent_uni_streams(mut self, value: u32) -> Self {
+        self.0
+            .transport_config
+            .max_concurrent_uni_streams(quinn::VarInt::from_u32(value));
         self
     }
 
@@ -703,6 +820,10 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
 ///
 /// - [`max_idle_timeout`](ClientConfigBuilder::max_idle_timeout)
 /// - [`keep_alive_interval`](ClientConfigBuilder::keep_alive_interval)
+/// - [`receive_window`](ClientConfigBuilder::receive_window)
+/// - [`stream_receive_window`](ClientConfigBuilder::stream_receive_window)
+/// - [`max_concurrent_bidi_streams`](ClientConfigBuilder::max_concurrent_bidi_streams)
+/// - [`max_concurrent_uni_streams`](ClientConfigBuilder::max_concurrent_uni_streams)
 /// - [`dns_resolver`](ClientConfigBuilder::dns_resolver)
 ///
 /// #### Examples:
@@ -873,7 +994,7 @@ impl ClientConfigBuilder<states::WantsRootStore> {
 
         let tls_config = build_default_tls_config(Arc::new(build_native_cert_store()), None);
         let endpoint_config = quinn::EndpointConfig::default();
-        let transport_config = quinn::TransportConfig::default();
+        let transport_config = default_transport_config();
 
         self.with(tls_config, endpoint_config, transport_config)
     }
@@ -914,7 +1035,7 @@ impl ClientConfigBuilder<states::WantsRootStore> {
         );
 
         let endpoint_config = quinn::EndpointConfig::default();
-        let transport_config = quinn::TransportConfig::default();
+        let transport_config = default_transport_config();
 
         self.with(tls_config, endpoint_config, transport_config)
     }
@@ -953,7 +1074,7 @@ impl ClientConfigBuilder<states::WantsRootStore> {
         );
 
         let endpoint_config = quinn::EndpointConfig::default();
-        let transport_config = quinn::TransportConfig::default();
+        let transport_config = default_transport_config();
 
         self.with(tls_config, endpoint_config, transport_config)
     }
@@ -975,7 +1096,7 @@ impl ClientConfigBuilder<states::WantsRootStore> {
         tls_config: TlsClientConfig,
     ) -> ClientConfigBuilder<states::WantsTransportConfigClient> {
         let endpoint_config = quinn::EndpointConfig::default();
-        let transport_config = quinn::TransportConfig::default();
+        let transport_config = default_transport_config();
 
         self.with(tls_config, endpoint_config, transport_config)
     }
@@ -987,6 +1108,15 @@ impl ClientConfigBuilder<states::WantsRootStore> {
     ///
     /// - `quic_transport_config`: A custom [`QuicTransportConfig`] instance that allows you to specify
     ///   various QUIC transport-layer settings according to your requirements.
+    ///
+    /// # Receive limits
+    ///
+    /// `quic_transport_config` is used as given, so its limits are the caller's to set.
+    /// [`QuicTransportConfig::default`] leaves the connection receive window unlimited, which
+    /// lets a server make this endpoint buffer a full stream receive window on every stream it
+    /// may open (about 250 MB per connection with quinn's defaults) before the application reads
+    /// anything. Bound it with [`QuicTransportConfig::receive_window`] or
+    /// [`receive_window`](ClientConfigBuilder::receive_window).
     ///
     /// # Example
     ///
@@ -1032,6 +1162,15 @@ impl ClientConfigBuilder<states::WantsRootStore> {
     ///   support TLS 1.3 (see the documentation of [`Self::with_custom_tls`]).
     /// - `quic_transport_config`: A custom [`QuicTransportConfig`] instance that allows you to specify
     ///   various QUIC transport-layer settings according to your requirements.
+    ///
+    /// # Receive limits
+    ///
+    /// `quic_transport_config` is used as given, so its limits are the caller's to set.
+    /// [`QuicTransportConfig::default`] leaves the connection receive window unlimited, which
+    /// lets a server make this endpoint buffer a full stream receive window on every stream it
+    /// may open (about 250 MB per connection with quinn's defaults) before the application reads
+    /// anything. Bound it with [`QuicTransportConfig::receive_window`] or
+    /// [`receive_window`](ClientConfigBuilder::receive_window).
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_custom_tls_and_transport(
@@ -1046,6 +1185,15 @@ impl ClientConfigBuilder<states::WantsRootStore> {
     /// Directly builds [`ClientConfig`] skipping TLS and transport configuration.
     ///
     /// Both TLS and transport configuration is given by [`quic_config`](QuicClientConfig).
+    ///
+    /// # Receive limits
+    ///
+    /// The transport configuration of `quic_config` is used as given, so its limits are the
+    /// caller's to set. [`QuicTransportConfig::default`], which [`QuicClientConfig`] uses unless
+    /// given another, leaves the connection receive window unlimited: a server can then make
+    /// this endpoint buffer a full stream receive window on every stream it may open (about
+    /// 250 MB per connection with quinn's defaults) before the application reads anything.
+    /// Bound it with [`QuicTransportConfig::receive_window`].
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn build_with_quic_config(self, quic_config: QuicClientConfig) -> ClientConfig {
@@ -1125,6 +1273,73 @@ impl ClientConfigBuilder<states::WantsTransportConfigClient> {
     /// [`max_idle_timeout`](Self::max_idle_timeout) of both peers to be effective.
     pub fn keep_alive_interval(mut self, interval: Option<Duration>) -> Self {
         self.0.transport_config.keep_alive_interval(interval);
+        self
+    }
+
+    /// Maximum number of bytes a server may send across all streams of a connection before it
+    /// has to wait for the application to read some of them.
+    ///
+    /// This bounds the stream data each connection buffers: a server can make this endpoint
+    /// hold up to this many bytes per connection before the application reads anything,
+    /// including data on streams the application has not accepted. It also limits a
+    /// connection's throughput to about this many bytes per round trip.
+    ///
+    /// The default is 10,000,000 bytes, unless the caller supplied the transport
+    /// configuration. [`VarInt::MAX`] removes the bound.
+    pub fn receive_window(mut self, value: VarInt) -> Self {
+        self.0.transport_config.receive_window(varint_w2q(value));
+        self
+    }
+
+    /// Maximum number of bytes a server may send on any one stream before it has to wait for
+    /// the application to read from that stream.
+    ///
+    /// A server can make this endpoint buffer up to this many bytes on each stream it opens,
+    /// and in reply on each stream this endpoint opens, until the connection's
+    /// [`receive_window`](Self::receive_window) is used up. Keeping it below the connection
+    /// receive window stops a single stream the application is not reading from taking the
+    /// whole connection window. It also limits a stream's throughput to about this many bytes
+    /// per round trip.
+    ///
+    /// The default is 1,250,000 bytes. HTTP/3 expects at least 1,024 bytes (RFC 9114,
+    /// section 6.2).
+    pub fn stream_receive_window(mut self, value: VarInt) -> Self {
+        self.0
+            .transport_config
+            .stream_receive_window(varint_w2q(value));
+        self
+    }
+
+    /// Maximum number of bidirectional streams a server may have open at once.
+    ///
+    /// A stream counts from the moment the server opens it until it is closed, whether or not
+    /// the application has accepted it. Streams this endpoint opens, including the request
+    /// stream of each session, do not count. Together with
+    /// [`stream_receive_window`](Self::stream_receive_window) this bounds the data a server can
+    /// make this endpoint buffer, within the [`receive_window`](Self::receive_window).
+    ///
+    /// The default is 100.
+    pub fn max_concurrent_bidi_streams(mut self, value: u32) -> Self {
+        self.0
+            .transport_config
+            .max_concurrent_bidi_streams(quinn::VarInt::from_u32(value));
+        self
+    }
+
+    /// Maximum number of unidirectional streams a server may have open at once.
+    ///
+    /// A stream counts from the moment the server opens it until it is closed, whether or not
+    /// the application has accepted it. The server's HTTP/3 control stream takes one for the
+    /// whole connection, and HTTP/3 requires allowing at least 3 (RFC 9114, section 6.2).
+    /// Together with [`stream_receive_window`](Self::stream_receive_window) this bounds the
+    /// data a server can make this endpoint buffer, within the
+    /// [`receive_window`](Self::receive_window).
+    ///
+    /// The default is 100.
+    pub fn max_concurrent_uni_streams(mut self, value: u32) -> Self {
+        self.0
+            .transport_config
+            .max_concurrent_uni_streams(quinn::VarInt::from_u32(value));
         self
     }
 
@@ -1283,5 +1498,275 @@ impl Debug for InvalidIdleTimeout {
 impl Display for InvalidIdleTimeout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         Debug::fmt(self, f)
+    }
+}
+
+#[cfg(all(test, feature = "self-signed"))]
+mod tests {
+    use super::*;
+    use crate::test_utils::quic_connection_pair;
+    use crate::tls::Sha256Digest;
+    use std::task::Poll;
+    use tokio::task::JoinSet;
+    use wtransport_proto::frame::Frame;
+    use wtransport_proto::ids::SessionId;
+    use wtransport_proto::ids::StreamId;
+    use wtransport_proto::stream_header::StreamHeader;
+
+    /// quinn's default stream receive window, which the builders keep.
+    const STREAM_RECEIVE_WINDOW: u64 = 1_250_000;
+
+    /// How long a write may stay pending before it counts as blocked on flow control.
+    const BLOCKED_AFTER: Duration = Duration::from_millis(250);
+
+    fn localhost() -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], 0))
+    }
+
+    fn self_signed_server() -> (
+        ServerConfigBuilder<states::WantsTransportConfigServer>,
+        Sha256Digest,
+    ) {
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+        let hash = identity.certificate_chain().as_slice()[0].hash();
+        let builder = ServerConfig::builder()
+            .with_bind_address(localhost())
+            .with_identity(identity);
+        (builder, hash)
+    }
+
+    fn client_pinning(
+        hash: Sha256Digest,
+    ) -> ClientConfigBuilder<states::WantsTransportConfigClient> {
+        ClientConfig::builder()
+            .with_bind_address(localhost())
+            .with_server_certificate_hashes([hash])
+    }
+
+    /// A transport configuration whose send buffer holds more than any receive window under
+    /// test, so its writes block only on the flow control credit the peer grants.
+    fn unbounded_sender() -> quinn::TransportConfig {
+        let mut transport_config = quinn::TransportConfig::default();
+        transport_config.send_window(1 << 30);
+        transport_config
+    }
+
+    /// Connects plain QUIC endpoints that use the QUIC configurations of `server_config` and
+    /// `client_config`, returning the server's and the client's side of the connection.
+    async fn quic_pair(
+        server_config: ServerConfig,
+        client_config: ClientConfig,
+    ) -> (quinn::Connection, quinn::Connection) {
+        let server = quinn::Endpoint::server(server_config.quic_config, localhost()).unwrap();
+        let client = quinn::Endpoint::client(localhost()).unwrap();
+        let connecting = client
+            .connect_with(
+                client_config.quic_config,
+                server.local_addr().unwrap(),
+                "localhost",
+            )
+            .unwrap();
+
+        let (server_connection, client_connection) = tokio::join!(
+            async { server.accept().await.unwrap().await.unwrap() },
+            connecting
+        );
+        (server_connection, client_connection.unwrap())
+    }
+
+    /// Opens `count` unidirectional and `count` bidirectional streams on `connection`, starts
+    /// each as a stream of WebTransport session 0 and writes to all of them until every write
+    /// blocks, returning how many bytes each stream's writes accepted.
+    ///
+    /// Nothing reads the peer's side of these streams, so what the writes accepted is what the
+    /// peer holds.
+    async fn fill_streams(connection: &quinn::Connection, count: usize) -> Vec<u64> {
+        let session_id =
+            SessionId::try_from_session_stream(StreamId::new(VarInt::from_u32(0))).unwrap();
+        let mut uni_prefix = Vec::new();
+        StreamHeader::new_webtransport(session_id)
+            .write(&mut uni_prefix)
+            .unwrap();
+        let mut bi_prefix = Vec::new();
+        Frame::new_webtransport(session_id)
+            .write(&mut bi_prefix)
+            .unwrap();
+
+        let mut writers = JoinSet::new();
+        let mut receivers = Vec::new();
+        for _ in 0..count {
+            let uni = connection.open_uni().await.unwrap();
+            writers.spawn(write_until_blocked(uni, uni_prefix.clone()));
+
+            let (bi, receiver) = connection.open_bi().await.unwrap();
+            receivers.push(receiver);
+            writers.spawn(write_until_blocked(bi, bi_prefix.clone()));
+        }
+
+        let mut accepted = Vec::new();
+        let mut senders = Vec::new();
+        while let Some(writer) = writers.join_next().await {
+            let (bytes, sender) = writer.unwrap();
+            accepted.push(bytes);
+            senders.push(sender);
+        }
+        accepted
+    }
+
+    /// Writes `prefix` and then filler to `stream` until a write blocks, returning how many
+    /// bytes the writes accepted.
+    async fn write_until_blocked(
+        mut stream: quinn::SendStream,
+        prefix: Vec<u8>,
+    ) -> (u64, quinn::SendStream) {
+        let filler = [0xAA; 16 * 1024];
+        let mut accepted = 0;
+        let mut pending = prefix.as_slice();
+
+        loop {
+            if pending.is_empty() {
+                assert!(
+                    accepted < 2 * STREAM_RECEIVE_WINDOW,
+                    "a stream took {accepted} bytes without blocking"
+                );
+                pending = &filler;
+            }
+
+            match tokio::time::timeout(BLOCKED_AFTER, stream.write(pending)).await {
+                Ok(written) => {
+                    let written = written.unwrap();
+                    accepted += written as u64;
+                    pending = &pending[written..];
+                }
+                Err(_) => return (accepted, stream),
+            }
+        }
+    }
+
+    /// Whether `future` is pending when first polled.
+    async fn is_pending(future: impl Future) -> bool {
+        let mut future = std::pin::pin!(future);
+        std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx).is_pending())).await
+    }
+
+    #[test]
+    fn builders_without_a_caller_transport_use_the_default_transport() {
+        let identity = || Identity::self_signed(["localhost"]).unwrap();
+        let server = || ServerConfig::builder().with_bind_address(localhost());
+        let client = || ClientConfig::builder().with_bind_address(localhost());
+        let client_tls = crate::tls::client::build_default_tls_config(
+            Arc::new(rustls::RootCertStore::empty()),
+            None,
+        );
+
+        let expected = format!("{:?}", default_transport_config());
+        let assert_default = |transport: quinn::TransportConfig| {
+            assert_eq!(format!("{transport:?}"), expected);
+        };
+
+        assert_default(server().with_identity(identity()).0.transport_config);
+        assert_default(
+            server()
+                .with_custom_tls(crate::tls::server::build_default_tls_config(identity()))
+                .0
+                .transport_config,
+        );
+        assert_default(client().with_native_certs().0.transport_config);
+        assert_default(
+            client()
+                .with_server_certificate_hashes([])
+                .0
+                .transport_config,
+        );
+        assert_default(client().with_custom_tls(client_tls).0.transport_config);
+        #[cfg(feature = "dangerous-configuration")]
+        assert_default(client().with_no_cert_validation().0.transport_config);
+    }
+
+    #[tokio::test]
+    async fn default_server_transport_bounds_data_held_per_connection() {
+        let (_server_connection, client_connection) =
+            quic_connection_pair(unbounded_sender()).await;
+
+        // Twenty streams take 25 MB if only the stream windows bound them.
+        let accepted: u64 = fill_streams(&client_connection, 10).await.iter().sum();
+
+        assert!(accepted <= u64::from(DEFAULT_RECEIVE_WINDOW), "{accepted}");
+        assert!(accepted > STREAM_RECEIVE_WINDOW, "{accepted}");
+    }
+
+    #[tokio::test]
+    async fn default_client_transport_bounds_data_held_per_connection() {
+        let (server_builder, hash) = self_signed_server();
+        let mut server_config = server_builder.build();
+        server_config
+            .quic_config
+            .transport_config(Arc::new(unbounded_sender()));
+        let (server_connection, _client_connection) =
+            quic_pair(server_config, client_pinning(hash).build()).await;
+
+        let accepted: u64 = fill_streams(&server_connection, 10).await.iter().sum();
+
+        assert!(accepted <= u64::from(DEFAULT_RECEIVE_WINDOW), "{accepted}");
+        assert!(accepted > STREAM_RECEIVE_WINDOW, "{accepted}");
+    }
+
+    #[tokio::test]
+    async fn receive_window_options_bound_data_held() {
+        const RECEIVE_WINDOW: u32 = 1_000_000;
+        const STREAM_WINDOW: u32 = 200_000;
+
+        let (server_builder, hash) = self_signed_server();
+        let small_server = server_builder
+            .receive_window(VarInt::from_u32(RECEIVE_WINDOW))
+            .stream_receive_window(VarInt::from_u32(STREAM_WINDOW))
+            .build();
+        let (_server_connection, client_connection) =
+            quic_pair(small_server, client_pinning(hash).build()).await;
+        let from_client = fill_streams(&client_connection, 5).await;
+
+        let (server_builder, hash) = self_signed_server();
+        let small_client = client_pinning(hash)
+            .receive_window(VarInt::from_u32(RECEIVE_WINDOW))
+            .stream_receive_window(VarInt::from_u32(STREAM_WINDOW))
+            .build();
+        let (server_connection, _client_connection) =
+            quic_pair(server_builder.build(), small_client).await;
+        let from_server = fill_streams(&server_connection, 5).await;
+
+        // Ten streams take 2 MB if only the stream windows bound them.
+        for accepted in [from_client, from_server] {
+            assert!(accepted
+                .iter()
+                .all(|&bytes| bytes <= u64::from(STREAM_WINDOW)));
+            let total: u64 = accepted.iter().sum();
+            assert!(total <= u64::from(RECEIVE_WINDOW), "{total}");
+            assert!(total > u64::from(STREAM_WINDOW), "{total}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_count_options_bound_streams_the_peer_opens() {
+        let (server_builder, hash) = self_signed_server();
+        let server_config = server_builder
+            .max_concurrent_bidi_streams(1)
+            .max_concurrent_uni_streams(3)
+            .build();
+        let client_config = client_pinning(hash)
+            .max_concurrent_bidi_streams(1)
+            .max_concurrent_uni_streams(3)
+            .build();
+        let (server_connection, client_connection) = quic_pair(server_config, client_config).await;
+
+        for connection in [&client_connection, &server_connection] {
+            let mut open = Vec::new();
+            for _ in 0..3 {
+                open.push(connection.open_uni().await.unwrap());
+            }
+            let _bi = connection.open_bi().await.unwrap();
+
+            assert!(is_pending(connection.open_uni()).await);
+            assert!(is_pending(connection.open_bi()).await);
+        }
     }
 }

@@ -364,7 +364,8 @@ impl Connection {
     /// Computes the maximum size of datagrams that may be passed to
     /// [`send_datagram`](Self::send_datagram).
     ///
-    /// Returns `None` if datagrams are unsupported by the peer or disabled locally.
+    /// Returns `None` if datagrams are unsupported by the peer or disabled locally, or if the
+    /// peer's limit is too small to carry the session's datagram header.
     ///
     /// This may change over the lifetime of a connection according to variation in the path MTU
     /// estimate. The peer can also enforce an arbitrarily small fixed limit, but if the peer's
@@ -374,8 +375,8 @@ impl Connection {
     #[inline(always)]
     pub fn max_datagram_size(&self) -> Option<usize> {
         self.quic_connection
-            .max_datagram_size()
-            .map(|quic_max_size| quic_max_size - Datagram::header_size(self.session_id))
+            .max_datagram_size()?
+            .checked_sub(Datagram::header_size(self.session_id))
     }
 
     /// Current best estimate of this connection's latency (round-trip-time).
@@ -447,5 +448,29 @@ impl Connection {
     #[inline(always)]
     pub fn quic_connection_mut(&mut self) -> &mut quinn::Connection {
         &mut self.quic_connection
+    }
+}
+
+#[cfg(all(test, feature = "self-signed"))]
+mod tests {
+    use crate::test_utils::session_pair;
+
+    #[tokio::test]
+    async fn max_datagram_size_leaves_room_for_session_header() {
+        // The client advertises its datagram receive buffer as its max_datagram_frame_size.
+        // quinn keeps 9 bytes of that limit for the DATAGRAM frame's own header, and the
+        // session ID of the first session takes 1 more.
+        for (peer_limit, expected) in [(1, None), (9, None), (10, Some(0)), (64, Some(54))] {
+            let mut client_transport = quinn::TransportConfig::default();
+            client_transport.datagram_receive_buffer_size(Some(peer_limit));
+            let (server_connection, _client_connection) =
+                session_pair(None, Some(client_transport)).await;
+
+            assert_eq!(
+                server_connection.max_datagram_size(),
+                expected,
+                "peer limit {peer_limit}"
+            );
+        }
     }
 }

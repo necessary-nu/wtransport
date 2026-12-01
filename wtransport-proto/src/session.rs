@@ -372,6 +372,21 @@ mod tests {
     }
 
     #[test]
+    fn parse_session_response_invalid_status() {
+        for status in ["600", "0", "+200"] {
+            assert!(
+                matches!(
+                    SessionResponse::try_from(
+                        [(":status", status)].into_iter().collect::<Headers>()
+                    ),
+                    Err(HeadersParseError::InvalidStatusCode)
+                ),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
     fn parse_url() {
         let request = SessionRequest::new("https://localhost:4433/foo/bar?p1=1&p2=2").unwrap();
         assert_eq!(request.authority(), "localhost:4433");

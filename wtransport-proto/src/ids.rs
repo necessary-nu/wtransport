@@ -246,7 +246,9 @@ impl fmt::Display for QStreamId {
 pub struct InvalidStatusCode;
 
 /// HTTP status code (rfc9110).
-#[derive(Default, Copy, Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
+///
+/// Always within [`StatusCode::MIN`]`..=`[`StatusCode::MAX`].
+#[derive(Copy, Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct StatusCode(u16);
 
 impl StatusCode {
@@ -338,8 +340,19 @@ impl TryFrom<u64> for StatusCode {
 impl FromStr for StatusCode {
     type Err = InvalidStatusCode;
 
+    /// Parses exactly three ASCII digits (RFC 9110 §15), so no sign, whitespace or
+    /// leading zero is accepted.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(Self(s.parse().map_err(|_| InvalidStatusCode)?))
+        let &[hundreds, tens, units] = s.as_bytes() else {
+            return Err(InvalidStatusCode);
+        };
+
+        if ![hundreds, tens, units].iter().all(u8::is_ascii_digit) {
+            return Err(InvalidStatusCode);
+        }
+
+        let digit = |byte: u8| u16::from(byte - b'0');
+        Self::try_from(digit(hundreds) * 100 + digit(tens) * 10 + digit(units))
     }
 }
 
@@ -424,6 +437,33 @@ mod tests {
             assert_eq!(qstream_id.into_stream_id(), session_id.session_stream());
             assert_eq!(qstream_id.into_session_id(), session_id);
             assert_eq!(qstream_id.into_u64(), quarter as u64);
+        }
+    }
+
+    #[test]
+    fn status_code_from_str() {
+        for (s, code) in [("100", 100), ("200", 200), ("599", 599)] {
+            assert_eq!(s.parse::<StatusCode>().unwrap().into_inner(), code);
+        }
+
+        for s in [
+            "",
+            "0",
+            "20",
+            "99",
+            "099",
+            "600",
+            "999",
+            "65535",
+            "+200",
+            "-200",
+            " 200",
+            "200 ",
+            "0200",
+            "2a0",
+            "２００",
+        ] {
+            assert!(s.parse::<StatusCode>().is_err(), "{s:?}");
         }
     }
 

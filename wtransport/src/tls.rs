@@ -751,17 +751,25 @@ pub mod client {
     ///
     /// Therefore, it's advisable to use it judiciously, and avoid using it in
     /// production environments.
+    ///
+    /// # Features
+    ///
+    /// This type is only available when the `dangerous-configuration` feature is enabled.
+    #[cfg(feature = "dangerous-configuration")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "dangerous-configuration")))]
     #[derive(Debug)]
     pub struct NoServerVerification {
         supported_algorithms: WebPkiSupportedAlgorithms,
     }
 
+    #[cfg(feature = "dangerous-configuration")]
     impl Default for NoServerVerification {
         fn default() -> Self {
             Self::new()
         }
     }
 
+    #[cfg(feature = "dangerous-configuration")]
     impl NoServerVerification {
         /// Creates a new instance of `NoServerVerification`.
         pub fn new() -> NoServerVerification {
@@ -771,6 +779,7 @@ pub mod client {
         }
     }
 
+    #[cfg(feature = "dangerous-configuration")]
     impl ServerCertVerifier for NoServerVerification {
         fn verify_server_cert(
             &self,

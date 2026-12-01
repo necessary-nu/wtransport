@@ -534,7 +534,12 @@ mod worker {
                     }
                 };
 
-                debug!("First frame: {:?}", frame);
+                // Not the payload: a HEADERS payload carries credentials such as Authorization.
+                debug!(
+                    "First frame: {:?} ({} bytes)",
+                    frame.kind(),
+                    frame.payload().len()
+                );
 
                 match frame.session_id() {
                     Some(session_id) => {
@@ -624,7 +629,11 @@ mod worker {
                         Err(error_code) => return Err(DriverError::Proto(error_code)),
                     };
 
-                    debug!("Headers: {:?}", headers);
+                    // Names only: values carry credentials such as Authorization and Cookie.
+                    debug!(
+                        "Header names: {:?}",
+                        headers.as_ref().keys().collect::<Vec<_>>()
+                    );
 
                     let stream_session = match SessionRequest::try_from(headers) {
                         Ok(session_request) => stream.into_session(session_request),

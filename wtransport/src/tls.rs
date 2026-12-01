@@ -618,13 +618,17 @@ impl FromStr for Sha256Digest {
 /// root certificate found on the platform. It skips anchors that produce errors during loading.
 /// Therefore, it might produce an *empty* root store.
 ///
-///
 /// It's important to note that this function can be expensive, as it might involve loading
 /// all root certificates from the filesystem platform. Therefore, it's advisable to use it
 /// sporadically and judiciously.
+///
+/// # Environment variables
+///
+/// As in other rustls clients, the `SSL_CERT_FILE` and `SSL_CERT_DIR` environment variables
+/// are an operator override: if either is set, root certificates are loaded *only* from
+/// the PEM file and the directories they name, and the platform's store is not consulted.
+/// See [`rustls_native_certs::load_native_certs`] for the exact format.
 pub fn build_native_cert_store() -> RootCertStore {
-    let _vars_restore_guard = utils::remove_vars_tmp(["SSL_CERT_FILE", "SSL_CERT_DIR"]);
-
     let mut root_store = RootCertStore::empty();
 
     let rustls_native_certs::CertificateResult { certs, .. } =
@@ -1301,42 +1305,6 @@ pub mod self_signed {
 }
 
 pub use rustls;
-
-mod utils {
-    use std::env;
-    use std::ffi::OsStr;
-    use std::ffi::OsString;
-
-    pub struct VarsRestoreGuard(Vec<(OsString, Option<OsString>)>);
-
-    impl Drop for VarsRestoreGuard {
-        fn drop(&mut self) {
-            for (k, v) in std::mem::take(&mut self.0) {
-                if let Some(v) = v {
-                    env::set_var(k, v);
-                }
-            }
-        }
-    }
-
-    pub fn remove_vars_tmp<I, K>(keys: I) -> VarsRestoreGuard
-    where
-        I: IntoIterator<Item = K>,
-        K: AsRef<OsStr>,
-    {
-        let table = keys
-            .into_iter()
-            .map(|k| {
-                let k = k.as_ref().to_os_string();
-                let v = env::var_os(&k);
-                env::remove_var(&k);
-                (k, v)
-            })
-            .collect();
-
-        VarsRestoreGuard(table)
-    }
-}
 
 #[cfg(test)]
 mod tests {

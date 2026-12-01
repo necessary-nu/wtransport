@@ -114,6 +114,7 @@ mod webtransport {
                             info!("Received (bi) '{str_data}' from client");
 
                             stream.0.write_all(b"ACK").await?;
+                            stream.0.finish().await?;
                         }
                         stream = connection.accept_uni() => {
                             let mut stream = stream?;
@@ -129,6 +130,7 @@ mod webtransport {
 
                             let mut stream = connection.open_uni().await?.await?;
                             stream.write_all(b"ACK").await?;
+                            stream.finish().await?;
                         }
                         dgram = connection.receive_datagram() => {
                             let dgram = dgram?;

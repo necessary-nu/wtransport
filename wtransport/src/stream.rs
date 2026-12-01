@@ -19,13 +19,37 @@ use tokio::io::ReadBuf;
 use wtransport_proto::stream_header::StreamHeader;
 
 /// A stream that can only be used to send data.
+///
+/// # Ending the stream
+///
+/// Call [`finish`](Self::finish) once the whole message has been written: the peer then reads
+/// every byte and a clean end of the stream.
+///
+/// A `SendStream` dropped before that is [reset](Self::reset) with error code 0, discarding any
+/// data not yet delivered, and the peer reads [`StreamReadError::Reset`] instead of a clean end.
+/// A writer that is cancelled part way through a message (a timeout, an aborted task, an early
+/// return through `?`) therefore cannot pass a truncated message off as a complete one.
+///
+/// Dropping does nothing more once [`finish`](Self::finish) has been called, the stream has been
+/// shut down through [`AsyncWrite::poll_shutdown`](tokio::io::AsyncWrite::poll_shutdown) (as
+/// [`AsyncWriteExt::shutdown`](tokio::io::AsyncWriteExt::shutdown) does), it has been
+/// [reset](Self::reset), or the underlying QUIC stream has been reached through
+/// `quic_stream_mut`.
+///
+/// A [`BiStream`] ends its sending side the same way.
 #[derive(Debug)]
-pub struct SendStream(QuicSendStream);
+pub struct SendStream {
+    stream: QuicSendStream,
+    reset_on_drop: bool,
+}
 
 impl SendStream {
     #[inline(always)]
     pub(crate) fn new(stream: QuicSendStream) -> Self {
-        Self(stream)
+        Self {
+            stream,
+            reset_on_drop: true,
+        }
     }
 
     /// Writes bytes to the stream.
@@ -35,28 +59,34 @@ impl SendStream {
     /// indicating that only a prefix of `buf` was written.
     #[inline(always)]
     pub async fn write(&mut self, buf: &[u8]) -> Result<usize, StreamWriteError> {
-        self.0.write(buf).await
+        self.stream.write(buf).await
     }
 
     /// Convenience method to write an entire buffer to the stream.
     #[inline(always)]
     pub async fn write_all(&mut self, buf: &[u8]) -> Result<(), StreamWriteError> {
-        self.0.write_all(buf).await
+        self.stream.write_all(buf).await
     }
 
     /// Shuts down the send stream gracefully.
     ///
-    /// No new data may be written after calling this method. Completes when the peer has
-    /// acknowledged all sent data, retransmitting data as needed.
-    #[inline(always)]
-    pub async fn finish(&mut self) -> Result<(), StreamWriteError> {
-        self.0.finish().await
+    /// The stream is finished when this method is called, before the returned future is first
+    /// polled: the peer reads every byte written so far and then a clean end of the stream. No new
+    /// data may be written afterwards.
+    ///
+    /// The returned future completes when the peer has acknowledged all sent data, retransmitting
+    /// data as needed. Dropping it early does not undo the finish, and the stream is not reset
+    /// when it is dropped (see [Ending the stream](Self#ending-the-stream)).
+    pub fn finish(&mut self) -> impl Future<Output = Result<(), StreamWriteError>> + '_ {
+        self.stream.queue_finish();
+        self.reset_on_drop = false;
+        self.stream.finished()
     }
 
     /// Returns the [`StreamId`] associated.
     #[inline(always)]
     pub fn id(&self) -> StreamId {
-        self.0.id()
+        self.stream.id()
     }
 
     /// Sets the priority of the send stream.
@@ -68,7 +98,7 @@ impl SendStream {
     /// impact on performance.
     #[inline(always)]
     pub fn set_priority(&self, priority: i32) {
-        self.0.set_priority(priority);
+        self.stream.set_priority(priority);
     }
 
     /// Gets the priority of the send stream.
@@ -78,7 +108,7 @@ impl SendStream {
     /// If `reset` was called.
     #[inline(always)]
     pub fn priority(&self) -> i32 {
-        self.0.priority()
+        self.stream.priority()
     }
 
     /// Closes the send stream immediately.
@@ -87,10 +117,15 @@ impl SendStream {
     /// previously transmitted data will no longer be retransmitted if lost. If an attempt has
     /// already been made to finish the stream, the peer may still receive all written data.
     ///
+    /// The peer reads [`StreamReadError::Reset`] carrying `error_code`. Dropping the stream does
+    /// the same with error code 0 unless it was finished first; after this method has been called
+    /// dropping does nothing more (see [Ending the stream](Self#ending-the-stream)).
+    ///
     /// If called more than once, subsequent calls will result in [`ClosedStream`] error.
     #[inline(always)]
     pub fn reset(&mut self, error_code: VarInt) -> Result<(), ClosedStream> {
-        self.0.reset(error_code)
+        self.reset_on_drop = false;
+        self.stream.reset(error_code)
     }
 
     /// Passively waits for the send stream to be stopped for any reason.
@@ -100,7 +135,7 @@ impl SendStream {
     /// Otherwise returns [`StreamWriteError::Stopped`] with an error code from the peer.
     #[inline(always)]
     pub async fn stopped(&mut self) -> StreamWriteError {
-        self.0.stopped().await
+        self.stream.stopped().await
     }
 
     /// Returns a reference to the underlying QUIC stream.
@@ -108,15 +143,29 @@ impl SendStream {
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     #[inline(always)]
     pub fn quic_stream(&self) -> &quinn::SendStream {
-        self.0.quic_stream()
+        self.stream.quic_stream()
     }
 
     /// Returns a mutable reference to the underlying QUIC stream.
+    ///
+    /// Calling this hands the end of the stream over to the caller: from then on dropping this
+    /// `SendStream` no longer resets the stream, and it ends as a dropped [`quinn::SendStream`]
+    /// does, which is with a clean finish unless it was reset. Finish or reset it through the
+    /// returned reference if a cancelled writer must not look like a complete one.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     #[inline(always)]
     pub fn quic_stream_mut(&mut self) -> &mut quinn::SendStream {
-        self.0.quic_stream_mut()
+        self.reset_on_drop = false;
+        self.stream.quic_stream_mut()
+    }
+}
+
+impl Drop for SendStream {
+    fn drop(&mut self) {
+        if self.reset_on_drop {
+            let _ = self.stream.reset(VarInt::from_u32(0));
+        }
     }
 }
 
@@ -181,6 +230,10 @@ impl RecvStream {
 /// `BiStream` is a utility particularly useful in situations where a generic
 /// function or method expects a single object that must implement both
 /// [`AsyncRead`](tokio::io::AsyncRead) and [`AsyncWrite`](tokio::io::AsyncWrite).
+///
+/// Its sending side ends as a [`SendStream`] does: unless that side has been shut down through
+/// [`AsyncWrite`](tokio::io::AsyncWrite) or [finished](SendStream::finish), dropping the
+/// `BiStream` resets it (see [Ending the stream](SendStream#ending-the-stream)).
 ///
 /// # Examples
 ///
@@ -256,17 +309,18 @@ impl tokio::io::AsyncWrite for SendStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.0), cx, buf)
+        tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.stream), cx, buf)
     }
 
     #[inline(always)]
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.0), cx)
+        tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.stream), cx)
     }
 
     #[inline(always)]
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.0), cx)
+        self.reset_on_drop = false;
+        tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.stream), cx)
     }
 
     #[inline(always)]
@@ -275,12 +329,12 @@ impl tokio::io::AsyncWrite for SendStream {
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<Result<usize, std::io::Error>> {
-        tokio::io::AsyncWrite::poll_write_vectored(Pin::new(&mut self.0), cx, bufs)
+        tokio::io::AsyncWrite::poll_write_vectored(Pin::new(&mut self.stream), cx, bufs)
     }
 
     #[inline(always)]
     fn is_write_vectored(&self) -> bool {
-        tokio::io::AsyncWrite::is_write_vectored(&self.0)
+        tokio::io::AsyncWrite::is_write_vectored(&self.stream)
     }
 }
 
@@ -343,7 +397,7 @@ impl OpeningUniStream {
                 .upgrade(StreamHeader::new_webtransport(session_id))
                 .await
             {
-                Ok(stream) => Ok(SendStream(stream.upgrade().into_stream())),
+                Ok(stream) => Ok(SendStream::new(stream.upgrade().into_stream())),
                 Err(ProtoWriteError::NotConnected) => Err(StreamOpeningError::NotConnected),
                 Err(ProtoWriteError::Stopped) => Err(StreamOpeningError::Refused),
             }
@@ -388,5 +442,193 @@ impl Future for OpeningBiStream {
     #[inline(always)]
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         Future::poll(self.0.as_mut(), cx)
+    }
+}
+
+#[cfg(all(test, feature = "self-signed"))]
+mod tests {
+    use super::*;
+    use crate::test_utils::session_pair;
+    use crate::Connection;
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    const MESSAGE: &[u8] = b"DEBIT 100.00;CREDIT 100.00;";
+
+    /// The first half of [`MESSAGE`]: on its own it leaves the books unbalanced.
+    const TRUNCATED: &[u8] = b"DEBIT 100.00;";
+
+    async fn within<F: Future>(future: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(2), future)
+            .await
+            .expect("completes in time")
+    }
+
+    async fn open_uni(connection: &Connection) -> SendStream {
+        within(connection.open_uni()).await.unwrap().await.unwrap()
+    }
+
+    async fn open_bi(connection: &Connection) -> BiStream {
+        BiStream::join(within(connection.open_bi()).await.unwrap().await.unwrap())
+    }
+
+    /// Reads `stream` until it ends, returning the bytes read and how the stream ended.
+    async fn read_to_end(stream: &mut RecvStream) -> (Vec<u8>, Result<(), StreamReadError>) {
+        within(async {
+            let mut received = Vec::new();
+            let mut buffer = [0; 64];
+            loop {
+                match stream.read(&mut buffer).await {
+                    Ok(Some(read)) => received.extend_from_slice(&buffer[..read]),
+                    Ok(None) => return (received, Ok(())),
+                    Err(error) => return (received, Err(error)),
+                }
+            }
+        })
+        .await
+    }
+
+    fn reset_on_drop() -> StreamReadError {
+        StreamReadError::Reset(VarInt::from_u32(0))
+    }
+
+    #[tokio::test]
+    async fn send_stream_dropped_part_way_through_a_message_is_reset() {
+        let (server, client) = session_pair(None, None).await;
+
+        let sender = tokio::spawn({
+            let client = client.clone();
+            async move {
+                let mut stream = open_uni(&client).await;
+                stream.write_all(TRUNCATED).await.unwrap();
+                std::future::pending::<()>().await;
+                stream.write_all(&MESSAGE[TRUNCATED.len()..]).await.unwrap();
+                stream.finish().await.unwrap();
+            }
+        });
+
+        let mut stream = within(server.accept_uni()).await.unwrap();
+        let mut received = [0; TRUNCATED.len()];
+        within(stream.read_exact(&mut received)).await.unwrap();
+        assert_eq!(received, TRUNCATED);
+
+        sender.abort();
+        assert!(sender.await.unwrap_err().is_cancelled());
+
+        assert_eq!(
+            read_to_end(&mut stream).await,
+            (Vec::new(), Err(reset_on_drop()))
+        );
+    }
+
+    #[tokio::test]
+    async fn finished_send_stream_ends_cleanly() {
+        let (server, client) = session_pair(None, None).await;
+
+        let mut stream = open_uni(&client).await;
+        stream.write_all(MESSAGE).await.unwrap();
+        within(stream.finish()).await.unwrap();
+        drop(stream);
+
+        let mut stream = within(server.accept_uni()).await.unwrap();
+        assert_eq!(read_to_end(&mut stream).await, (MESSAGE.to_vec(), Ok(())));
+    }
+
+    #[tokio::test]
+    async fn send_stream_is_finished_when_finish_is_called() {
+        let (server, client) = session_pair(None, None).await;
+
+        let mut stream = open_uni(&client).await;
+        stream.write_all(MESSAGE).await.unwrap();
+        drop(stream.finish());
+        drop(stream);
+
+        let mut stream = within(server.accept_uni()).await.unwrap();
+        assert_eq!(read_to_end(&mut stream).await, (MESSAGE.to_vec(), Ok(())));
+    }
+
+    #[tokio::test]
+    async fn send_stream_shut_down_through_async_write_ends_cleanly() {
+        let (server, client) = session_pair(None, None).await;
+
+        let mut stream = open_uni(&client).await;
+        AsyncWriteExt::write_all(&mut stream, MESSAGE)
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+        drop(stream);
+
+        let mut stream = within(server.accept_uni()).await.unwrap();
+        assert_eq!(read_to_end(&mut stream).await, (MESSAGE.to_vec(), Ok(())));
+    }
+
+    #[tokio::test]
+    async fn bi_stream_ends_its_sending_side_as_a_send_stream_does() {
+        let (server, client) = session_pair(None, None).await;
+
+        let mut request = open_bi(&client).await;
+        AsyncWriteExt::write_all(&mut request, b"BALANCE?")
+            .await
+            .unwrap();
+        request.shutdown().await.unwrap();
+
+        let mut reply = BiStream::join(within(server.accept_bi()).await.unwrap());
+        assert_eq!(
+            read_to_end(reply.recv_mut()).await,
+            (b"BALANCE?".to_vec(), Ok(()))
+        );
+        AsyncWriteExt::write_all(&mut reply, MESSAGE).await.unwrap();
+        reply.shutdown().await.unwrap();
+        drop(reply);
+
+        assert_eq!(
+            read_to_end(request.recv_mut()).await,
+            (MESSAGE.to_vec(), Ok(()))
+        );
+
+        let mut request = open_bi(&client).await;
+        request.send_mut().write_all(b"BALANCE?").await.unwrap();
+        within(request.send_mut().finish()).await.unwrap();
+
+        let (mut reply, mut server_recv) = within(server.accept_bi()).await.unwrap();
+        assert_eq!(
+            read_to_end(&mut server_recv).await,
+            (b"BALANCE?".to_vec(), Ok(()))
+        );
+        reply.write_all(TRUNCATED).await.unwrap();
+        drop(reply);
+
+        let (received, end) = read_to_end(request.recv_mut()).await;
+        assert!(TRUNCATED.starts_with(&received), "{received:?}");
+        assert_eq!(end, Err(reset_on_drop()));
+
+        let mut request = open_bi(&client).await;
+        AsyncWriteExt::write_all(&mut request, TRUNCATED)
+            .await
+            .unwrap();
+
+        let (_reply, mut server_recv) = within(server.accept_bi()).await.unwrap();
+        let mut received = [0; TRUNCATED.len()];
+        within(server_recv.read_exact(&mut received)).await.unwrap();
+        assert_eq!(received, TRUNCATED);
+        drop(request);
+
+        assert_eq!(
+            read_to_end(&mut server_recv).await,
+            (Vec::new(), Err(reset_on_drop()))
+        );
+    }
+
+    #[cfg(feature = "quinn")]
+    #[tokio::test]
+    async fn send_stream_reached_through_quinn_ends_as_quinn_ends_it() {
+        let (server, client) = session_pair(None, None).await;
+
+        let mut stream = open_uni(&client).await;
+        stream.quic_stream_mut().write_all(MESSAGE).await.unwrap();
+        drop(stream);
+
+        let mut stream = within(server.accept_uni()).await.unwrap();
+        assert_eq!(read_to_end(&mut stream).await, (MESSAGE.to_vec(), Ok(())));
     }
 }

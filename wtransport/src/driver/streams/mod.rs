@@ -45,7 +45,18 @@ impl QuicSendStream {
 
     #[inline(always)]
     pub async fn finish(&mut self) -> Result<(), StreamWriteError> {
+        self.queue_finish();
+        self.finished().await
+    }
+
+    /// Ends the stream after the data written so far, without waiting for the peer.
+    #[inline(always)]
+    pub fn queue_finish(&mut self) {
         let _ = self.0.finish();
+    }
+
+    /// Waits until the peer has acknowledged every byte of a finished stream.
+    pub async fn finished(&mut self) -> Result<(), StreamWriteError> {
         let result = self.stopped().await;
         if matches!(result, StreamWriteError::Closed) {
             Ok(())

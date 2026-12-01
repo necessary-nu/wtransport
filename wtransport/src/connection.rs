@@ -19,6 +19,10 @@
 //!
 //! Each stream can be independently cancelled by both side.
 //!
+//! A [`SendStream`] must be [finished](SendStream::finish) for the peer to see a clean end of the
+//! stream: one dropped before that is reset, so a message cut short is never mistaken for a
+//! complete one (see [Ending the stream](SendStream#ending-the-stream)).
+//!
 //! ### Examples
 //! #### Open a stream
 //! ```no_run
@@ -29,8 +33,9 @@
 //! // Open a bi-directional stream
 //! let (mut send_stream, mut recv_stream) = connection.open_bi().await?.await?;
 //!
-//! // Send data on the stream
+//! // Send data on the stream, then finish it
 //! send_stream.write_all(b"Hello, wtransport!").await?;
+//! send_stream.finish().await?;
 //!
 //! // Receive data from the stream
 //! let mut buffer = vec![0; 1024];
@@ -39,8 +44,9 @@
 //! // Open an uni-directional stream (can only send data)
 //! let mut send_stream = connection.open_uni().await?.await?;
 //!
-//! // Send data on the stream
+//! // Send data on the stream, then finish it
 //! send_stream.write_all(b"Hello, wtransport!").await?;
+//! send_stream.finish().await?;
 //! # Ok(())
 //! # }
 //! ```
@@ -56,6 +62,7 @@
 //!
 //! // Can send and receive data on peer's stream
 //! send_stream.write_all(b"Hello, wtransport!").await?;
+//! send_stream.finish().await?;
 //! # let mut buffer = vec![0; 1024];
 //! let bytes_read = recv_stream.read(&mut buffer).await?;
 //!

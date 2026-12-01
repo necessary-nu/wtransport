@@ -70,6 +70,7 @@ async fn handle_connection_impl(incoming_session: IncomingSession) -> Result<()>
                 info!("Received (bi) '{str_data}' from client");
 
                 stream.0.write_all(b"ACK").await?;
+                stream.0.finish().await?;
             }
             stream = connection.accept_uni() => {
                 let mut stream = stream?;
@@ -85,6 +86,7 @@ async fn handle_connection_impl(incoming_session: IncomingSession) -> Result<()>
 
                 let mut stream = connection.open_uni().await?.await?;
                 stream.write_all(b"ACK").await?;
+                stream.finish().await?;
             }
             dgram = connection.receive_datagram() => {
                 let dgram = dgram?;

@@ -228,10 +228,10 @@ impl Driver {
     }
 
     async fn result(&self) -> DriverError {
-        match self.driver_result.result().await {
-            Some(error) => error,
-            None => panic!("Driver worker panic!"),
-        }
+        self.driver_result
+            .result()
+            .await
+            .unwrap_or(DriverError::NotConnected)
     }
 }
 
@@ -255,6 +255,8 @@ mod worker {
     use wtransport_proto::stream_header::StreamHeader;
     use wtransport_proto::stream_header::StreamKind;
 
+    pub(super) const H3_INTERNAL_ERROR: quinn::VarInt = quinn::VarInt::from_u32(0x0102);
+
     pub struct Worker {
         quic_connection: quinn::Connection,
         ready_settings: mpsc::Sender<Settings>,
@@ -272,6 +274,7 @@ mod worker {
         /// they are aborted with it: otherwise a peer that never completes those bytes
         /// leaves a task holding the stream, and so the QUIC connection, open forever.
         stream_tasks: JoinSet<()>,
+        published: bool,
     }
 
     impl Worker {
@@ -298,6 +301,7 @@ mod worker {
                 remote_qpack_dec_stream: RemoteQPackDecStream::empty(),
                 connect_stream: ConnectStream::empty(),
                 stream_tasks: JoinSet::new(),
+                published: false,
             }
         }
 
@@ -326,6 +330,7 @@ mod worker {
             }
 
             self.driver_result.set(error);
+            self.published = true;
         }
 
         async fn run_impl(&mut self) -> Result<(), DriverError> {
@@ -687,7 +692,100 @@ mod worker {
             }
         }
     }
+
+    /// A worker dropped before [`Worker::run`] published its result has panicked, or its
+    /// runtime has shut down. Nothing serves the QUIC connection any more, so it is closed
+    /// rather than left half alive, and a result is published so that the driver's callers
+    /// get an error.
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            if self.published {
+                return;
+            }
+
+            debug!("Ended without a result");
+
+            // Closing first means a caller woken by the result finds the connection closed.
+            self.quic_connection.close(H3_INTERNAL_ERROR, b"");
+            self.driver_result.set(DriverError::NotConnected);
+        }
+    }
 }
 
 pub(crate) mod streams;
 pub(crate) mod utils;
+
+#[cfg(all(test, feature = "self-signed"))]
+mod tests {
+    use super::worker::H3_INTERNAL_ERROR;
+    use super::*;
+    use crate::test_utils::quic_connection_pair;
+    use std::time::Duration;
+
+    /// Checks that a driver whose worker is gone reports an error, and that both ends of
+    /// the QUIC connection see it closed.
+    async fn assert_worker_end_reported(
+        driver: &Driver,
+        quic_connection: &quinn::Connection,
+        client_connection: &quinn::Connection,
+    ) {
+        let error = tokio::time::timeout(Duration::from_secs(2), driver.accept_settings())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(error, DriverError::NotConnected));
+        assert_eq!(
+            quic_connection.close_reason(),
+            Some(quinn::ConnectionError::LocallyClosed)
+        );
+
+        let reason = tokio::time::timeout(Duration::from_secs(2), client_connection.closed())
+            .await
+            .unwrap();
+        assert!(matches!(
+            reason,
+            quinn::ConnectionError::ApplicationClosed(close)
+                if close.error_code == H3_INTERNAL_ERROR
+        ));
+    }
+
+    #[tokio::test]
+    async fn worker_dropped_before_running_closes_connection() {
+        let (quic_connection, client_connection) =
+            quic_connection_pair(quinn::TransportConfig::default()).await;
+
+        // Never driven, so the worker is dropped at shutdown without having run.
+        let worker_runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let driver = {
+            let _context = worker_runtime.enter();
+            Driver::init(quic_connection.clone())
+        };
+        worker_runtime.shutdown_background();
+
+        assert_worker_end_reported(&driver, &quic_connection, &client_connection).await;
+    }
+
+    #[tokio::test]
+    async fn worker_dropped_while_running_closes_connection() {
+        let (quic_connection, client_connection) =
+            quic_connection_pair(quinn::TransportConfig::default()).await;
+
+        let worker_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let driver = {
+            let _context = worker_runtime.enter();
+            Driver::init(quic_connection.clone())
+        };
+
+        // The worker's control stream reaching the client shows the worker has started.
+        client_connection.accept_uni().await.unwrap();
+        worker_runtime.shutdown_background();
+
+        assert_worker_end_reported(&driver, &quic_connection, &client_connection).await;
+    }
+}

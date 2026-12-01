@@ -216,10 +216,7 @@ impl Driver {
             Err(quinn::SendDatagramError::UnsupportedByPeer) => {
                 Err(SendDatagramError::UnsupportedByPeer)
             }
-            Err(quinn::SendDatagramError::Disabled) => {
-                unreachable!()
-            }
-
+            Err(quinn::SendDatagramError::Disabled) => Err(SendDatagramError::Disabled),
             Err(quinn::SendDatagramError::TooLarge) => Err(SendDatagramError::TooLarge),
             Err(quinn::SendDatagramError::ConnectionLost(_)) => {
                 Err(SendDatagramError::NotConnected)
@@ -729,6 +726,7 @@ mod tests {
     use super::worker::H3_INTERNAL_ERROR;
     use super::*;
     use crate::test_utils::quic_connection_pair;
+    use crate::test_utils::session_pair;
     use std::time::Duration;
 
     /// Checks that a driver whose worker is gone reports an error, and that both ends of
@@ -796,5 +794,22 @@ mod tests {
         worker_runtime.shutdown_background();
 
         assert_worker_end_reported(&driver, &quic_connection, &client_connection).await;
+    }
+
+    #[tokio::test]
+    async fn send_datagram_disabled_locally() {
+        let mut server_transport = quinn::TransportConfig::default();
+        server_transport.datagram_receive_buffer_size(None);
+        let (server_connection, client_connection) =
+            session_pair(Some(server_transport), None).await;
+
+        assert_eq!(
+            server_connection.send_datagram(b"datagram"),
+            Err(SendDatagramError::Disabled)
+        );
+        assert_eq!(
+            client_connection.send_datagram(b"datagram"),
+            Err(SendDatagramError::UnsupportedByPeer)
+        );
     }
 }

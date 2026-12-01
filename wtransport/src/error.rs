@@ -216,6 +216,11 @@ pub enum SendDatagramError {
     #[error("peer does not support datagrams")]
     UnsupportedByPeer,
 
+    /// Datagrams are disabled locally, by a QUIC transport configuration whose
+    /// `datagram_receive_buffer_size` is `None`.
+    #[error("datagrams disabled locally")]
+    Disabled,
+
     /// The datagram is larger than the connection can currently accommodate.
     #[error("datagram payload too large")]
     TooLarge,

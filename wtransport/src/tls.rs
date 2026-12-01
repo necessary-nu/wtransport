@@ -164,8 +164,41 @@ impl PrivateKey {
     ///
     /// If the file does not exist, it will be created. If the file exists,
     /// its contents will be truncated before writing.
+    ///
+    /// On Unix the file is readable and writable by its owner only (mode `0600`):
+    /// a new file is created with that mode, and an existing file is narrowed to it
+    /// before it is truncated and the key is written. If the permissions of an existing
+    /// file cannot be changed (for instance, it belongs to another user), an error is
+    /// returned and the file is left untouched.
     pub async fn store_secret_pemfile(&self, filepath: impl AsRef<Path>) -> std::io::Result<()> {
-        tokio::fs::write(filepath, self.to_secret_pem()).await
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            use tokio::io::AsyncWriteExt;
+
+            const OWNER_ONLY: u32 = 0o600;
+
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(OWNER_ONLY)
+                .open(filepath)
+                .await?;
+
+            // `mode` above only applies when the file is created, and the umask may
+            // have narrowed it further; this sets the exact mode in both cases.
+            file.set_permissions(std::fs::Permissions::from_mode(OWNER_ONLY))
+                .await?;
+            file.set_len(0).await?;
+            file.write_all(self.to_secret_pem().as_bytes()).await?;
+            file.flush().await
+        }
+
+        #[cfg(not(unix))]
+        {
+            tokio::fs::write(filepath, self.to_secret_pem()).await
+        }
     }
 
     /// Returns a reference to the DER-encoded binary data of the private key.
@@ -1369,5 +1402,74 @@ mod tests {
             97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113,
             114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 64
         ])));
+    }
+
+    #[cfg(unix)]
+    mod secret_pemfile {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+
+        /// A path under the system temporary directory that no other test uses. The file
+        /// is removed when this is dropped.
+        struct TempPath(PathBuf);
+
+        impl TempPath {
+            fn new(name: &str) -> Self {
+                let path = std::env::temp_dir().join(format!(
+                    "wtransport-tls-{}-{}-{name}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos(),
+                ));
+                let _ = std::fs::remove_file(&path);
+                Self(path)
+            }
+        }
+
+        impl Drop for TempPath {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        fn file_mode(path: &Path) -> u32 {
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+        }
+
+        #[tokio::test]
+        async fn new_file_is_owner_only() {
+            let path = TempPath::new("new-key.pem");
+            let key = PrivateKey::from_der_pkcs8(b"not-a-real-key".to_vec());
+
+            key.store_secret_pemfile(&path.0).await.unwrap();
+
+            let mode = file_mode(&path.0);
+            assert_eq!(mode, 0o600, "mode {mode:o}");
+            assert_eq!(
+                std::fs::read_to_string(&path.0).unwrap(),
+                key.to_secret_pem()
+            );
+        }
+
+        #[tokio::test]
+        async fn existing_file_is_narrowed_to_owner_only() {
+            let path = TempPath::new("existing-key.pem");
+            std::fs::write(&path.0, "x".repeat(4096)).unwrap();
+            std::fs::set_permissions(&path.0, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(file_mode(&path.0), 0o644);
+
+            let key = PrivateKey::from_der_pkcs8(b"not-a-real-key".to_vec());
+            key.store_secret_pemfile(&path.0).await.unwrap();
+
+            let mode = file_mode(&path.0);
+            assert_eq!(mode, 0o600, "mode {mode:o}");
+            assert_eq!(
+                std::fs::read_to_string(&path.0).unwrap(),
+                key.to_secret_pem()
+            );
+        }
     }
 }

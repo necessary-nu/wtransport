@@ -31,7 +31,9 @@ async fn main() -> Result<()> {
 
     println!(
         "Certificate serial: {}",
-        identity.certificate_chain().as_slice()[0].serial()
+        identity.certificate_chain().as_slice()[0]
+            .serial()
+            .context("cannot parse the generated certificate")?
     );
 
     println!(

@@ -86,11 +86,15 @@ impl Certificate {
     }
 
     /// Retrieves the serial number of the certificate as a string.
-    pub fn serial(&self) -> String {
+    ///
+    /// Returns `None` if the certificate cannot be parsed as X.509. This can happen for a
+    /// certificate presented by a peer (see
+    /// [`Connection::peer_identity`](crate::Connection::peer_identity)): those are accepted
+    /// by the TLS stack without going through the stricter parser used here.
+    pub fn serial(&self) -> Option<String> {
         X509Certificate::from_der(&self.0)
-            .expect("valid der")
-            .1
-            .raw_serial_as_string()
+            .ok()
+            .map(|(_, certificate)| certificate.raw_serial_as_string())
     }
 
     /// Converts the X.509 certificate to the PEM (Privacy-Enhanced Mail) format.
@@ -1365,6 +1369,29 @@ mod tests {
                 key_der
             );
         }
+    }
+
+    #[test]
+    fn unparseable_peer_certificate_has_no_serial() {
+        let certificate =
+            Certificate::from_rustls_pki(CertificateDer::from(b"not-a-certificate".to_vec()));
+
+        assert_eq!(certificate.serial(), None);
+        assert_eq!(format!("{certificate:?}"), "Certificate { serial: None }");
+
+        let chain = CertificateChain::single(certificate);
+        assert!(format!("{chain:?}").contains("serial: None"));
+    }
+
+    #[cfg(feature = "self-signed")]
+    #[test]
+    fn parseable_certificate_has_serial() {
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+        let certificate = &identity.certificate_chain().as_slice()[0];
+
+        let serial = certificate.serial().unwrap();
+        assert!(!serial.is_empty());
+        assert!(format!("{certificate:?}").contains(&serial));
     }
 
     #[test]

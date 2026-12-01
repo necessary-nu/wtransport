@@ -55,6 +55,7 @@ use std::net::UdpSocket;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+use wtransport_proto::WEBTRANSPORT_ALPN;
 
 /// Alias of [`crate::tls::rustls::ServerConfig`].
 pub type TlsServerConfig = rustls::ServerConfig;
@@ -154,6 +155,16 @@ fn default_transport_config() -> quinn::TransportConfig {
     let mut transport_config = quinn::TransportConfig::default();
     transport_config.receive_window(quinn::VarInt::from_u32(DEFAULT_RECEIVE_WINDOW));
     transport_config
+}
+
+/// Names the WebTransport ALPN protocol in a caller's TLS configuration that names none.
+///
+/// With no protocols a server takes only clients that offer none and a client offers none,
+/// while this crate speaks nothing but HTTP/3.
+fn default_alpn(alpn_protocols: &mut Vec<Vec<u8>>) {
+    if alpn_protocols.is_empty() {
+        alpn_protocols.push(WEBTRANSPORT_ALPN.to_vec());
+    }
 }
 
 /// Server configuration.
@@ -433,6 +444,12 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     /// Generally, it is recommended to use the [`with_identity`](Self::with_identity) method
     /// to configure TLS with safe defaults and an TLS [`Identity`].
     ///
+    /// # ALPN
+    ///
+    /// If `tls_config` has no [`alpn_protocols`](rustls::ServerConfig::alpn_protocols), they
+    /// are set to [`WEBTRANSPORT_ALPN`], so the server refuses clients that do not offer
+    /// HTTP/3. Protocols the caller set are kept as they are.
+    ///
     /// # Example
     ///
     /// ```no_run
@@ -454,8 +471,9 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     /// ```
     pub fn with_custom_tls(
         self,
-        tls_config: TlsServerConfig,
+        mut tls_config: TlsServerConfig,
     ) -> ServerConfigBuilder<states::WantsTransportConfigServer> {
+        default_alpn(&mut tls_config.alpn_protocols);
         let quic_endpoint_config = quinn::EndpointConfig::default();
         let quic_transport_config = default_transport_config();
 
@@ -546,20 +564,28 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     /// open (about 250 MB per connection with quinn's defaults) before the application reads
     /// anything. Bound it with [`QuicTransportConfig::receive_window`] or
     /// [`receive_window`](ServerConfigBuilder::receive_window).
+    ///
+    /// # ALPN
+    ///
+    /// If `tls_config` has no [`alpn_protocols`](rustls::ServerConfig::alpn_protocols), they
+    /// are set to [`WEBTRANSPORT_ALPN`], so the server refuses clients that do not offer
+    /// HTTP/3. Protocols the caller set are kept as they are.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_custom_tls_and_transport(
         self,
-        tls_config: TlsServerConfig,
+        mut tls_config: TlsServerConfig,
         quic_transport_config: QuicTransportConfig,
     ) -> ServerConfigBuilder<states::WantsTransportConfigServer> {
+        default_alpn(&mut tls_config.alpn_protocols);
         let quic_endpoint_config = quinn::EndpointConfig::default();
         self.with(tls_config, quic_endpoint_config, quic_transport_config)
     }
 
     /// Directly builds [`ServerConfig`] skipping TLS and transport configuration.
     ///
-    /// Both TLS and transport configuration is given by [`quic_config`](QuicServerConfig).
+    /// Both TLS and transport configuration is given by [`quic_config`](QuicServerConfig). Its
+    /// TLS configuration is used as given, so it has to name the ALPN protocols itself.
     ///
     /// # Receive limits
     ///
@@ -1091,10 +1117,17 @@ impl ClientConfigBuilder<states::WantsRootStore> {
     ///
     /// For most use cases, it is recommended to use the [`with_native_certs`](Self::with_native_certs)
     /// method to configure TLS with safe defaults.
+    ///
+    /// # ALPN
+    ///
+    /// If `tls_config` has no [`alpn_protocols`](rustls::ClientConfig::alpn_protocols), they
+    /// are set to [`WEBTRANSPORT_ALPN`], so the client offers HTTP/3 and refuses servers that
+    /// do not select it. Protocols the caller set are kept as they are.
     pub fn with_custom_tls(
         self,
-        tls_config: TlsClientConfig,
+        mut tls_config: TlsClientConfig,
     ) -> ClientConfigBuilder<states::WantsTransportConfigClient> {
+        default_alpn(&mut tls_config.alpn_protocols);
         let endpoint_config = quinn::EndpointConfig::default();
         let transport_config = default_transport_config();
 
@@ -1171,20 +1204,28 @@ impl ClientConfigBuilder<states::WantsRootStore> {
     /// may open (about 250 MB per connection with quinn's defaults) before the application reads
     /// anything. Bound it with [`QuicTransportConfig::receive_window`] or
     /// [`receive_window`](ClientConfigBuilder::receive_window).
+    ///
+    /// # ALPN
+    ///
+    /// If `tls_config` has no [`alpn_protocols`](rustls::ClientConfig::alpn_protocols), they
+    /// are set to [`WEBTRANSPORT_ALPN`], so the client offers HTTP/3 and refuses servers that
+    /// do not select it. Protocols the caller set are kept as they are.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_custom_tls_and_transport(
         self,
-        tls_config: TlsClientConfig,
+        mut tls_config: TlsClientConfig,
         quic_transport_config: QuicTransportConfig,
     ) -> ClientConfigBuilder<states::WantsTransportConfigClient> {
+        default_alpn(&mut tls_config.alpn_protocols);
         let quic_endpoint_config = quinn::EndpointConfig::default();
         self.with(tls_config, quic_endpoint_config, quic_transport_config)
     }
 
     /// Directly builds [`ClientConfig`] skipping TLS and transport configuration.
     ///
-    /// Both TLS and transport configuration is given by [`quic_config`](QuicClientConfig).
+    /// Both TLS and transport configuration is given by [`quic_config`](QuicClientConfig). Its
+    /// TLS configuration is used as given, so it has to name the ALPN protocols itself.
     ///
     /// # Receive limits
     ///
@@ -1551,27 +1592,63 @@ mod tests {
         transport_config
     }
 
+    /// Runs a handshake between plain QUIC endpoints with `server_config` and `client_config`,
+    /// returning its outcome on the server's and on the client's side.
+    async fn try_quic_pair(
+        server_config: quinn::ServerConfig,
+        client_config: quinn::ClientConfig,
+    ) -> (
+        Result<quinn::Connection, quinn::ConnectionError>,
+        Result<quinn::Connection, quinn::ConnectionError>,
+    ) {
+        let server = quinn::Endpoint::server(server_config, localhost()).unwrap();
+        let client = quinn::Endpoint::client(localhost()).unwrap();
+        let connecting = client
+            .connect_with(client_config, server.local_addr().unwrap(), "localhost")
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(async { server.accept().await.unwrap().await }, connecting)
+        })
+        .await
+        .expect("the handshake ends")
+    }
+
     /// Connects plain QUIC endpoints that use the QUIC configurations of `server_config` and
     /// `client_config`, returning the server's and the client's side of the connection.
     async fn quic_pair(
         server_config: ServerConfig,
         client_config: ClientConfig,
     ) -> (quinn::Connection, quinn::Connection) {
-        let server = quinn::Endpoint::server(server_config.quic_config, localhost()).unwrap();
-        let client = quinn::Endpoint::client(localhost()).unwrap();
-        let connecting = client
-            .connect_with(
-                client_config.quic_config,
-                server.local_addr().unwrap(),
-                "localhost",
-            )
-            .unwrap();
+        let (server_connection, client_connection) =
+            try_quic_pair(server_config.quic_config, client_config.quic_config).await;
+        (server_connection.unwrap(), client_connection.unwrap())
+    }
 
-        let (server_connection, client_connection) = tokio::join!(
-            async { server.accept().await.unwrap().await.unwrap() },
-            connecting
+    fn alpn(connection: &quinn::Connection) -> Option<Vec<u8>> {
+        connection
+            .handshake_data()
+            .unwrap()
+            .downcast::<quinn::crypto::rustls::HandshakeData>()
+            .unwrap()
+            .protocol
+    }
+
+    fn server_tls(identity: Identity, alpn_protocols: &[&[u8]]) -> TlsServerConfig {
+        let mut tls_config = crate::tls::server::build_default_tls_config(identity);
+        tls_config.alpn_protocols = alpn_protocols.iter().map(|p| p.to_vec()).collect();
+        tls_config
+    }
+
+    fn client_tls(server_hash: Sha256Digest, alpn_protocols: &[&[u8]]) -> TlsClientConfig {
+        let mut tls_config = crate::tls::client::build_default_tls_config(
+            Arc::new(rustls::RootCertStore::empty()),
+            Some(Arc::new(crate::tls::client::ServerHashVerification::new([
+                server_hash,
+            ]))),
         );
-        (server_connection, client_connection.unwrap())
+        tls_config.alpn_protocols = alpn_protocols.iter().map(|p| p.to_vec()).collect();
+        tls_config
     }
 
     /// Opens `count` unidirectional and `count` bidirectional streams on `connection`, starts
@@ -1768,5 +1845,94 @@ mod tests {
             assert!(is_pending(connection.open_uni()).await);
             assert!(is_pending(connection.open_bi()).await);
         }
+    }
+
+    #[test]
+    fn custom_tls_gets_the_webtransport_alpn_only_when_it_names_none() {
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+        let hash = identity.certificate_chain().as_slice()[0].hash();
+        let server = || ServerConfig::builder().with_bind_address(localhost());
+        let client = || ClientConfig::builder().with_bind_address(localhost());
+
+        let webtransport: &[&[u8]] = &[WEBTRANSPORT_ALPN];
+        let custom: &[&[u8]] = &[b"custom", b"h3"];
+        for (configured, expected) in [(&[][..], webtransport), (custom, custom)] {
+            let expected: Vec<Vec<u8>> = expected.iter().map(|p| p.to_vec()).collect();
+            let server_tls = || server_tls(identity.clone_identity(), configured);
+            let client_tls = || client_tls(hash.clone(), configured);
+
+            let builder = server().with_custom_tls(server_tls());
+            assert_eq!(builder.0.tls_config.alpn_protocols, expected);
+            let builder = client().with_custom_tls(client_tls());
+            assert_eq!(builder.0.tls_config.alpn_protocols, expected);
+
+            #[cfg(feature = "quinn")]
+            {
+                let builder = server()
+                    .with_custom_tls_and_transport(server_tls(), QuicTransportConfig::default());
+                assert_eq!(builder.0.tls_config.alpn_protocols, expected);
+                let builder = client()
+                    .with_custom_tls_and_transport(client_tls(), QuicTransportConfig::default());
+                assert_eq!(builder.0.tls_config.alpn_protocols, expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn server_with_custom_tls_without_alpn_takes_only_webtransport_clients() {
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+        let hash = identity.certificate_chain().as_slice()[0].hash();
+        let server_config = || {
+            ServerConfig::builder()
+                .with_bind_address(localhost())
+                .with_custom_tls(server_tls(identity.clone_identity(), &[]))
+                .build()
+                .quic_config
+        };
+        let client_config = |alpn_protocols: &[&[u8]]| {
+            let tls_config = client_tls(hash.clone(), alpn_protocols);
+            quinn::ClientConfig::new(Arc::new(
+                quinn::crypto::rustls::QuicClientConfig::try_from(tls_config).unwrap(),
+            ))
+        };
+
+        for refused in [&[][..], &[b"h2".as_slice()][..]] {
+            let (server_connection, client_connection) =
+                try_quic_pair(server_config(), client_config(refused)).await;
+            assert!(server_connection.is_err());
+            assert!(client_connection.is_err());
+        }
+
+        let (server_connection, client_connection) =
+            try_quic_pair(server_config(), client_config(&[WEBTRANSPORT_ALPN])).await;
+        assert_eq!(
+            alpn(&server_connection.unwrap()).as_deref(),
+            Some(WEBTRANSPORT_ALPN.as_slice())
+        );
+        assert_eq!(
+            alpn(&client_connection.unwrap()).as_deref(),
+            Some(WEBTRANSPORT_ALPN.as_slice())
+        );
+    }
+
+    #[tokio::test]
+    async fn client_with_custom_tls_without_alpn_offers_webtransport() {
+        let (server_builder, hash) = self_signed_server();
+        let client_config = ClientConfig::builder()
+            .with_bind_address(localhost())
+            .with_custom_tls(client_tls(hash, &[]))
+            .build();
+
+        let (server_connection, client_connection) =
+            quic_pair(server_builder.build(), client_config).await;
+
+        assert_eq!(
+            alpn(&server_connection).as_deref(),
+            Some(WEBTRANSPORT_ALPN.as_slice())
+        );
+        assert_eq!(
+            alpn(&client_connection).as_deref(),
+            Some(WEBTRANSPORT_ALPN.as_slice())
+        );
     }
 }

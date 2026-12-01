@@ -163,21 +163,33 @@ impl Decoder {
             return Ok((flags, value));
         }
 
-        let mut power = 0;
+        let mut shift = 0;
         loop {
+            // Any further continuation byte lands at or beyond the width of `usize`, so
+            // the encoding is too long to be valid (RFC 7541 §5.1).
+            if shift >= usize::BITS {
+                return Err(DecodingError::IntegerOverflow);
+            }
+
             let byte = bytes_reader
                 .get_bytes(1)
                 .ok_or(DecodingError::UnexpectedFin)?[0] as usize;
 
-            value = value
-                .checked_add((byte & 0x7F) << power)
-                .ok_or(DecodingError::IntegerOverflow)?;
+            let chunk = byte & 0x7F;
+            let shifted = chunk << shift;
+            if shifted >> shift != chunk {
+                return Err(DecodingError::IntegerOverflow);
+            }
 
-            power += 7;
+            value = value
+                .checked_add(shifted)
+                .ok_or(DecodingError::IntegerOverflow)?;
 
             if byte & 0x80 == 0 {
                 break;
             }
+
+            shift += 7;
         }
 
         Ok((flags, value))
@@ -467,7 +479,9 @@ mod tests {
     use super::*;
     use rand::random;
     use rand::rng;
+    use rand::rngs::SmallRng;
     use rand::Rng;
+    use rand::SeedableRng;
 
     #[test]
     fn decode_field_line_type() {
@@ -538,6 +552,82 @@ mod tests {
             {
                 break;
             }
+        }
+    }
+
+    /// A field section prefix of zero, then an indexed static field line whose saturated
+    /// index prefix is followed by `continuations` bytes of `0x80` and then `last`.
+    fn indexed_field_line(continuations: usize, last: u8) -> Vec<u8> {
+        let mut data = vec![0x00, 0x00, 0xFF];
+        data.extend(std::iter::repeat_n(0x80, continuations));
+        data.push(last);
+        data
+    }
+
+    #[test]
+    fn integer_too_long() {
+        for last in [0x00, 0x01] {
+            let mut data = vec![0xFF];
+            data.extend([0x80; 10]);
+            data.push(last);
+
+            assert!(matches!(
+                Decoder::decode_integer::<8, _>(&mut data.as_slice()),
+                Err(DecodingError::IntegerOverflow)
+            ));
+            assert!(matches!(
+                Decoder::decode(indexed_field_line(10, last)),
+                Err(DecodingError::IntegerOverflow)
+            ));
+        }
+    }
+
+    #[test]
+    fn integer_shift_out_of_range() {
+        // The last byte is shifted by 63, which keeps only the lowest bit of its 7.
+        let mut data = vec![0xFF];
+        data.extend([0x80; 9]);
+        data.push(0x02);
+
+        assert!(matches!(
+            Decoder::decode_integer::<8, _>(&mut data.as_slice()),
+            Err(DecodingError::IntegerOverflow)
+        ));
+        assert!(matches!(
+            Decoder::decode(indexed_field_line(9, 0x02)),
+            Err(DecodingError::IntegerOverflow)
+        ));
+    }
+
+    #[test]
+    fn decode_does_not_panic() {
+        // Saturated prefixes for each field line representation, and continuation bytes.
+        const BIASED: [u8; 10] = [0xFF, 0xFE, 0x81, 0x80, 0x7F, 0x5F, 0x3F, 0x2F, 0x27, 0x00];
+
+        // Much cheaper than the thread RNG in an unoptimised test build.
+        let mut rng = SmallRng::from_os_rng();
+        let mut data = Vec::new();
+
+        for i in 0..300_000 {
+            data.clear();
+
+            let len = rng.random_range(0..48);
+            data.extend((0..len).map(|_| {
+                if rng.random() {
+                    BIASED[rng.random_range(0..BIASED.len())]
+                } else {
+                    rng.random()
+                }
+            }));
+
+            // A zero Required Insert Count and Base reach the field lines.
+            if i % 2 == 0 && len >= 2 {
+                data[0] = 0x00;
+                data[1] = 0x00;
+            }
+
+            let result = std::panic::catch_unwind(|| Decoder::decode(&data));
+            assert!(result.is_ok(), "decoding {data:02x?} panicked");
         }
     }
 

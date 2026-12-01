@@ -207,8 +207,21 @@ impl PrivateKey {
     }
 
     /// Converts the private key to PEM format.
+    ///
+    /// The PEM label names the key's encoding: `PRIVATE KEY` for PKCS#8,
+    /// `RSA PRIVATE KEY` for PKCS#1 and `EC PRIVATE KEY` for SEC1, so that
+    /// [`PrivateKey::load_pemfile`] reads the key back in the same encoding.
     pub fn to_secret_pem(&self) -> String {
-        pem_encode(&Pem::new("PRIVATE KEY", self.secret_der()))
+        let label = match &self.0 {
+            PrivateKeyDer::Pkcs8(_) => "PRIVATE KEY",
+            PrivateKeyDer::Pkcs1(_) => "RSA PRIVATE KEY",
+            PrivateKeyDer::Sec1(_) => "EC PRIVATE KEY",
+            // `PrivateKeyDer` is non-exhaustive. A `PrivateKey` holds PKCS#8 DER or the
+            // result of `PrivateKeyDer::from_pem_slice`, which yields only the variants above.
+            _ => "PRIVATE KEY",
+        };
+
+        pem_encode(&Pem::new(label, self.secret_der()))
     }
 
     /// Clones this private key.
@@ -1318,6 +1331,41 @@ pub use rustls;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_pem_label_matches_key_encoding() {
+        use rustls_pki_types::PrivatePkcs1KeyDer;
+        use rustls_pki_types::PrivateSec1KeyDer;
+
+        let der = b"not-a-real-key".to_vec();
+        let keys = [
+            (
+                "PRIVATE KEY",
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der.clone())),
+            ),
+            (
+                "RSA PRIVATE KEY",
+                PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(der.clone())),
+            ),
+            (
+                "EC PRIVATE KEY",
+                PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(der.clone())),
+            ),
+        ];
+
+        for (label, key_der) in keys {
+            let pem = PrivateKey(key_der.clone_key()).to_secret_pem();
+
+            assert!(
+                pem.starts_with(&format!("-----BEGIN {label}-----")),
+                "{pem}"
+            );
+            assert_eq!(
+                PrivateKeyDer::from_pem_slice(pem.as_bytes()).unwrap(),
+                key_der
+            );
+        }
+    }
 
     #[test]
     fn invalid_certificate() {

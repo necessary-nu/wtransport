@@ -136,10 +136,9 @@ impl Driver {
                 stream.session_id()
             );
 
-            stream
+            let _ = stream
                 .into_stream()
-                .stop(ErrorCode::BufferedStreamRejected.to_code())
-                .expect("Stream not already stopped");
+                .stop(ErrorCode::BufferedStreamRejected.to_code());
         }
     }
 
@@ -161,11 +160,10 @@ impl Driver {
                 stream.session_id()
             );
 
-            stream
+            let _ = stream
                 .into_stream()
                 .1
-                .stop(ErrorCode::BufferedStreamRejected.to_code())
-                .expect("Stream not already stopped");
+                .stop(ErrorCode::BufferedStreamRejected.to_code());
         }
     }
 
@@ -627,9 +625,7 @@ mod worker {
                         // section that QPACK fails to decode stays a connection error.
                         Err(ErrorCode::Message) => {
                             debug!("Malformed request headers: stream rejected");
-                            stream
-                                .stop(ErrorCode::Message.to_code())
-                                .expect("Stream not already stopped");
+                            let _ = stream.stop(ErrorCode::Message.to_code());
                             return Ok(());
                         }
                         Err(error_code) => return Err(DriverError::Proto(error_code)),
@@ -644,16 +640,12 @@ mod worker {
                     let stream_session = match SessionRequest::try_from(headers) {
                         Ok(session_request) => stream.into_session(session_request),
                         Err(HeadersParseError::MethodNotConnect) => {
-                            stream
-                                .stop(ErrorCode::RequestRejected.to_code())
-                                .expect("Stream not already stopped");
+                            let _ = stream.stop(ErrorCode::RequestRejected.to_code());
                             return Ok(());
                         }
                         // TODO(biagio): we might have more granularity with errors
                         Err(_) => {
-                            stream
-                                .stop(ErrorCode::Message.to_code())
-                                .expect("Stream not already stopped");
+                            let _ = stream.stop(ErrorCode::Message.to_code());
                             return Ok(());
                         }
                     };
@@ -662,9 +654,7 @@ mod worker {
                         Ok(()) => {}
                         Err(TrySendError::Full(mut stream)) => {
                             debug!("Discarding session request: sessions queue is full");
-                            stream
-                                .stop(ErrorCode::RequestRejected.to_code())
-                                .expect("Stream not already stopped");
+                            let _ = stream.stop(ErrorCode::RequestRejected.to_code());
                         }
                         Err(TrySendError::Closed(_)) => return Err(DriverError::NotConnected),
                     }

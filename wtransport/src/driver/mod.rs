@@ -160,10 +160,10 @@ impl Driver {
                 stream.session_id()
             );
 
-            let _ = stream
-                .into_stream()
-                .1
-                .stop(ErrorCode::BufferedStreamRejected.to_code());
+            let (mut send, mut recv) = stream.into_stream();
+            let code = ErrorCode::BufferedStreamRejected.to_code();
+            let _ = recv.stop(code);
+            let _ = send.reset(code);
         }
     }
 
@@ -625,7 +625,7 @@ mod worker {
                         // section that QPACK fails to decode stays a connection error.
                         Err(ErrorCode::Message) => {
                             debug!("Malformed request headers: stream rejected");
-                            let _ = stream.stop(ErrorCode::Message.to_code());
+                            refuse_request(&mut stream, ErrorCode::Message);
                             return Ok(());
                         }
                         Err(error_code) => return Err(DriverError::Proto(error_code)),
@@ -640,12 +640,12 @@ mod worker {
                     let stream_session = match SessionRequest::try_from(headers) {
                         Ok(session_request) => stream.into_session(session_request),
                         Err(HeadersParseError::MethodNotConnect) => {
-                            let _ = stream.stop(ErrorCode::RequestRejected.to_code());
+                            refuse_request(&mut stream, ErrorCode::RequestRejected);
                             return Ok(());
                         }
                         // TODO(biagio): we might have more granularity with errors
                         Err(_) => {
-                            let _ = stream.stop(ErrorCode::Message.to_code());
+                            refuse_request(&mut stream, ErrorCode::Message);
                             return Ok(());
                         }
                     };
@@ -654,7 +654,9 @@ mod worker {
                         Ok(()) => {}
                         Err(TrySendError::Full(mut stream)) => {
                             debug!("Discarding session request: sessions queue is full");
-                            let _ = stream.stop(ErrorCode::RequestRejected.to_code());
+                            let code = ErrorCode::RequestRejected.to_code();
+                            let _ = stream.stop(code);
+                            stream.reset(code);
                         }
                         Err(TrySendError::Closed(_)) => return Err(DriverError::NotConnected),
                     }
@@ -696,6 +698,15 @@ mod worker {
                 }
             }
         }
+    }
+
+    /// Refuses a request stream: stops the request and resets the response with the same
+    /// code. A response half left to finish cleanly would end with a FIN and no HEADERS, which
+    /// does not tell the peer that the request was refused.
+    fn refuse_request(stream: &mut StreamBiRemoteH3, error_code: ErrorCode) {
+        let code = error_code.to_code();
+        let _ = stream.stop(code);
+        stream.reset(code);
     }
 
     /// A worker dropped before [`Worker::run`] published its result has panicked, or its
@@ -844,6 +855,103 @@ mod tests {
         let (mut send, recv) = connection.open_bi().await.unwrap();
         send.write_all(&buffer).await.unwrap();
         (send, recv)
+    }
+
+    /// Asserts that the server refuses a request stream with `error_code`: it stops the
+    /// request and resets the response, rather than ending it with a clean FIN.
+    async fn assert_refused(
+        send: quinn::SendStream,
+        mut recv: quinn::RecvStream,
+        error_code: ErrorCode,
+    ) {
+        let code = varint_w2q(error_code.to_code());
+        let (stopped, read) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(send.stopped(), recv.read_to_end(usize::MAX))
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(stopped.unwrap(), Some(code));
+        assert!(
+            matches!(
+                read,
+                Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(reset))) if reset == code
+            ),
+            "response half: {read:?}"
+        );
+    }
+
+    fn session_id(session_stream_id: u32) -> SessionId {
+        SessionId::try_from_session_stream(crate::StreamId::new(crate::VarInt::from_u32(
+            session_stream_id,
+        )))
+        .unwrap()
+    }
+
+    const CONNECT: [(&str, &str); 5] = [
+        (":method", "CONNECT"),
+        (":scheme", "https"),
+        (":protocol", "webtransport"),
+        (":authority", "localhost"),
+        (":path", "/session"),
+    ];
+
+    #[tokio::test]
+    async fn refused_request_streams_are_reset() {
+        let (quic_connection, client_connection) =
+            quic_connection_pair(quinn::TransportConfig::default()).await;
+        let _driver = Driver::init(quic_connection);
+        let _control = open_client_control_stream(&client_connection).await;
+
+        let duplicated_path = [CONNECT.as_slice(), &[(":path", "/admin")]].concat();
+        let without_protocol: Vec<_> = CONNECT
+            .into_iter()
+            .filter(|(name, _)| *name != ":protocol")
+            .collect();
+        let get = [
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", "localhost"),
+            (":path", "/"),
+        ];
+
+        for (field_lines, error_code) in [
+            (duplicated_path.as_slice(), ErrorCode::Message),
+            (without_protocol.as_slice(), ErrorCode::Message),
+            (get.as_slice(), ErrorCode::RequestRejected),
+        ] {
+            let (send, recv) = send_headers(&client_connection, field_lines).await;
+            assert_refused(send, recv, error_code).await;
+        }
+
+        // Nothing takes the session request that reaches the driver first, so the other one
+        // is refused.
+        let (first_send, first_recv) = send_headers(&client_connection, &CONNECT).await;
+        let (second_send, second_recv) = send_headers(&client_connection, &CONNECT).await;
+        tokio::select! {
+            () = assert_refused(first_send, first_recv, ErrorCode::RequestRejected) => {}
+            () = assert_refused(second_send, second_recv, ErrorCode::RequestRejected) => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn bi_stream_of_another_session_is_reset() {
+        let (quic_connection, client_connection) =
+            quic_connection_pair(quinn::TransportConfig::default()).await;
+        let driver = Driver::init(quic_connection);
+        let _control = open_client_control_stream(&client_connection).await;
+
+        let mut buffer = Vec::new();
+        Frame::new_webtransport(session_id(4))
+            .write(&mut buffer)
+            .unwrap();
+        let (mut send, recv) = client_connection.open_bi().await.unwrap();
+        send.write_all(&buffer).await.unwrap();
+
+        tokio::select! {
+            _ = driver.accept_bi(session_id(0)) => panic!("no stream of session 0 was opened"),
+            () = assert_refused(send, recv, ErrorCode::BufferedStreamRejected) => {}
+        }
     }
 
     #[tokio::test]

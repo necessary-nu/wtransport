@@ -362,6 +362,10 @@ pub mod biremote {
             self.stream.1.stop(error_code)
         }
 
+        pub fn reset(&mut self, error_code: VarInt) {
+            let _ = self.stream.0.reset(error_code);
+        }
+
         pub fn upgrade(self, session_id: SessionId) -> StreamBiRemoteWT {
             StreamBiRemoteWT {
                 stream: self.stream,

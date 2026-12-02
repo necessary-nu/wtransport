@@ -1557,6 +1557,7 @@ pub mod error {
     ///
     /// See [`Identity::new`](super::Identity::new).
     #[derive(Debug, thiserror::Error)]
+    #[non_exhaustive]
     pub enum InvalidIdentity {
         /// The certificate chain holds no certificate.
         #[error("the certificate chain holds no certificate")]

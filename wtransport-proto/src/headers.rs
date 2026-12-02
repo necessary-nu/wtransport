@@ -49,6 +49,7 @@ const PSEUDO_HEADERS: &[&str] = &[
 /// [`Headers::insert`] takes a `host` field of any value, and a request built from such
 /// headers is refused by a peer that checks it, this crate among them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum InvalidHeader {
     /// The name, once lower-cased, is empty or is not a token (RFC 9110 §5.6.2).
     #[error("header name is not a token")]
@@ -94,6 +95,7 @@ pub enum InvalidHeader {
 ///
 /// It names the rule and never the name or value of a field, so it can be logged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum ReceiveError {
     /// QPACK cannot decode the field section.
     #[error("field section cannot be decoded")]

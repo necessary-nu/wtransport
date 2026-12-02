@@ -189,6 +189,7 @@ impl ConnectingError {
 /// How a server rejected a session request, in
 /// [`ConnectingError::SessionRejected`].
 #[derive(thiserror::Error, Debug, Clone, Copy, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum SessionRejection {
     /// The server answered with this status, which is not a success (`2xx`).
     ///
@@ -219,6 +220,7 @@ pub enum SessionRejection {
 /// [`SessionRequest::accept`](crate::endpoint::SessionRequest::accept) or
 /// [`SessionRequest::accept_with_headers`](crate::endpoint::SessionRequest::accept_with_headers).
 #[derive(thiserror::Error, Debug, Clone, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum AcceptError {
     /// The response is too large to send. No response was sent: the server closed the
     /// connection with `H3_INTERNAL_ERROR`, so the client is not left waiting for one.
@@ -250,6 +252,7 @@ impl From<ConnectionError> for AcceptError {
 /// Field sections are counted as RFC 9114 §4.2.2 counts them: for each field, the length of
 /// its name and of its value, plus 32.
 #[derive(thiserror::Error, Debug, Clone, Copy, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum HeadersTooLarge {
     /// The field section is larger than
     /// [`MAX_FIELD_SECTION_SIZE`](crate::proto::headers::MAX_FIELD_SECTION_SIZE), the most

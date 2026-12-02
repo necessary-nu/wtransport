@@ -48,6 +48,7 @@ impl Capsule {
 
 /// Error capsule parsing.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ParseError {
     /// The payload of a known capsule is longer than its kind allows.
     #[error("cannot parse capsule as its payload is longer than its type allows")]

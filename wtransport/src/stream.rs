@@ -13,6 +13,7 @@ use crate::StreamId;
 use crate::VarInt;
 use std::future::Future;
 use std::pin::Pin;
+use std::task::ready;
 use std::task::Context;
 use std::task::Poll;
 use tokio::io::ReadBuf;
@@ -82,6 +83,27 @@ pub const RESET_ON_DROP_CODE: VarInt = match VarInt::try_from_u64(0x52e4_a40f_a8
 /// `quic_stream_mut`.
 ///
 /// A [`BiStream`] ends its sending side the same way.
+///
+/// # Writing through `AsyncWrite`
+///
+/// The [`AsyncWrite`](tokio::io::AsyncWrite) implementation, which [`BiStream`] shares, fails
+/// with an [`std::io::Error`] of one of these kinds:
+///
+/// - [`InvalidInput`](std::io::ErrorKind::InvalidInput) once this side has finished, shut down
+///   or [reset](Self::reset) the stream. Its [inner error](std::io::Error::get_ref) is
+///   [`StreamWriteError::Closed`]: the write came too late, which says nothing of the peer or
+///   the connection.
+/// - [`ConnectionReset`](std::io::ErrorKind::ConnectionReset) once the peer has stopped the
+///   stream.
+/// - [`NotConnected`](std::io::ErrorKind::NotConnected) only if the connection is lost.
+///
+/// [`poll_shutdown`](tokio::io::AsyncWrite::poll_shutdown) finishes the stream without waiting
+/// for the peer. It succeeds again on a stream that is already finished, and fails with
+/// `InvalidInput` and [`StreamWriteError::Closed`] on one that has been reset. Its success
+/// reports neither the peer's stop nor a lost connection: [`finish`](Self::finish) waits for
+/// the peer to acknowledge the data, and reports both.
+/// [`poll_flush`](tokio::io::AsyncWrite::poll_flush) has nothing to do, as a write hands its
+/// data to the QUIC layer at once, and always succeeds.
 #[derive(Debug)]
 pub struct SendStream {
     stream: QuicSendStream,
@@ -196,8 +218,9 @@ impl SendStream {
     /// does nothing more.
     ///
     /// Once the stream has been reset, [`finish`](Self::finish) and [`stopped`](Self::stopped)
-    /// return [`StreamWriteError::Closed`] at once. They do not know about a reset made directly
-    /// on the QUIC stream reached through `quic_stream_mut`.
+    /// return [`StreamWriteError::Closed`] at once, and shutting it down through
+    /// [`AsyncWrite`](Self#writing-through-asyncwrite) fails with that error. They do not know
+    /// about a reset made directly on the QUIC stream reached through `quic_stream_mut`.
     ///
     /// If called more than once, subsequent calls will result in [`ClosedStream`] error.
     pub fn reset(&mut self, error_code: VarInt) -> Result<(), ClosedStream> {
@@ -331,7 +354,9 @@ impl RecvStream {
 ///
 /// Its sending side ends as a [`SendStream`] does: unless that side has been shut down through
 /// [`AsyncWrite`](tokio::io::AsyncWrite) or [finished](SendStream::finish), dropping the
-/// `BiStream` resets it (see [Ending the stream](SendStream#ending-the-stream)).
+/// `BiStream` resets it (see [Ending the stream](SendStream#ending-the-stream)). Writing to it
+/// fails as writing to a `SendStream` does (see
+/// [Writing through `AsyncWrite`](SendStream#writing-through-asyncwrite)).
 ///
 /// # Examples
 ///
@@ -400,6 +425,32 @@ impl From<BiStream> for (SendStream, RecvStream) {
     }
 }
 
+/// Whether `error` is quinn's report of a stream that this side has already finished or reset.
+///
+/// quinn gives that report [`std::io::ErrorKind::NotConnected`], the kind it gives a lost
+/// connection too.
+fn is_closed_stream(error: &std::io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| {
+        inner.is::<quinn::ClosedStream>()
+            || matches!(
+                inner.downcast_ref::<quinn::WriteError>(),
+                Some(quinn::WriteError::ClosedStream)
+            )
+    })
+}
+
+fn closed_stream_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, StreamWriteError::Closed)
+}
+
+fn map_closed_stream(error: std::io::Error) -> std::io::Error {
+    if is_closed_stream(&error) {
+        closed_stream_error()
+    } else {
+        error
+    }
+}
+
 impl tokio::io::AsyncWrite for SendStream {
     #[inline(always)]
     fn poll_write(
@@ -408,6 +459,7 @@ impl tokio::io::AsyncWrite for SendStream {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.stream), cx, buf)
+            .map_err(map_closed_stream)
     }
 
     #[inline(always)]
@@ -415,10 +467,20 @@ impl tokio::io::AsyncWrite for SendStream {
         tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.stream), cx)
     }
 
-    #[inline(always)]
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.reset {
+            return Poll::Ready(Err(closed_stream_error()));
+        }
         self.stream.set_reset_on_drop(false);
-        tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.stream), cx)
+        match ready!(tokio::io::AsyncWrite::poll_shutdown(
+            Pin::new(&mut self.stream),
+            cx
+        )) {
+            // quinn reports a closed stream only once this side has finished or reset it, and
+            // this handle has not reset it.
+            Err(error) if is_closed_stream(&error) => Poll::Ready(Ok(())),
+            result => Poll::Ready(result),
+        }
     }
 
     #[inline(always)]
@@ -428,6 +490,7 @@ impl tokio::io::AsyncWrite for SendStream {
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<Result<usize, std::io::Error>> {
         tokio::io::AsyncWrite::poll_write_vectored(Pin::new(&mut self.stream), cx, bufs)
+            .map_err(map_closed_stream)
     }
 
     #[inline(always)]
@@ -961,6 +1024,117 @@ mod tests {
 
         let mut stream = within(server.accept_uni()).await.unwrap();
         assert_eq!(read_to_end(&mut stream).await, (MESSAGE.to_vec(), Ok(())));
+    }
+
+    /// Asserts that `error` is the one a write through [`AsyncWrite`](tokio::io::AsyncWrite)
+    /// reports on a stream this side has finished or reset.
+    #[track_caller]
+    fn assert_closed(error: std::io::Error) {
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error:?}");
+        assert_eq!(
+            error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<StreamWriteError>()),
+            Some(&StreamWriteError::Closed),
+            "{error:?}"
+        );
+    }
+
+    /// Asserts that every way of writing to `stream` through
+    /// [`AsyncWrite`](tokio::io::AsyncWrite) reports a stream this side has closed.
+    async fn assert_async_writes_report_closed<W>(stream: &mut W)
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        assert_closed(within(stream.write(b";")).await.unwrap_err());
+        assert_closed(within(stream.write_all(b";")).await.unwrap_err());
+        assert_closed(
+            within(stream.write_vectored(&[std::io::IoSlice::new(b";")]))
+                .await
+                .unwrap_err(),
+        );
+    }
+
+    #[tokio::test]
+    async fn async_write_after_finish_or_reset_reports_closed() {
+        let (server, client) = session_pair(None, None).await;
+
+        let mut stream = open_uni(&client).await;
+        stream.write_all(MESSAGE).await.unwrap();
+        let _ = poll_once(stream.finish()).await;
+        assert_async_writes_report_closed(&mut stream).await;
+        within(stream.shutdown()).await.unwrap();
+        within(stream.finish()).await.unwrap();
+        assert_async_writes_report_closed(&mut stream).await;
+        within(stream.shutdown()).await.unwrap();
+
+        let mut stream = open_bi(&client).await;
+        AsyncWriteExt::write_all(&mut stream, MESSAGE)
+            .await
+            .unwrap();
+        within(stream.shutdown()).await.unwrap();
+        assert_async_writes_report_closed(&mut stream).await;
+        assert_async_writes_report_closed(stream.send_mut()).await;
+        within(stream.shutdown()).await.unwrap();
+
+        let mut stream = open_uni(&client).await;
+        stream.write_all(TRUNCATED).await.unwrap();
+        stream.reset(VarInt::from_u32(1)).unwrap();
+        assert_async_writes_report_closed(&mut stream).await;
+        assert_closed(within(stream.shutdown()).await.unwrap_err());
+        assert_closed(within(stream.shutdown()).await.unwrap_err());
+
+        let mut stream = open_bi(&client).await;
+        AsyncWriteExt::write_all(&mut stream, TRUNCATED)
+            .await
+            .unwrap();
+        stream.send_mut().reset(VarInt::from_u32(1)).unwrap();
+        assert_async_writes_report_closed(&mut stream).await;
+        assert_closed(within(stream.shutdown()).await.unwrap_err());
+
+        let mut stream = open_uni(&client).await;
+        stream.write_all(TRUNCATED).await.unwrap();
+        let _ = poll_once(stream.finish()).await;
+        stream.reset(VarInt::from_u32(1)).unwrap();
+        assert_async_writes_report_closed(&mut stream).await;
+        assert_closed(within(stream.shutdown()).await.unwrap_err());
+
+        assert!(poll_once(server.closed()).await.is_pending());
+        assert!(poll_once(client.closed()).await.is_pending());
+
+        let mut stream = open_uni(&client).await;
+        stream.write_all(TRUNCATED).await.unwrap();
+        client.close(VarInt::from_u32(0), b"");
+        let error = within(AsyncWriteExt::write(&mut stream, b";"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotConnected, "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn async_write_to_a_stream_the_peer_stopped_reports_connection_reset() {
+        let (server, client) = session_pair(None, None).await;
+        let code = VarInt::from_u32(9);
+
+        let mut request = open_bi(&client).await;
+        AsyncWriteExt::write_all(&mut request, TRUNCATED)
+            .await
+            .unwrap();
+        let (_reply, server_recv) = within(server.accept_bi()).await.unwrap();
+        server_recv.stop(code);
+        assert_eq!(
+            within(request.send_mut().stopped()).await,
+            StreamWriteError::Stopped(code)
+        );
+
+        let error = within(AsyncWriteExt::write(&mut request, b";"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionReset,
+            "{error:?}"
+        );
     }
 
     #[tokio::test]

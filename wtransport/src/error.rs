@@ -292,8 +292,8 @@ impl Display for ConnectionClose {
     }
 }
 
-/// Writes a close reason chosen by the peer, escaping every character that could change how
-/// the text around it reads once it is in a log or on a terminal: control characters, such as
+/// Writes a reason the peer chose or could influence, escaping every character that could change
+/// how the text around it reads once it is in a log or on a terminal: control characters, such as
 /// newlines and the escape that starts a terminal escape sequence, line and paragraph
 /// separators, and bidirectional formatting characters.
 fn write_peer_reason(f: &mut std::fmt::Formatter<'_>, reason: &[u8]) -> std::fmt::Result {
@@ -373,12 +373,11 @@ pub struct QuicProtoError {
 
 impl Display for QuicProtoError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let code = self
-            .code
-            .map(|code| format!(" (code: {code})"))
-            .unwrap_or_default();
-
-        f.write_fmt(format_args!("{}{}", self.reason, code))
+        write_peer_reason(f, self.reason.as_bytes())?;
+        if let Some(code) = self.code {
+            write!(f, " (code: {code})")?;
+        }
+        Ok(())
     }
 }
 
@@ -418,6 +417,25 @@ mod tests {
 
         assert!(rendered.ends_with(&format!(": {ESCAPED_REASON}")));
         assert!(!rendered.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn quic_proto_error_escapes_reason() {
+        let reason = std::str::from_utf8(DISRUPTIVE_REASON).unwrap().to_owned();
+
+        let error = QuicProtoError {
+            code: Some(VarInt::from_u32(10)),
+            reason: Cow::Owned(reason.clone()),
+        };
+        let rendered = error.to_string();
+        assert_eq!(rendered, format!("{ESCAPED_REASON} (code: 10)"));
+        assert!(!rendered.chars().any(char::is_control));
+
+        let error = QuicProtoError {
+            code: None,
+            reason: Cow::Owned(reason),
+        };
+        assert_eq!(error.to_string(), ESCAPED_REASON);
     }
 
     #[test]

@@ -59,12 +59,20 @@ impl SendStream {
     /// On success, returns the number of bytes written.
     /// Congestion and flow control may cause this to be shorter than `buf.len()`,
     /// indicating that only a prefix of `buf` was written.
+    ///
+    /// Returns [`StreamWriteError::Closed`] once the stream has been [finished](Self::finish) or
+    /// [reset](Self::reset), [`StreamWriteError::Stopped`] once the peer has stopped it, and
+    /// [`StreamWriteError::NotConnected`] only if the connection is lost.
     #[inline(always)]
     pub async fn write(&mut self, buf: &[u8]) -> Result<usize, StreamWriteError> {
         self.stream.write(buf).await
     }
 
     /// Convenience method to write an entire buffer to the stream.
+    ///
+    /// Fails as [`write`](Self::write) does: with [`StreamWriteError::Closed`] once the stream has
+    /// been finished or reset, [`StreamWriteError::Stopped`] once the peer has stopped it, and
+    /// [`StreamWriteError::NotConnected`] only if the connection is lost.
     #[inline(always)]
     pub async fn write_all(&mut self, buf: &[u8]) -> Result<(), StreamWriteError> {
         self.stream.write_all(buf).await
@@ -674,6 +682,42 @@ mod tests {
             poll_once(stream.stopped()).await,
             Poll::Ready(StreamWriteError::Closed)
         );
+    }
+
+    #[tokio::test]
+    async fn write_after_finish_or_reset_reports_closed() {
+        let (_server, client) = session_pair(None, None).await;
+
+        let mut stream = open_uni(&client).await;
+        stream.write_all(MESSAGE).await.unwrap();
+        let _ = poll_once(stream.finish()).await;
+        assert_eq!(
+            within(stream.write(b";")).await,
+            Err(StreamWriteError::Closed)
+        );
+        assert_eq!(
+            within(stream.write_all(b";")).await,
+            Err(StreamWriteError::Closed)
+        );
+        within(stream.finish()).await.unwrap();
+        assert_eq!(
+            within(stream.write_all(b";")).await,
+            Err(StreamWriteError::Closed)
+        );
+
+        let mut stream = open_uni(&client).await;
+        stream.write_all(TRUNCATED).await.unwrap();
+        stream.reset(VarInt::from_u32(1)).unwrap();
+        assert_eq!(
+            within(stream.write(b";")).await,
+            Err(StreamWriteError::Closed)
+        );
+        assert_eq!(
+            within(stream.write_all(b";")).await,
+            Err(StreamWriteError::Closed)
+        );
+
+        assert!(poll_once(client.closed()).await.is_pending());
     }
 
     #[tokio::test]

@@ -584,9 +584,10 @@ impl From<quinn::WriteError> for StreamWriteError {
     fn from(error: quinn::WriteError) -> Self {
         match error {
             quinn::WriteError::Stopped(code) => StreamWriteError::Stopped(varint_q2w(code)),
-            quinn::WriteError::ConnectionLost(_) | quinn::WriteError::ClosedStream => {
-                StreamWriteError::NotConnected
-            }
+            quinn::WriteError::ConnectionLost(_) => StreamWriteError::NotConnected,
+            // quinn reports a lost connection ahead of this, so it always means that this side
+            // finished or reset the stream.
+            quinn::WriteError::ClosedStream => StreamWriteError::Closed,
             quinn::WriteError::ZeroRttRejected => StreamWriteError::QuicProto,
         }
     }

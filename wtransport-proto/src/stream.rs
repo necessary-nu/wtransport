@@ -498,6 +498,9 @@ pub mod uniremote {
     use super::*;
     use types::*;
 
+    #[cfg(feature = "async")]
+    use std::task::{ready, Context, Poll};
+
     /// A result of attempt to upgrade a `UniRemote` stream.
     pub enum MaybeUpgradeH3 {
         /// Stream cannot be upgraded. Not enough data.
@@ -589,6 +592,9 @@ pub mod uniremote {
     impl StreamUniRemoteH3 {
         /// See [`Frame::read`].
         ///
+        /// The stream allows the frames that `read_frame_async` does, but judges a frame only
+        /// once it has been read whole.
+        ///
         /// # Panics
         ///
         /// Panics if the stream kind is [`StreamKind::WebTransport`]. In that case, use `upgrade` method.
@@ -610,6 +616,7 @@ pub mod uniremote {
                         return Ok(None);
                     }
                     Err(frame::ParseError::UnknownFrame) => {
+                        self.validate_kind(None)?;
                         continue;
                     }
                     Err(frame::ParseError::InvalidSessionId) => {
@@ -623,6 +630,15 @@ pub mod uniremote {
         }
 
         /// See [`Frame::read_async`].
+        ///
+        /// A frame that the stream does not allow is refused as soon as its type is read,
+        /// before any of its payload: on a control stream, a first frame other than SETTINGS
+        /// with [`ErrorCode::MissingSettings`] (RFC 9114 §6.2.1), whatever its type, and DATA,
+        /// HEADERS, a WebTransport frame or a second SETTINGS with
+        /// [`ErrorCode::FrameUnexpected`]. Once SETTINGS have been read, reserved and unknown
+        /// frames are skipped, at any length.
+        ///
+        /// Cancel-safe: a read dropped part way through a frame resumes where it stopped.
         ///
         /// # Panics
         ///
@@ -638,28 +654,46 @@ pub mod uniremote {
         {
             assert!(!matches!(self.kind(), StreamKind::WebTransport));
 
+            std::future::poll_fn(|cx| self.poll_frame(cx, reader)).await
+        }
+
+        #[cfg(feature = "async")]
+        fn poll_frame<R>(
+            &mut self,
+            cx: &mut Context<'_>,
+            reader: &mut R,
+        ) -> Poll<Result<Frame<'static>, IoReadError>>
+        where
+            R: AsyncRead + Unpin + ?Sized,
+        {
             loop {
-                match self.stage.frame_reader.read_async(reader).await {
-                    Ok(frame) => {
-                        return self.validate_frame(frame).map_err(IoReadError::H3);
-                    }
-                    Err(frame::IoReadError::Parse(frame::ParseError::UnknownFrame)) => {
-                        continue;
-                    }
-                    Err(frame::IoReadError::Parse(frame::ParseError::InvalidSessionId)) => {
-                        return Err(IoReadError::H3(ErrorCode::Id));
-                    }
-                    Err(frame::IoReadError::Parse(frame::ParseError::PayloadTooBig)) => {
-                        return Err(IoReadError::H3(ErrorCode::ExcessiveLoad));
-                    }
-                    Err(frame::IoReadError::IO(io_error)) => {
-                        if matches!(io_error, bytes::IoReadError::UnexpectedFin) {
-                            return Err(IoReadError::H3(ErrorCode::Frame));
+                let read = match ready!(self.stage.frame_reader.poll_kind(cx, reader)) {
+                    Ok(kind_id) => {
+                        if let Err(error_code) = self.validate_kind(FrameKind::parse(kind_id)) {
+                            return Poll::Ready(Err(IoReadError::H3(error_code)));
                         }
 
-                        return Err(IoReadError::IO(io_error));
+                        ready!(self.stage.frame_reader.poll_read(cx, reader))
                     }
-                }
+                    Err(error) => Err(error),
+                };
+
+                let result = match read {
+                    Ok(frame) => self.validate_frame(frame).map_err(IoReadError::H3),
+                    Err(frame::IoReadError::Parse(frame::ParseError::UnknownFrame)) => continue,
+                    Err(frame::IoReadError::Parse(frame::ParseError::InvalidSessionId)) => {
+                        Err(IoReadError::H3(ErrorCode::Id))
+                    }
+                    Err(frame::IoReadError::Parse(frame::ParseError::PayloadTooBig)) => {
+                        Err(IoReadError::H3(ErrorCode::ExcessiveLoad))
+                    }
+                    Err(frame::IoReadError::IO(bytes::IoReadError::UnexpectedFin)) => {
+                        Err(IoReadError::H3(ErrorCode::Frame))
+                    }
+                    Err(frame::IoReadError::IO(io_error)) => Err(IoReadError::IO(io_error)),
+                };
+
+                return Poll::Ready(result);
             }
         }
 
@@ -721,12 +755,32 @@ pub mod uniremote {
         }
 
         fn validate_frame<'a>(&mut self, frame: Frame<'a>) -> Result<Frame<'a>, ErrorCode> {
-            match frame.kind() {
-                FrameKind::Data => Err(ErrorCode::FrameUnexpected),
-                FrameKind::Headers => Err(ErrorCode::FrameUnexpected),
-                FrameKind::Settings => Ok(frame),
-                FrameKind::WebTransport => Err(ErrorCode::FrameUnexpected),
-                FrameKind::Exercise(_) => Ok(frame),
+            self.validate_kind(Some(frame.kind()))?;
+
+            if matches!(frame.kind(), FrameKind::Settings) {
+                self.stage.set_first_frame();
+            }
+
+            Ok(frame)
+        }
+
+        /// Whether the stream allows a frame of this kind next, `None` standing for an unknown
+        /// kind (RFC 9114 §6.2.1 and §7.2).
+        fn validate_kind(&self, kind: Option<FrameKind>) -> Result<(), ErrorCode> {
+            let is_control = matches!(self.kind(), StreamKind::Control);
+
+            match kind {
+                Some(FrameKind::Settings) if is_control && self.stage.first_frame_done() => {
+                    Err(ErrorCode::FrameUnexpected)
+                }
+                Some(FrameKind::Settings) => Ok(()),
+                _ if is_control && !self.stage.first_frame_done() => {
+                    Err(ErrorCode::MissingSettings)
+                }
+                Some(FrameKind::Data | FrameKind::Headers | FrameKind::WebTransport) => {
+                    Err(ErrorCode::FrameUnexpected)
+                }
+                Some(FrameKind::Exercise(_)) | None => Ok(()),
             }
         }
     }
@@ -1188,6 +1242,11 @@ pub mod types {
         }
 
         #[inline(always)]
+        pub(super) fn first_frame_done(&self) -> bool {
+            self.first_frame_done
+        }
+
+        #[inline(always)]
         pub(super) fn stream_header(&self) -> Option<&StreamHeader> {
             self.stream_header.as_ref()
         }
@@ -1518,6 +1577,297 @@ mod tests {
                 Ok(frame) if accepted => assert_eq!(frame.payload().len(), len),
                 Err(IoReadError::H3(ErrorCode::ExcessiveLoad)) if !accepted => {}
                 other => panic!("{len} bytes: {:?}", other.map(|frame| frame.kind())),
+            }
+        }
+    }
+
+    mod control_stream {
+        use super::*;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::Context;
+        use std::task::Poll;
+
+        const DATA: VarInt = VarInt::from_u32(0x00);
+        const RESERVED: VarInt = VarInt::from_u32(0x21);
+        const UNKNOWN: VarInt = VarInt::from_u32(0x0042_4242);
+
+        /// Hands out its data as far as `released`, and is pending beyond that, as a peer
+        /// that has stopped sending is.
+        struct Released {
+            data: Vec<u8>,
+            read: usize,
+            released: usize,
+        }
+
+        impl AsyncRead for Released {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut [u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if self.read == self.released {
+                    return Poll::Pending;
+                }
+
+                let len = buf.len().min(self.released - self.read);
+                buf[..len].copy_from_slice(&self.data[self.read..self.read + len]);
+                self.read += len;
+                Poll::Ready(Ok(len))
+            }
+        }
+
+        fn control_stream() -> uniremote::StreamUniRemoteH3 {
+            let mut header = Vec::new();
+            StreamHeader::new_control().write(&mut header).unwrap();
+
+            match Stream::accept_uni().upgrade(&mut header.as_slice()) {
+                Ok(uniremote::MaybeUpgradeH3::H3(stream)) => stream,
+                _ => panic!("stream header is complete"),
+            }
+        }
+
+        fn settings() -> Vec<u8> {
+            let mut buffer = Vec::new();
+            crate::settings::Settings::builder()
+                .build()
+                .generate_frame()
+                .write(&mut buffer)
+                .unwrap();
+            buffer
+        }
+
+        /// The type and length of a frame, and `sent` bytes of its payload.
+        fn frame_start(kind: VarInt, length: VarInt, sent: usize) -> Vec<u8> {
+            let mut buffer = Vec::new();
+            buffer.put_varint(kind).unwrap();
+            buffer.put_varint(length).unwrap();
+            buffer.resize(buffer.len() + sent, 0xab);
+            buffer
+        }
+
+        fn webtransport() -> Vec<u8> {
+            Frame::serialize_webtransport(SessionId::maybe_invalid(VarInt::from_u32(0)))
+        }
+
+        /// Reads frames from a control stream on which `data` has arrived and nothing more
+        /// will, polling each read once: the kinds of the frames read, and the error the
+        /// last read ended with, or `None` if it waits for more.
+        fn read(data: Vec<u8>) -> (Vec<FrameKind>, Option<IoReadError>) {
+            let released = data.len();
+            read_resuming(data, released, |_| false)
+        }
+
+        /// As [`read`], but with only `released` bytes of `data` arrived at first: each time
+        /// a read waits for more, it is dropped, and `more` decides whether to read on.
+        fn read_resuming(
+            data: Vec<u8>,
+            released: usize,
+            mut more: impl FnMut(&mut Released) -> bool,
+        ) -> (Vec<FrameKind>, Option<IoReadError>) {
+            let mut source = Released {
+                data,
+                read: 0,
+                released,
+            };
+            let mut stream = control_stream();
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            let mut kinds = Vec::new();
+
+            loop {
+                let polled = {
+                    let mut read = std::pin::pin!(stream.read_frame_async(&mut source));
+                    read.as_mut().poll(&mut cx)
+                };
+
+                match polled {
+                    Poll::Ready(Ok(frame)) => kinds.push(frame.kind()),
+                    Poll::Ready(Err(error)) => return (kinds, Some(error)),
+                    Poll::Pending if more(&mut source) => {}
+                    Poll::Pending => return (kinds, None),
+                }
+            }
+        }
+
+        /// RFC 9114 §6.2.1: anything but SETTINGS first is `H3_MISSING_SETTINGS`, decided on
+        /// its type, before a payload the peer may never finish sending.
+        #[test]
+        fn first_frame_other_than_settings_is_refused_on_its_type() {
+            for (case, data) in [
+                (
+                    "reserved, 2^62-1 bytes declared",
+                    frame_start(RESERVED, VarInt::MAX, 100),
+                ),
+                (
+                    "reserved, 1 MiB declared",
+                    frame_start(RESERVED, VarInt::from_u32(1 << 20), 100),
+                ),
+                (
+                    "unknown, 2^62-1 bytes declared",
+                    frame_start(UNKNOWN, VarInt::MAX, 0),
+                ),
+                (
+                    "reserved, then SETTINGS",
+                    [Frame::serialize_any(RESERVED, b"reserved"), settings()].concat(),
+                ),
+                (
+                    "unknown, then SETTINGS",
+                    [Frame::serialize_any(UNKNOWN, b"unknown"), settings()].concat(),
+                ),
+                ("DATA", frame_start(DATA, VarInt::from_u32(1000), 10)),
+                (
+                    "HEADERS",
+                    frame_start(HEADERS, VarInt::from_u32(16_384), 10),
+                ),
+                ("WEBTRANSPORT_STREAM", webtransport()),
+            ] {
+                let (kinds, end) = read(data);
+
+                assert!(kinds.is_empty(), "{case}: {kinds:?}");
+                assert!(
+                    matches!(end, Some(IoReadError::H3(ErrorCode::MissingSettings))),
+                    "{case}: {end:?}"
+                );
+            }
+        }
+
+        /// Frames that a control stream never allows are refused on their type too.
+        #[test]
+        fn frames_never_allowed_are_refused_on_their_type() {
+            for (case, frame) in [
+                (
+                    "HEADERS",
+                    frame_start(HEADERS, VarInt::from_u32(16_384), 10),
+                ),
+                ("DATA", frame_start(DATA, VarInt::from_u32(4096), 10)),
+                (
+                    "second SETTINGS",
+                    frame_start(SETTINGS, VarInt::from_u32(100), 1),
+                ),
+                ("WEBTRANSPORT_STREAM", webtransport()),
+            ] {
+                let (kinds, end) = read([settings(), frame].concat());
+
+                assert!(
+                    matches!(kinds.as_slice(), [FrameKind::Settings]),
+                    "{case}: {kinds:?}"
+                );
+                assert!(
+                    matches!(end, Some(IoReadError::H3(ErrorCode::FrameUnexpected))),
+                    "{case}: {end:?}"
+                );
+            }
+        }
+
+        /// Once SETTINGS have arrived, reserved and unknown frames are skipped at any length:
+        /// a read waits for the rest of them.
+        #[test]
+        fn reserved_and_unknown_frames_are_skipped_after_settings() {
+            for frame in [
+                frame_start(RESERVED, VarInt::MAX, 100),
+                frame_start(UNKNOWN, VarInt::from_u32(1 << 20), 100),
+            ] {
+                let (kinds, end) = read([settings(), frame].concat());
+
+                assert!(
+                    matches!(kinds.as_slice(), [FrameKind::Settings]),
+                    "{kinds:?}"
+                );
+                assert!(end.is_none(), "{end:?}");
+            }
+
+            let (kinds, end) = read(
+                [
+                    settings(),
+                    Frame::serialize_any(UNKNOWN, &[0; 5000]),
+                    Frame::serialize_any(RESERVED, &[0; 5000]),
+                ]
+                .concat(),
+            );
+            assert!(
+                matches!(
+                    kinds.as_slice(),
+                    [FrameKind::Settings, FrameKind::Exercise(_)]
+                ),
+                "{kinds:?}"
+            );
+            assert!(end.is_none(), "{end:?}");
+        }
+
+        /// A read dropped part way through a frame, its header included, resumes where it
+        /// stopped, and still judges each frame by its type before its payload.
+        #[test]
+        fn reads_resume_after_cancel() {
+            let data = [
+                settings(),
+                Frame::serialize_any(RESERVED, b"reserved"),
+                Frame::serialize_any(UNKNOWN, b"unknown"),
+                Frame::serialize_any(RESERVED, b""),
+                frame_start(HEADERS, VarInt::from_u32(16_384), 0),
+            ]
+            .concat();
+            let len = data.len();
+
+            // One more byte each time a read has to wait for more.
+            let (kinds, end) = read_resuming(data, 0, |source| {
+                source.released += 1;
+                source.released <= len
+            });
+
+            assert!(
+                matches!(
+                    kinds.as_slice(),
+                    [
+                        FrameKind::Settings,
+                        FrameKind::Exercise(_),
+                        FrameKind::Exercise(_)
+                    ]
+                ),
+                "{kinds:?}"
+            );
+            assert!(
+                matches!(end, Some(IoReadError::H3(ErrorCode::FrameUnexpected))),
+                "{end:?}"
+            );
+        }
+
+        /// Read from a buffer, a stream applies the same rules once a frame is whole.
+        #[test]
+        fn frames_read_from_a_buffer() {
+            let read_from_buffer = |data: &[u8]| {
+                let mut stream = control_stream();
+                let mut buffer_reader = BufferReader::new(data);
+                let mut kinds = Vec::new();
+
+                loop {
+                    match stream.read_frame_from_buffer(&mut buffer_reader) {
+                        Ok(Some(frame)) => kinds.push(frame.kind()),
+                        Ok(None) => return (kinds, None),
+                        Err(error_code) => return (kinds, Some(error_code)),
+                    }
+                }
+            };
+
+            for data in [
+                [Frame::serialize_any(RESERVED, b"reserved"), settings()].concat(),
+                [Frame::serialize_any(UNKNOWN, b"unknown"), settings()].concat(),
+                Frame::serialize_any(DATA, b"data"),
+            ] {
+                let (kinds, end) = read_from_buffer(&data);
+                assert!(kinds.is_empty(), "{kinds:?}");
+                assert_eq!(end, Some(ErrorCode::MissingSettings));
+            }
+
+            for frame in [
+                Frame::serialize_any(HEADERS, b"headers"),
+                Frame::serialize_any(SETTINGS, b""),
+            ] {
+                let (kinds, end) = read_from_buffer(&[settings(), frame].concat());
+                assert!(
+                    matches!(kinds.as_slice(), [FrameKind::Settings]),
+                    "{kinds:?}"
+                );
+                assert_eq!(end, Some(ErrorCode::FrameUnexpected));
             }
         }
     }

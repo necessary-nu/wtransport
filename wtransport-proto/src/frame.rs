@@ -98,7 +98,7 @@ impl FrameKind {
         id.into_inner() >= 0x21 && (id.into_inner() - 0x21).is_multiple_of(0x1f)
     }
 
-    const fn parse(id: VarInt) -> Option<Self> {
+    pub(crate) const fn parse(id: VarInt) -> Option<Self> {
         match id {
             frame_kind_ids::DATA => Some(FrameKind::Data),
             frame_kind_ids::HEADERS => Some(FrameKind::Headers),
@@ -539,7 +539,7 @@ impl FrameReader {
         std::future::poll_fn(|cx| self.poll_read(cx, reader)).await
     }
 
-    fn poll_read<R>(
+    pub(crate) fn poll_read<R>(
         &mut self,
         cx: &mut Context<'_>,
         reader: &mut R,
@@ -550,6 +550,29 @@ impl FrameReader {
         let result = ready!(self.poll_frame(cx, reader));
         self.reset();
         Poll::Ready(result)
+    }
+
+    /// Reads the header of the next frame and returns its type, so that the frame can be
+    /// judged by its type before any of its payload is read. The frame is left for
+    /// [`Self::poll_read`], which resumes after the header.
+    ///
+    /// Like [`Self::read_async`], it keeps its progress in the reader: polled again before
+    /// the frame has been read, it returns the same type without reading anything.
+    pub(crate) fn poll_kind<R>(
+        &mut self,
+        cx: &mut Context<'_>,
+        reader: &mut R,
+    ) -> Poll<Result<VarInt, IoReadError>>
+    where
+        R: AsyncRead + Unpin + ?Sized,
+    {
+        match ready!(self.poll_full_header(cx, reader)) {
+            Ok((kind_id, _)) => Poll::Ready(Ok(kind_id)),
+            Err(error) => {
+                self.reset();
+                Poll::Ready(Err(error))
+            }
+        }
     }
 
     /// Reads the payload of DATA frames from `reader` into `buffer` as it arrives, rather

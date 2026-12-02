@@ -163,3 +163,121 @@ impl RemoteSettingsWatcher {
         )
     }
 }
+
+#[cfg(all(test, feature = "self-signed"))]
+mod tests {
+    use super::*;
+    use crate::driver::streams::uniremote::StreamUniRemoteQuic;
+    use crate::test_utils::quic_connection_pair;
+    use std::time::Duration;
+    use wtransport_proto::bytes::BytesWriter;
+    use wtransport_proto::stream_header::StreamHeader;
+
+    const HEADERS: VarInt = VarInt::from_u32(0x01);
+    const RESERVED: VarInt = VarInt::from_u32(0x21);
+    const UNKNOWN: VarInt = VarInt::from_u32(0x0042_4242);
+
+    /// The type and length of a frame, and 100 bytes of its payload.
+    fn frame_start(kind: VarInt, length: VarInt) -> Vec<u8> {
+        let mut buffer = Vec::new();
+        buffer.put_varint(kind).unwrap();
+        buffer.put_varint(length).unwrap();
+        buffer.resize(buffer.len() + 100, 0xab);
+        buffer
+    }
+
+    fn whole_frame(kind: VarInt) -> Vec<u8> {
+        let mut buffer = Vec::new();
+        buffer.put_varint(kind).unwrap();
+        buffer.put_varint(VarInt::from_u32(4)).unwrap();
+        buffer.extend([1, 2, 3, 4]);
+        buffer
+    }
+
+    fn settings() -> Vec<u8> {
+        let mut buffer = Vec::new();
+        Settings::builder()
+            .enable_webtransport()
+            .enable_h3_datagrams()
+            .build()
+            .generate_frame()
+            .write(&mut buffer)
+            .unwrap();
+        buffer
+    }
+
+    /// How the server's reading of the client's control stream ends, once the client has sent
+    /// `frames` on it and keeps it open without sending more.
+    async fn remote_settings_end(frames: &[u8]) -> DriverError {
+        let (server_connection, client_connection) =
+            quic_connection_pair(quinn::TransportConfig::default()).await;
+
+        let mut data = Vec::new();
+        StreamHeader::new_control().write(&mut data).unwrap();
+        data.extend_from_slice(frames);
+        let mut control = client_connection.open_uni().await.unwrap();
+        control.write_all(&data).await.unwrap();
+
+        let stream = StreamUniRemoteQuic::accept_uni(&server_connection)
+            .await
+            .unwrap()
+            .upgrade()
+            .await
+            .unwrap()
+            .expect("a control stream");
+        let mut remote_settings = RemoteSettingsStream::empty();
+        remote_settings.set_stream(stream);
+
+        let end = tokio::time::timeout(Duration::from_secs(2), remote_settings.run())
+            .await
+            .expect("the control stream is refused before more is sent");
+        drop(control);
+        end
+    }
+
+    /// A first frame other than SETTINGS is refused as soon as its type is read, rather than
+    /// once a payload the peer never finishes sending has arrived (RFC 9114 §6.2.1).
+    #[tokio::test]
+    async fn first_frame_other_than_settings_is_refused_at_once() {
+        for frames in [
+            frame_start(RESERVED, VarInt::MAX),
+            frame_start(RESERVED, VarInt::from_u32(1 << 20)),
+            frame_start(UNKNOWN, VarInt::MAX),
+            [whole_frame(RESERVED), settings()].concat(),
+            [whole_frame(UNKNOWN), settings()].concat(),
+        ] {
+            assert!(matches!(
+                remote_settings_end(&frames).await,
+                DriverError::Proto(ErrorCode::MissingSettings)
+            ));
+        }
+    }
+
+    /// HEADERS on the control stream is refused on its type, before up to 16,384 bytes of
+    /// payload are read.
+    #[tokio::test]
+    async fn headers_frame_is_refused_at_once() {
+        let frames = [settings(), frame_start(HEADERS, VarInt::from_u32(16_384))].concat();
+
+        assert!(matches!(
+            remote_settings_end(&frames).await,
+            DriverError::Proto(ErrorCode::FrameUnexpected)
+        ));
+    }
+
+    /// After SETTINGS, a reserved frame is skipped and the stream read on.
+    #[tokio::test]
+    async fn reserved_frame_after_settings_is_skipped() {
+        let frames = [
+            settings(),
+            whole_frame(RESERVED),
+            frame_start(HEADERS, VarInt::from_u32(16_384)),
+        ]
+        .concat();
+
+        assert!(matches!(
+            remote_settings_end(&frames).await,
+            DriverError::Proto(ErrorCode::FrameUnexpected)
+        ));
+    }
+}

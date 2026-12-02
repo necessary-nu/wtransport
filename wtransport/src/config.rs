@@ -2244,6 +2244,14 @@ impl ClientConfigBuilder<states::WantsTransportConfigClient> {
     /// [`ServerConfigBuilder::accept_upper_case_header_names`] describes, needs no client to
     /// turn this on: it is for clients that have to move to this release before their servers.
     ///
+    /// It covers the response only. Request header names always reach the server in lower
+    /// case, however they were given to
+    /// [`ConnectRequestBuilder::add_header`](crate::endpoint::ConnectRequestBuilder::add_header):
+    /// a server on an older release that looks a header up by a spelling with upper-case
+    /// letters, such as `Authorization`, does not find it, and nothing fails on the client.
+    /// Change such a server to look up the lower-case name, or upgrade it, before its clients
+    /// move to this release.
+    ///
     /// Only regular field names are lower-cased, before fields with the same name are joined.
     /// Every other rule still applies, so a response with an upper-case pseudo-header name, a
     /// pseudo-header field after a regular one, or a value with NUL, CR or LF is refused.

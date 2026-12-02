@@ -875,40 +875,66 @@ impl FromStr for Sha256Digest {
 ///
 /// # Logging
 ///
-/// Each error met while loading certificates is logged as a warning, and so is a
-/// `SSL_CERT_FILE` that is not a regular file or is longer than 16 MiB. So is an empty
-/// store, naming the environment variables in effect, if any.
+/// Each error met while loading certificates is logged as a warning, naming the file or the
+/// `SSL_CERT_DIR` directory it was met in where it can, and so is a `SSL_CERT_FILE` that is
+/// not a regular file or is longer than 16 MiB. An error met more than once is logged once,
+/// with the number of times it was met.
+///
+/// An empty store is logged as a warning, naming the environment variables in effect, if
+/// any, and the number of certificates found that cannot be parsed. Certificates from
+/// `SSL_CERT_FILE` or `SSL_CERT_DIR` that cannot be parsed are logged as a warning even when
+/// others are loaded.
 pub fn build_native_cert_store() -> RootCertStore {
     let overrides = NativeCertOverrides::from_env();
+    let mut warnings = Warnings::default();
 
     let certs = if overrides.is_empty() {
         let rustls_native_certs::CertificateResult { certs, errors, .. } =
             rustls_native_certs::load_native_certs();
         for error in errors {
-            tracing::warn!("cannot load root certificates: {error}");
+            warnings.add(format!("cannot load root certificates: {error}"));
         }
         certs
     } else {
-        overrides.load()
+        overrides.load(&mut warnings)
     };
 
+    warnings.log();
+
+    let found = certs.len();
     let mut root_store = RootCertStore::empty();
     let (_, unparsable) = root_store.add_parsable_certificates(certs);
-    if unparsable > 0 {
-        tracing::debug!("{unparsable} root certificates cannot be parsed and are not trusted");
-    }
 
     if root_store.is_empty() {
+        let reason = match unparsable {
+            0 => String::new(),
+            1 => ": the only certificate found cannot be parsed".to_owned(),
+            n => format!(": none of the {n} certificates found can be parsed"),
+        };
+
         if overrides.is_empty() {
             tracing::warn!(
-                "no root certificate was loaded from the platform's certificate store, \
-                 so no server certificate can be verified"
+                "no root certificate was loaded from the platform's certificate \
+                 store{reason}, so no server certificate can be verified"
             );
         } else {
             tracing::warn!(
-                "no root certificate was loaded from {}; while SSL_CERT_FILE or SSL_CERT_DIR \
-                 is set the platform's certificate store is not used, so no server \
-                 certificate can be verified",
+                "no root certificate was loaded from {}{reason}; while SSL_CERT_FILE or \
+                 SSL_CERT_DIR is set the platform's certificate store is not used, so no \
+                 server certificate can be verified",
+                overrides.describe()
+            );
+        }
+    } else if unparsable > 0 {
+        if overrides.is_empty() {
+            tracing::debug!(
+                "{unparsable} of the {found} root certificates found in the platform's \
+                 certificate store cannot be parsed and are not trusted"
+            );
+        } else {
+            tracing::warn!(
+                "{unparsable} of the {found} certificates found in {} cannot be parsed and \
+                 are not trusted",
                 overrides.describe()
             );
         }
@@ -960,15 +986,17 @@ impl NativeCertOverrides {
             .join(" and ")
     }
 
-    /// Loads the certificates of the file and of every directory, logging each error met as
-    /// a warning.
-    fn load(&self) -> Vec<CertificateDer<'static>> {
+    /// Loads the certificates of the file and of every directory, adding each error met to
+    /// `warnings`.
+    fn load(&self, warnings: &mut Warnings) -> Vec<CertificateDer<'static>> {
         let mut certs = Vec::new();
 
         if let Some(file) = &self.file {
-            certs.extend(load_cert_file(Path::new(file)));
+            certs.extend(load_cert_file(Path::new(file), warnings));
         }
 
+        // Each directory is loaded on its own so that an error can be told to come from it:
+        // `rustls_native_certs` names no file in a PEM error.
         let dirs = self.dirs.iter().flat_map(std::env::split_paths);
         for dir in dirs.filter(|dir| !dir.as_os_str().is_empty()) {
             let rustls_native_certs::CertificateResult {
@@ -977,7 +1005,10 @@ impl NativeCertOverrides {
                 ..
             } = rustls_native_certs::load_certs_from_paths(None, Some(&dir));
             for error in errors {
-                tracing::warn!("cannot load root certificates: {error}");
+                warnings.add(format!(
+                    "cannot load root certificates from the directory {dir:?} in \
+                     SSL_CERT_DIR: {error}"
+                ));
             }
             certs.extend(loaded);
         }
@@ -990,35 +1021,73 @@ impl NativeCertOverrides {
     }
 }
 
-/// Loads the certificates of the PEM file at `path`, which `SSL_CERT_FILE` names, logging
-/// each error met as a warning.
-fn load_cert_file(path: &Path) -> Vec<CertificateDer<'static>> {
+/// Loads the certificates of the PEM file at `path`, which `SSL_CERT_FILE` names, adding
+/// each error met to `warnings`.
+fn load_cert_file(path: &Path, warnings: &mut Warnings) -> Vec<CertificateDer<'static>> {
     let name = format!("SSL_CERT_FILE={:?}", path.as_os_str());
 
     let (contents, whole) = match read_cert_file(path) {
         Ok(read) => read,
         Err(error) => {
-            tracing::warn!("cannot load root certificates from {name}: {error}");
+            warnings.add(format!(
+                "cannot load root certificates from {name}: {error}"
+            ));
             return Vec::new();
         }
     };
 
     if !whole {
-        tracing::warn!(
+        warnings.add(format!(
             "{name} is longer than {} MiB, the most read from it, so the root certificates \
              past that point are not loaded",
             CERT_FILE_MAX_LEN >> 20
-        );
+        ));
     }
 
     CertificateDer::pem_slice_iter(&contents)
         .filter_map(|item| {
             item.map_err(|error| {
-                tracing::warn!("cannot load a root certificate from {name}: {error}");
+                warnings.add(format!(
+                    "cannot load a root certificate from {name}: {error}"
+                ));
             })
             .ok()
         })
         .collect()
+}
+
+/// Warnings logged once each, however many times they are added.
+#[derive(Default)]
+struct Warnings(std::collections::HashMap<String, Added>);
+
+/// When a warning was first added to [`Warnings`], and how many times.
+struct Added {
+    order: usize,
+    count: usize,
+}
+
+impl Warnings {
+    fn add(&mut self, message: String) {
+        let order = self.0.len();
+        self.0
+            .entry(message)
+            .or_insert(Added { order, count: 0 })
+            .count += 1;
+    }
+
+    /// Logs each warning, in the order they were first added.
+    fn log(self) {
+        let mut warnings = self.0.into_iter().collect::<Vec<_>>();
+        warnings.sort_unstable_by_key(|(_, added)| added.order);
+
+        for (message, Added { count, .. }) in warnings {
+            if count == 1 {
+                tracing::warn!("{message}");
+            } else {
+                tracing::warn!("{message} ({count} times)");
+            }
+        }
+    }
 }
 
 /// Reads the first [`CERT_FILE_MAX_LEN`] bytes of the regular file at `path`, and tells
@@ -2498,6 +2567,81 @@ mod tests {
             assert_eq!(report.roots, 0, "{report:?}");
             assert!(
                 report.warns(&["SSL_CERT_FILE", &file.display().to_string(), "base64"]),
+                "{report:?}"
+            );
+        }
+
+        /// PEM certificate sections whose bodies are valid base64 but not certificates. They
+        /// differ, so that they are not taken for copies of one certificate.
+        const UNPARSABLE_CERTIFICATES: [&str; 2] = [
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+            "-----BEGIN CERTIFICATE-----\nAAEC\n-----END CERTIFICATE-----\n",
+        ];
+
+        #[test]
+        fn certificate_file_of_unparsable_certificates_is_reported() {
+            let directory = temp_dir("native-unparsable");
+            let file = directory.0.join("roots.pem");
+            std::fs::write(&file, UNPARSABLE_CERTIFICATES.concat()).unwrap();
+
+            let report = run_probe(Some(file.as_os_str()), None);
+
+            assert_eq!(report.roots, 0, "{report:?}");
+            assert!(
+                report.warns(&[
+                    "no root certificate",
+                    &file.display().to_string(),
+                    "none of the 2 certificates found",
+                    "can be parsed"
+                ]),
+                "{report:?}"
+            );
+        }
+
+        #[test]
+        fn unparsable_certificates_beside_parsable_ones_are_reported() {
+            let directory = temp_dir("native-partly-unparsable");
+            let file = directory.0.join("roots.pem");
+            let identity = Identity::self_signed(["localhost"]).unwrap();
+            let certificate = identity.certificate_chain().as_slice()[0].to_pem();
+            std::fs::write(&file, certificate + UNPARSABLE_CERTIFICATES[0]).unwrap();
+
+            let report = run_probe(Some(file.as_os_str()), None);
+
+            assert_eq!(report.roots, 1, "{report:?}");
+            assert!(
+                report.warns(&[
+                    "1 of the 2 certificates found",
+                    &file.display().to_string(),
+                    "cannot be parsed"
+                ]),
+                "{report:?}"
+            );
+        }
+
+        #[test]
+        fn identical_errors_are_reported_once_with_their_count() {
+            let directory = temp_dir("native-repeated-errors");
+            for index in 0..5 {
+                std::fs::write(
+                    directory.0.join(format!("{index:08x}.0")),
+                    "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n",
+                )
+                .unwrap();
+            }
+
+            let report = run_probe(None, Some(directory.0.as_os_str()));
+
+            assert_eq!(report.roots, 0, "{report:?}");
+            let errors = report
+                .warnings
+                .iter()
+                .filter(|warning| warning.contains("base64"))
+                .collect::<Vec<_>>();
+            assert_eq!(errors.len(), 1, "{report:?}");
+            assert!(errors[0].contains("(5 times)"), "{report:?}");
+            assert!(
+                errors[0].contains(&directory.0.display().to_string()),
                 "{report:?}"
             );
         }

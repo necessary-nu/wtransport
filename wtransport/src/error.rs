@@ -35,8 +35,9 @@ pub enum ConnectionError {
     #[error("connection locally closed")]
     LocallyClosed,
 
-    /// This side closed the connection, with this error code, because of what the peer sent:
-    /// it broke HTTP/3 or WebTransport, or its SETTINGS do not support WebTransport.
+    /// This side closed the connection, with this error code ([`H3Error::code`]), because of
+    /// what the peer sent: it broke HTTP/3 or WebTransport, or its SETTINGS do not support
+    /// WebTransport.
     #[error("connection locally aborted: {0}")]
     LocalH3Error(H3Error),
 
@@ -446,6 +447,14 @@ pub struct H3Error {
     code: ErrorCode,
 }
 
+impl H3Error {
+    /// The error code this side closed the connection with.
+    /// [`to_code`](ErrorCode::to_code) gives the number it has on the wire.
+    pub fn code(&self) -> ErrorCode {
+        self.code
+    }
+}
+
 impl Display for H3Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.code.fmt(f)
@@ -620,6 +629,18 @@ mod tests {
                 ConnectingError::InvalidQuicConfig(reason) if reason == message
             ));
         }
+    }
+
+    #[test]
+    fn local_h3_error_gives_its_code() {
+        let ConnectionError::LocalH3Error(error) =
+            ConnectionError::local_h3_error(ErrorCode::Message)
+        else {
+            unreachable!()
+        };
+
+        assert_eq!(error.code(), ErrorCode::Message);
+        assert_eq!(error.code().to_code(), VarInt::from_u32(0x10e));
     }
 
     #[test]

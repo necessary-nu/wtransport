@@ -26,6 +26,7 @@ use tracing::Instrument;
 use utils::BiChannelEndpoint;
 use wtransport_proto::error::ErrorCode;
 use wtransport_proto::frame::Frame;
+use wtransport_proto::headers::ReceiveOptions;
 use wtransport_proto::session::SessionRequest;
 use wtransport_proto::settings::Settings;
 
@@ -57,7 +58,9 @@ pub struct Driver {
 }
 
 impl Driver {
-    pub fn init(quic_connection: quinn::Connection) -> Self {
+    /// Starts driving `quic_connection`, reading the request headers a server receives with
+    /// `receive_options`.
+    pub fn init(quic_connection: quinn::Connection, receive_options: ReceiveOptions) -> Self {
         let ready_settings = mpsc::channel(1);
         let ready_sessions = bichannel(1);
         let ready_uni_wt_streams = mpsc::channel(4);
@@ -75,6 +78,7 @@ impl Driver {
                 datagrams.clone(),
                 driver_result.0,
             )
+            .with_receive_options(receive_options)
             .run()
             .instrument(debug_span!("Driver", quic_id = quic_connection.stable_id())),
         );
@@ -283,6 +287,7 @@ mod worker {
         /// Whether the connection's one session request has gone to the driver. Nothing
         /// would ever answer a later one.
         session_handed_out: bool,
+        receive_options: ReceiveOptions,
         published: bool,
     }
 
@@ -311,8 +316,16 @@ mod worker {
                 connect_stream: ConnectStream::empty(),
                 stream_tasks: JoinSet::new(),
                 session_handed_out: false,
+                receive_options: ReceiveOptions::default(),
                 published: false,
             }
+        }
+
+        /// Reads the request headers a server receives with `receive_options`, rather than
+        /// strictly.
+        pub fn with_receive_options(mut self, receive_options: ReceiveOptions) -> Self {
+            self.receive_options = receive_options;
+            self
         }
 
         pub async fn run(mut self) {
@@ -684,17 +697,20 @@ mod worker {
                         return Ok(());
                     }
 
-                    let headers = match Headers::with_frame(&first_frame) {
-                        Ok(headers) => headers,
-                        // A malformed message is a stream error (RFC 9114 §4.1.2); a field
-                        // section that QPACK fails to decode stays a connection error.
-                        Err(ErrorCode::Message) => {
-                            debug!("Malformed request headers: stream rejected");
-                            refuse_request(&mut stream, ErrorCode::Message);
-                            return Ok(());
-                        }
-                        Err(error_code) => return Err(DriverError::Proto(error_code)),
-                    };
+                    let headers =
+                        match Headers::with_frame_and_options(&first_frame, self.receive_options) {
+                            Ok(headers) => headers,
+                            // A malformed message is a stream error (RFC 9114 §4.1.2); a field
+                            // section that QPACK fails to decode stays a connection error.
+                            Err(error) => match error.error_code() {
+                                ErrorCode::Message => {
+                                    debug!("Request refused as malformed: {error}");
+                                    refuse_request(&mut stream, ErrorCode::Message);
+                                    return Ok(());
+                                }
+                                error_code => return Err(DriverError::Proto(error_code)),
+                            },
+                        };
 
                     // Names only: values carry credentials such as Authorization and Cookie.
                     debug!(
@@ -704,12 +720,13 @@ mod worker {
 
                     let stream_session = match SessionRequest::try_from(headers) {
                         Ok(session_request) => stream.into_session(session_request),
-                        Err(HeadersParseError::MethodNotConnect) => {
+                        Err(error @ HeadersParseError::MethodNotConnect) => {
+                            debug!("Request refused: {error}");
                             refuse_request(&mut stream, ErrorCode::RequestRejected);
                             return Ok(());
                         }
-                        // TODO(biagio): we might have more granularity with errors
-                        Err(_) => {
+                        Err(error) => {
+                            debug!("Request refused as malformed: {error}");
                             refuse_request(&mut stream, ErrorCode::Message);
                             return Ok(());
                         }
@@ -859,7 +876,7 @@ mod tests {
             .unwrap();
         let driver = {
             let _context = worker_runtime.enter();
-            Driver::init(quic_connection.clone())
+            Driver::init(quic_connection.clone(), ReceiveOptions::default())
         };
         worker_runtime.shutdown_background();
 
@@ -878,7 +895,7 @@ mod tests {
             .unwrap();
         let driver = {
             let _context = worker_runtime.enter();
-            Driver::init(quic_connection.clone())
+            Driver::init(quic_connection.clone(), ReceiveOptions::default())
         };
 
         // The worker's control stream reaching the client shows the worker has started. It is
@@ -978,7 +995,7 @@ mod tests {
     async fn refused_request_streams_are_reset() {
         let (quic_connection, client_connection) =
             quic_connection_pair(quinn::TransportConfig::default()).await;
-        let _driver = Driver::init(quic_connection);
+        let _driver = Driver::init(quic_connection, ReceiveOptions::default());
         let _control = open_client_control_stream(&client_connection).await;
 
         let duplicated_path = [CONNECT.as_slice(), &[(":path", "/admin")]].concat();
@@ -1016,7 +1033,7 @@ mod tests {
     async fn session_requests_after_the_first_are_refused() {
         let (quic_connection, client_connection) =
             quic_connection_pair(quinn::TransportConfig::default()).await;
-        let driver = Driver::init(quic_connection.clone());
+        let driver = Driver::init(quic_connection.clone(), ReceiveOptions::default());
         let _control = open_client_control_stream(&client_connection).await;
 
         let (_request, _response) = send_headers(&client_connection, &CONNECT).await;
@@ -1047,7 +1064,7 @@ mod tests {
     async fn datagrams_before_the_session_request_are_dropped() {
         let (quic_connection, client_connection) =
             quic_connection_pair(quinn::TransportConfig::default()).await;
-        let driver = Driver::init(quic_connection.clone());
+        let driver = Driver::init(quic_connection.clone(), ReceiveOptions::default());
         let _control = open_client_control_stream(&client_connection).await;
 
         // For the session that the CONNECT below opens.
@@ -1077,7 +1094,7 @@ mod tests {
     async fn client_keeps_datagrams_that_arrive_before_the_response() {
         let (server_connection, client_connection) =
             quic_connection_pair(quinn::TransportConfig::default()).await;
-        let driver = Driver::init(client_connection.clone());
+        let driver = Driver::init(client_connection.clone(), ReceiveOptions::default());
 
         let mut session = driver
             .open_session(SessionRequest::new("https://localhost/").unwrap())
@@ -1120,7 +1137,7 @@ mod tests {
     async fn server_initiated_request_stream_closes_the_client_connection() {
         let (server_connection, client_connection) =
             quic_connection_pair(quinn::TransportConfig::default()).await;
-        let driver = Driver::init(client_connection);
+        let driver = Driver::init(client_connection, ReceiveOptions::default());
 
         let mut buffer = Vec::new();
         Frame::new_webtransport(session_id(0))
@@ -1148,7 +1165,7 @@ mod tests {
     async fn bi_stream_of_another_session_is_reset() {
         let (quic_connection, client_connection) =
             quic_connection_pair(quinn::TransportConfig::default()).await;
-        let driver = Driver::init(quic_connection);
+        let driver = Driver::init(quic_connection, ReceiveOptions::default());
         let _control = open_client_control_stream(&client_connection).await;
 
         let mut buffer = Vec::new();
@@ -1168,7 +1185,7 @@ mod tests {
     async fn undecodable_request_headers_close_the_connection() {
         let (quic_connection, client_connection) =
             quic_connection_pair(quinn::TransportConfig::default()).await;
-        let _driver = Driver::init(quic_connection);
+        let _driver = Driver::init(quic_connection, ReceiveOptions::default());
         let _control = open_client_control_stream(&client_connection).await;
 
         // A field line that refers to the dynamic table, which the decoder does not support.
@@ -1188,7 +1205,7 @@ mod tests {
     async fn malformed_request_headers_stop_only_their_stream() {
         let (quic_connection, client_connection) =
             quic_connection_pair(quinn::TransportConfig::default()).await;
-        let driver = Driver::init(quic_connection.clone());
+        let driver = Driver::init(quic_connection.clone(), ReceiveOptions::default());
         let _control = open_client_control_stream(&client_connection).await;
 
         let connect = [
@@ -1225,7 +1242,7 @@ mod tests {
     async fn requests_the_header_checks_refuse_stop_only_their_stream() {
         let (quic_connection, client_connection) =
             quic_connection_pair(quinn::TransportConfig::default()).await;
-        let driver = Driver::init(quic_connection.clone());
+        let driver = Driver::init(quic_connection.clone(), ReceiveOptions::default());
         let _control = open_client_control_stream(&client_connection).await;
 
         fn encoded(field_lines: &[(&str, &str)]) -> Vec<u8> {
@@ -1288,7 +1305,7 @@ mod tests {
         for header in [&[0x40][..], &[0x40, 0x54], &[0x40, 0x54, 0x50]] {
             let connecting = client.connect(address, "localhost").unwrap();
             let quic_connection = server.accept().await.unwrap().0.await.unwrap();
-            let _driver = Driver::init(quic_connection);
+            let _driver = Driver::init(quic_connection, ReceiveOptions::default());
             let connection = connecting.await.unwrap();
             let _control = open_client_control_stream(&connection).await;
 

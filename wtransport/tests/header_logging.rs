@@ -1,8 +1,10 @@
 //! Header values carry credentials such as Authorization and Cookie, so none may reach the
-//! log: not as text, and not inside a frame or a byte buffer printed with `{:?}`.
+//! log: not as text, and not inside a frame or a byte buffer printed with `{:?}`. What the log
+//! does say about a refused request is the rule it broke.
 //!
 //! A test binary of its own, because the subscriber has to be the global default: one set for
-//! a single thread misses events on callsites that other tests' threads registered first.
+//! a single thread misses events on callsites that other tests' threads registered first. The
+//! tests share it, so each sees the other's events too.
 
 #![cfg(feature = "self-signed")]
 
@@ -13,6 +15,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tracing::field::Field;
 use tracing::field::Visit;
@@ -80,14 +83,25 @@ impl Subscriber for Capture {
     fn exit(&self, _: &span::Id) {}
 }
 
+/// The log of the global subscriber, which the first call sets.
+fn capture() -> Arc<Mutex<String>> {
+    static LOG: OnceLock<Arc<Mutex<String>>> = OnceLock::new();
+
+    LOG.get_or_init(|| {
+        let log = Arc::new(Mutex::new(String::new()));
+        tracing::subscriber::set_global_default(Capture {
+            log: log.clone(),
+            next_span_id: AtomicU64::new(1),
+        })
+        .unwrap();
+        log
+    })
+    .clone()
+}
+
 #[tokio::test]
 async fn header_values_never_reach_the_log() {
-    let log = Arc::new(Mutex::new(String::new()));
-    tracing::subscriber::set_global_default(Capture {
-        log: log.clone(),
-        next_span_id: AtomicU64::new(1),
-    })
-    .unwrap();
+    let log = capture();
 
     let identity = Identity::self_signed(["localhost"]).unwrap();
     let hash = identity.certificate_chain().as_slice()[0].hash();
@@ -143,4 +157,86 @@ async fn header_values_never_reach_the_log() {
             }
         }
     }
+}
+
+/// A request with a name in upper case, as releases of this crate from before it checked
+/// headers sent, is refused by default, and the log names the rule it broke but not the value.
+#[cfg(feature = "quinn")]
+#[tokio::test]
+async fn refused_request_log_names_the_rule_not_the_value() {
+    use std::borrow::Cow;
+    use wtransport::proto::frame::Frame;
+    use wtransport::proto::settings::Settings;
+    use wtransport::proto::stream_header::StreamHeader;
+    use wtransport::quinn;
+
+    const SECRET: &str = "zzrefusedsecret";
+
+    let log = capture();
+
+    let identity = Identity::self_signed(["localhost"]).unwrap();
+    let hash = identity.certificate_chain().as_slice()[0].hash();
+    let server = Endpoint::server(
+        ServerConfig::builder()
+            .with_bind_address(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .with_identity(identity)
+            .unwrap()
+            .handshake_timeout(None)
+            .build(),
+    )
+    .unwrap();
+    let quic_config = ClientConfig::builder()
+        .with_bind_address(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .with_server_certificate_hashes([hash])
+        .build()
+        .quic_config()
+        .clone();
+    let client = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+
+    let connecting = client
+        .connect_with(quic_config, server.local_addr().unwrap(), "localhost")
+        .unwrap();
+    let incoming = server.accept().await.unwrap();
+    let server_side = tokio::spawn(async move { incoming.await.map(|_| ()) });
+    let connection = connecting.await.unwrap();
+
+    let mut control = Vec::new();
+    StreamHeader::new_control().write(&mut control).unwrap();
+    Settings::builder()
+        .enable_webtransport()
+        .enable_h3_datagrams()
+        .build()
+        .generate_frame()
+        .write(&mut control)
+        .unwrap();
+    let mut control_stream = connection.open_uni().await.unwrap();
+    control_stream.write_all(&control).await.unwrap();
+
+    let payload = Encoder::encode([
+        (":method", "CONNECT"),
+        (":scheme", "https"),
+        (":protocol", "webtransport"),
+        (":authority", "localhost"),
+        (":path", "/"),
+        ("Authorization", SECRET),
+    ]);
+    let mut request = Vec::new();
+    Frame::new_headers(Cow::Owned(payload.into_vec()))
+        .write(&mut request)
+        .unwrap();
+    let (mut request_stream, _response_stream) = connection.open_bi().await.unwrap();
+    request_stream.write_all(&request).await.unwrap();
+
+    let stopped = tokio::time::timeout(Duration::from_secs(2), request_stream.stopped())
+        .await
+        .expect("the request is refused");
+    assert_eq!(stopped, Ok(Some(quinn::VarInt::from_u32(0x010e))));
+    server_side.abort();
+
+    let log = log.lock().unwrap().clone();
+    assert!(
+        log.contains("Request refused as malformed: field name has upper-case letters"),
+        "{log}"
+    );
+    assert!(!log.contains(SECRET), "{SECRET} logged:\n{log}");
 }

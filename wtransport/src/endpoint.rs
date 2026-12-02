@@ -37,6 +37,7 @@ use wtransport_proto::frame::Frame;
 use wtransport_proto::frame::FrameKind;
 use wtransport_proto::headers::Headers;
 use wtransport_proto::headers::InvalidHeader;
+use wtransport_proto::headers::ReceiveOptions;
 use wtransport_proto::headers::MAX_FIELD_SECTION_SIZE;
 use wtransport_proto::session::SessionRequest as SessionRequestProto;
 use wtransport_proto::session::SessionResponse as SessionResponseProto;
@@ -60,6 +61,7 @@ pub mod endpoint_side {
     pub struct Client {
         pub(super) dns_resolver: Arc<dyn DnsResolver + Send + Sync>,
         pub(super) handshake_timeout: Option<Duration>,
+        pub(super) receive_options: ReceiveOptions,
     }
 }
 
@@ -224,6 +226,7 @@ struct Accepting {
     /// The receive window to raise the connection to once the application accepts its
     /// session, if `quic_config` grants less.
     session_receive_window: Option<VarInt>,
+    receive_options: ReceiveOptions,
 }
 
 impl Accepting {
@@ -233,6 +236,7 @@ impl Accepting {
             quic_config: Arc::new(quic_config),
             handshake_timeout: server_config.handshake_timeout,
             session_receive_window,
+            receive_options: receive_options(server_config.accept_upper_case_header_names),
         }
     }
 }
@@ -254,6 +258,7 @@ impl Endpoint<endpoint_side::Client> {
             side: endpoint_side::Client {
                 dns_resolver: client_config.dns_resolver,
                 handshake_timeout: client_config.handshake_timeout,
+                receive_options: receive_options(client_config.accept_upper_case_header_names),
             },
         })
     }
@@ -405,7 +410,7 @@ impl Endpoint<endpoint_side::Client> {
             })?;
         progress.quic_connection = Some(quic_connection.clone());
 
-        let driver = Driver::init(quic_connection.clone());
+        let driver = Driver::init(quic_connection.clone(), self.side.receive_options);
 
         let settings = driver.accept_settings().await.map_err(|driver_error| {
             ConnectingError::ConnectionError(ConnectionError::with_driver_error(
@@ -450,7 +455,7 @@ impl Endpoint<endpoint_side::Client> {
             }
         }
 
-        let session_response = read_final_response(&mut stream_session)
+        let session_response = read_final_response(&mut stream_session, self.side.receive_options)
             .await
             .map_err(|error| match error {
                 ProtoReadError::H3(error_code) => {
@@ -683,6 +688,7 @@ impl IntoFuture for IncomingSession {
             connecting,
             accepting.handshake_timeout,
             accepting.session_receive_window,
+            accepting.receive_options,
         )
     }
 }
@@ -703,7 +709,8 @@ impl IncomingSessionFuture {
     /// seconds, to the future and to the returned [`SessionRequest`];
     /// [`with_quic_incoming_and_timeout`](Self::with_quic_incoming_and_timeout) takes another.
     /// The connection has the receive window of the quinn configuration it was accepted with
-    /// from the start.
+    /// from the start, and header names with upper-case letters are refused (see
+    /// [`accept_upper_case_header_names`](crate::config::ServerConfigBuilder::accept_upper_case_header_names)).
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_quic_incoming(quic_incoming: quinn::Incoming) -> Self {
@@ -723,7 +730,12 @@ impl IncomingSessionFuture {
         quic_incoming: quinn::Incoming,
         handshake_timeout: Option<Duration>,
     ) -> Self {
-        Self::handshake(quic_incoming, handshake_timeout, None)
+        Self::handshake(
+            quic_incoming,
+            handshake_timeout,
+            None,
+            ReceiveOptions::default(),
+        )
     }
 
     /// Creates a future from [`quinn::Connecting`].
@@ -739,7 +751,8 @@ impl IncomingSessionFuture {
     /// seconds, to the future and to the returned [`SessionRequest`];
     /// [`with_quic_connecting_and_timeout`](Self::with_quic_connecting_and_timeout) takes
     /// another. The connection has the receive window of the quinn configuration it was
-    /// accepted with from the start.
+    /// accepted with from the start, and header names with upper-case letters are refused (see
+    /// [`accept_upper_case_header_names`](crate::config::ServerConfigBuilder::accept_upper_case_header_names)).
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_quic_connecting(quic_connecting: quinn::Connecting) -> Self {
@@ -759,18 +772,25 @@ impl IncomingSessionFuture {
         quic_connecting: quinn::Connecting,
         handshake_timeout: Option<Duration>,
     ) -> Self {
-        Self::handshake(quic_connecting, handshake_timeout, None)
+        Self::handshake(
+            quic_connecting,
+            handshake_timeout,
+            None,
+            ReceiveOptions::default(),
+        )
     }
 
     /// Completes the QUIC handshake of `connecting`, then waits for the client's SETTINGS and
     /// session request, all within `handshake_timeout` of the future's first poll.
     ///
     /// Accepting the session raises the connection's receive window to
-    /// `session_receive_window`, if there is one.
+    /// `session_receive_window`, if there is one. The request headers are read with
+    /// `receive_options`.
     fn handshake<C>(
         connecting: C,
         handshake_timeout: Option<Duration>,
         session_receive_window: Option<VarInt>,
+        receive_options: ReceiveOptions,
     ) -> Self
     where
         C: IntoFuture<Output = Result<quinn::Connection, quinn::ConnectionError>>
@@ -785,6 +805,7 @@ impl IncomingSessionFuture {
                 connecting,
                 handshake_timeout,
                 session_receive_window,
+                receive_options,
                 &mut progress,
             );
 
@@ -802,6 +823,7 @@ impl IncomingSessionFuture {
         connecting: C,
         handshake_timeout: Option<Duration>,
         session_receive_window: Option<VarInt>,
+        receive_options: ReceiveOptions,
         progress: &mut HandshakeProgress,
     ) -> Result<SessionRequest, ConnectionError>
     where
@@ -810,7 +832,7 @@ impl IncomingSessionFuture {
         let quic_connection = connecting.await?;
         progress.quic_connection = Some(quic_connection.clone());
 
-        let driver = Driver::init(quic_connection.clone());
+        let driver = Driver::init(quic_connection.clone(), receive_options);
 
         let settings = driver.accept_settings().await.map_err(|driver_error| {
             ConnectionError::with_driver_error(driver_error, &quic_connection)
@@ -909,10 +931,11 @@ impl SessionRequest {
     /// received with `", "`, or with `"; "` for `cookie`.
     ///
     /// A malformed request never gets here: the server stops its request stream and resets its
-    /// response stream with `H3_MESSAGE_ERROR`. That is a request with a name that is empty, not
-    /// a token or not lower case, a name or value that is not UTF-8, a value that contains NUL,
-    /// CR or LF, a pseudo-header field that is unknown, repeated or after a regular field, a
-    /// field section larger than
+    /// response stream with `H3_MESSAGE_ERROR`, and logs at debug level the rule it broke. That
+    /// is a request with a name that is empty, not a token or not lower case (unless the server
+    /// [accepts upper-case names](crate::config::ServerConfigBuilder::accept_upper_case_header_names)),
+    /// a name or value that is not UTF-8, a value that contains NUL, CR or LF, a pseudo-header
+    /// field that is unknown, repeated or after a regular field, a field section larger than
     /// [`MAX_FIELD_SECTION_SIZE`](crate::proto::headers::MAX_FIELD_SECTION_SIZE) bytes as
     /// RFC 9114 §4.2.2 counts them, an `:authority` or `:path` of the wrong syntax (see
     /// [`authority`](Self::authority) and [`path`](Self::path)), or a `host` field that differs
@@ -1104,6 +1127,7 @@ impl SessionRequest {
 /// are already buffered.
 async fn read_final_response(
     stream_session: &mut StreamSession,
+    receive_options: ReceiveOptions,
 ) -> Result<SessionResponseProto, ProtoReadError> {
     loop {
         let frame = loop {
@@ -1118,9 +1142,15 @@ async fn read_final_response(
             return Err(ProtoReadError::H3(ErrorCode::FrameUnexpected));
         }
 
-        let headers = Headers::with_frame(&frame).map_err(ProtoReadError::H3)?;
-        let response = SessionResponseProto::try_from(headers)
-            .map_err(|_| ProtoReadError::H3(ErrorCode::Message))?;
+        let headers =
+            Headers::with_frame_and_options(&frame, receive_options).map_err(|error| {
+                debug!("Response refused: {error}");
+                ProtoReadError::H3(error.error_code())
+            })?;
+        let response = SessionResponseProto::try_from(headers).map_err(|error| {
+            debug!("Response refused: {error}");
+            ProtoReadError::H3(ErrorCode::Message)
+        })?;
 
         match response.code().into_inner() {
             // HTTP/3 does not support it (RFC 9114 §4.5).
@@ -1228,6 +1258,10 @@ fn check_peer_limit(headers: &Headers, settings: &Settings) -> Result<(), Header
     Ok(())
 }
 
+fn receive_options(accept_upper_case_header_names: bool) -> ReceiveOptions {
+    ReceiveOptions::default().lower_case_names(accept_upper_case_header_names)
+}
+
 /// Whether a server's SETTINGS let a client establish a WebTransport session, under
 /// any of the drafts this client can speak.
 fn server_supports_webtransport(settings: &Settings) -> bool {
@@ -1331,7 +1365,12 @@ mod tests {
     /// The server's handshake for a QUIC connection that is already established, with no
     /// deadline.
     fn accept_established(quic_connection: quinn::Connection) -> IncomingSessionFuture {
-        IncomingSessionFuture::handshake(std::future::ready(Ok(quic_connection)), None, None)
+        IncomingSessionFuture::handshake(
+            std::future::ready(Ok(quic_connection)),
+            None,
+            None,
+            ReceiveOptions::default(),
+        )
     }
 
     /// A server endpoint with `handshake_timeout`, and the certificate chain its clients are to
@@ -2011,6 +2050,108 @@ mod tests {
         (connection, control, response)
     }
 
+    /// A request as releases of this crate from before it checked headers sent it: the names
+    /// as the application wrote them.
+    const MIXED_CASE_REQUEST: [(&str, &str); 8] = [
+        (":method", "CONNECT"),
+        (":scheme", "https"),
+        (":protocol", "webtransport"),
+        (":authority", "localhost"),
+        (":path", "/"),
+        ("Authorization", "Bearer abc"),
+        ("X-Request-Id", "1"),
+        ("x-request-id", "2"),
+    ];
+
+    #[tokio::test]
+    async fn server_accepts_upper_case_names_only_when_configured() {
+        for accept_upper_case in [false, true] {
+            let identity = Identity::self_signed(["localhost"]).unwrap();
+            let certificate_chain = identity.certificate_chain().clone();
+            let server = Endpoint::server(
+                ServerConfig::builder()
+                    .with_bind_address(loopback())
+                    .with_identity(identity)
+                    .unwrap()
+                    .handshake_timeout(None)
+                    .accept_upper_case_header_names(accept_upper_case)
+                    .build(),
+            )
+            .unwrap();
+            let mut handshake =
+                PlainHandshake::start(&server, &certificate_chain, keep_alive()).await;
+            let _control = open_client_control_stream(&handshake.connection).await;
+            let (mut request, _response) = handshake.connection.open_bi().await.unwrap();
+            request
+                .write_all(&headers_frame(&MIXED_CASE_REQUEST))
+                .await
+                .unwrap();
+
+            if accept_upper_case {
+                let request = handshake.server_result().await.0.unwrap();
+                assert_eq!(request.headers().get("authorization"), Some("Bearer abc"));
+                assert_eq!(request.headers().get("X-Request-Id"), Some("1, 2"));
+            } else {
+                let stopped = tokio::time::timeout(Duration::from_secs(2), request.stopped())
+                    .await
+                    .expect("the request is refused");
+                assert_eq!(stopped, Ok(Some(varint_w2q(ErrorCode::Message.to_code()))));
+                handshake.server_side.abort();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn client_accepts_upper_case_names_only_when_configured() {
+        let (server, certificate_chain) = plain_quic_server();
+        let url = format!("https://{}/", server.local_addr().unwrap());
+
+        for accept_upper_case in [false, true] {
+            let client = Endpoint::client(
+                ClientConfig::builder()
+                    .with_bind_address(loopback())
+                    .with_server_certificate_hashes([certificate_chain.as_slice()[0].hash()])
+                    .accept_upper_case_header_names(accept_upper_case)
+                    .build(),
+            )
+            .unwrap();
+
+            let (connected, (connection, _control, _response)) =
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    tokio::join!(client.connect(url.as_str()), async {
+                        let (connection, control, mut response) =
+                            accept_request_stream(&server).await;
+                        let answer = headers_frame(&[
+                            (":status", "200"),
+                            ("X-Session-Id", "1"),
+                            ("Content-Type", "text/plain"),
+                        ]);
+                        response.write_all(&answer).await.unwrap();
+                        (connection, control, response)
+                    })
+                })
+                .await
+                .expect("the session request ends");
+
+            if accept_upper_case {
+                let connection = connected.unwrap();
+                let headers = connection.response_headers().unwrap();
+                assert_eq!(headers.get("x-session-id"), Some("1"));
+                assert_eq!(headers.get("Content-Type"), Some("text/plain"));
+            } else {
+                assert!(
+                    matches!(
+                        &connected,
+                        Err(ConnectingError::ConnectionError(error))
+                            if *error == ConnectionError::local_h3_error(ErrorCode::Message)
+                    ),
+                    "{connected:?}"
+                );
+                assert_closed_with(&connection, ErrorCode::Message).await;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn client_skips_interim_responses() {
         let (server, certificate_chain) = plain_quic_server();
@@ -2272,7 +2413,7 @@ mod tests {
         transport_config.keep_alive_interval(Some(Duration::from_millis(200)));
         let (quic_connection, client_connection) = quic_connection_pair(transport_config).await;
 
-        let driver = Driver::init(quic_connection.clone());
+        let driver = Driver::init(quic_connection.clone(), ReceiveOptions::default());
         drop(driver);
         drop(quic_connection);
 
@@ -2422,7 +2563,7 @@ mod tests {
         let (quic_connection, client_connection) =
             quic_connection_pair(quinn::TransportConfig::default()).await;
 
-        let driver = Driver::init(quic_connection.clone());
+        let driver = Driver::init(quic_connection.clone(), ReceiveOptions::default());
 
         let settings = Settings::builder()
             .qpack_max_table_capacity(VarInt::from_u32(0))
@@ -2460,7 +2601,7 @@ mod tests {
         transport_config.keep_alive_interval(Some(Duration::from_millis(200)));
         let (quic_connection, client_connection) = quic_connection_pair(transport_config).await;
 
-        let driver = Driver::init(quic_connection.clone());
+        let driver = Driver::init(quic_connection.clone(), ReceiveOptions::default());
 
         // A stream whose type never completes: 0x40 starts a two-byte varint. A
         // bidirectional stream whose first frame never completes is handled the same way,
@@ -2497,7 +2638,7 @@ mod tests {
         let (quic_connection, client_connection) =
             quic_connection_pair(quinn::TransportConfig::default()).await;
 
-        let driver = Driver::init(quic_connection);
+        let driver = Driver::init(quic_connection, ReceiveOptions::default());
 
         // 0x3f is neither a stream type this crate knows nor a reserved one.
         let mut unknown = client_connection.open_uni().await.unwrap();

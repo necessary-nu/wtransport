@@ -60,6 +60,62 @@ pub enum InvalidHeader {
     SectionTooLarge,
 }
 
+/// Why [`Headers::with_frame_and_options`] refuses a received field section: the rule it
+/// breaks.
+///
+/// It names the rule and never the name or value of a field, so it can be logged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ReceiveError {
+    /// QPACK cannot decode the field section.
+    #[error("field section cannot be decoded")]
+    Undecodable,
+
+    /// The field section is larger than [`MAX_FIELD_SECTION_SIZE`].
+    #[error("field section larger than {MAX_FIELD_SECTION_SIZE} bytes")]
+    SectionTooLarge,
+
+    /// A field name or value is not UTF-8.
+    #[error("field name or value is not UTF-8")]
+    NotUtf8,
+
+    /// A regular field name is a token but has upper-case letters (RFC 9114 §4.2), which
+    /// [`ReceiveOptions::lower_case_names`] can accept.
+    #[error("field name has upper-case letters")]
+    UpperCaseName,
+
+    /// A field name is empty or is not a token (RFC 9110 §5.6.2).
+    #[error("field name is not a token")]
+    InvalidName,
+
+    /// A field value contains NUL, CR or LF (RFC 9110 §5.5).
+    #[error("field value contains NUL, CR or LF")]
+    InvalidValue,
+
+    /// A pseudo-header field is not one of HTTP/3 or of extended CONNECT.
+    #[error("pseudo-header field is unknown")]
+    UnknownPseudoHeader,
+
+    /// A pseudo-header field appears more than once.
+    #[error("pseudo-header field is repeated")]
+    RepeatedPseudoHeader,
+
+    /// A pseudo-header field follows a regular field (RFC 9114 §4.3).
+    #[error("pseudo-header field after a regular field")]
+    PseudoHeaderAfterField,
+}
+
+impl ReceiveError {
+    /// The HTTP/3 error code to refuse the section with: [`ErrorCode::Decompression`], a
+    /// connection error, for [`Undecodable`](Self::Undecodable), and [`ErrorCode::Message`],
+    /// a malformed message, for every other rule.
+    pub fn error_code(self) -> ErrorCode {
+        match self {
+            ReceiveError::Undecodable => ErrorCode::Decompression,
+            _ => ErrorCode::Message,
+        }
+    }
+}
+
 /// Leniencies for [`Headers::with_frame_and_options`] on receipt.
 ///
 /// The default is strict, as [`Headers::with_frame`] is: RFC 9114 makes a field section that
@@ -188,6 +244,7 @@ impl Headers {
     /// Panics if `frame` is not type [`FrameKind::Headers`].
     pub fn with_frame(frame: &Frame) -> Result<Self, ErrorCode> {
         Self::with_frame_and_options(frame, ReceiveOptions::default())
+            .map_err(ReceiveError::error_code)
     }
 
     /// Constructs the headers from a HTTP3 [`Frame`], as [`with_frame`](Self::with_frame)
@@ -195,7 +252,8 @@ impl Headers {
     ///
     /// # Errors
     ///
-    /// As [`with_frame`](Self::with_frame).
+    /// The rule that the field section breaks, among those [`with_frame`](Self::with_frame)
+    /// applies; [`ReceiveError::error_code`] gives the error code `with_frame` returns for it.
     ///
     /// # Panics
     ///
@@ -203,17 +261,17 @@ impl Headers {
     pub fn with_frame_and_options(
         frame: &Frame,
         options: ReceiveOptions,
-    ) -> Result<Self, ErrorCode> {
+    ) -> Result<Self, ReceiveError> {
         assert!(matches!(frame.kind(), FrameKind::Headers));
 
         let field_lines = Decoder::decode(frame.payload(), MAX_FIELD_SECTION_SIZE).map_err(
             |error| match error {
-                DecodingError::SectionTooLarge => ErrorCode::Message,
-                _ => ErrorCode::Decompression,
+                DecodingError::SectionTooLarge => ReceiveError::SectionTooLarge,
+                _ => ReceiveError::Undecodable,
             },
         )?;
 
-        Self::with_field_lines(field_lines, options).ok_or(ErrorCode::Message)
+        Self::with_field_lines(field_lines, options)
     }
 
     /// The size of these headers as a field section, as RFC 9114 §4.2.2 counts it: for each
@@ -340,26 +398,32 @@ impl Headers {
         self.0.insert(name.to_string(), value);
     }
 
-    /// `None` if the field lines are a malformed field section.
-    fn with_field_lines(field_lines: Vec<FieldLine>, options: ReceiveOptions) -> Option<Self> {
+    fn with_field_lines(
+        field_lines: Vec<FieldLine>,
+        options: ReceiveOptions,
+    ) -> Result<Self, ReceiveError> {
         let mut headers = HashMap::<String, String>::new();
         let mut regular_seen = false;
 
         for (name, value) in field_lines {
-            let name = String::from_utf8(name).ok()?;
-            let value = String::from_utf8(value).ok()?;
+            let name = String::from_utf8(name).map_err(|_| ReceiveError::NotUtf8)?;
+            let value = String::from_utf8(value).map_err(|_| ReceiveError::NotUtf8)?;
 
             if !is_valid_value(&value) {
-                return None;
+                return Err(ReceiveError::InvalidValue);
             }
 
             if name.starts_with(':') {
-                if regular_seen || !PSEUDO_HEADERS.contains(&name.as_str()) {
-                    return None;
+                if !PSEUDO_HEADERS.contains(&name.as_str()) {
+                    return Err(ReceiveError::UnknownPseudoHeader);
+                }
+
+                if regular_seen {
+                    return Err(ReceiveError::PseudoHeaderAfterField);
                 }
 
                 match headers.entry(name) {
-                    Entry::Occupied(_) => return None,
+                    Entry::Occupied(_) => return Err(ReceiveError::RepeatedPseudoHeader),
                     Entry::Vacant(entry) => {
                         entry.insert(value);
                     }
@@ -372,7 +436,11 @@ impl Headers {
                 };
 
                 if !is_lower_case_token(&name) {
-                    return None;
+                    return Err(if is_lower_case_token(&name.to_ascii_lowercase()) {
+                        ReceiveError::UpperCaseName
+                    } else {
+                        ReceiveError::InvalidName
+                    });
                 }
 
                 regular_seen = true;
@@ -394,7 +462,7 @@ impl Headers {
             }
         }
 
-        Some(Self(headers))
+        Ok(Self(headers))
     }
 
     fn sorted_headers(&self) -> Vec<(&str, &str)> {
@@ -755,57 +823,104 @@ mod tests {
         assert_eq!(headers.get("origin"), Some("https://example.com"));
     }
 
+    /// Encodes `field_lines` as they are, and returns the rule that refuses them.
+    fn refusal(field_lines: &[(&str, &str)]) -> Option<ReceiveError> {
+        let payload = Encoder::encode(field_lines.iter().copied());
+        Headers::with_frame_and_options(
+            &Frame::new_headers(Cow::Owned(payload.into_vec())),
+            ReceiveOptions::default(),
+        )
+        .err()
+    }
+
+    /// A case of a malformed field section: its name, its field lines and the rule they break.
+    type Malformed<'a> = (&'a str, &'a [(&'a str, &'a str)], ReceiveError);
+
     #[test]
     fn malformed() {
-        let cases: &[(&str, &[(&str, &str)])] = &[
-            ("empty name", &[("", "value")]),
-            ("upper-case name", &[("X-Upper-Case", "value")]),
-            ("upper-case letter", &[("x-uppeR", "value")]),
-            ("space in name", &[("x name", "value")]),
-            ("colon in name", &[("x:name", "value")]),
-            ("separator in name", &[("x(name)", "value")]),
-            ("non-ASCII name", &[("caf\u{e9}", "value")]),
-            ("control in name", &[("x\tname", "value")]),
-            ("NUL in value", &[("nul", "a\0b")]),
-            ("CR LF in value", &[("x", "a\r\nInjected: 1")]),
-            ("CR in value", &[("x", "a\rb")]),
-            ("LF in value", &[("x", "a\nb")]),
-            ("LF in cookie", &[("cookie", "a=1\n")]),
-            ("unknown pseudo-header", &[(":bogus-pseudo", "x")]),
-            ("bare colon", &[(":", "x")]),
-            ("upper-case pseudo-header", &[(":Path", "/")]),
+        use ReceiveError::*;
+
+        let cases: &[Malformed] = &[
+            ("empty name", &[("", "value")], InvalidName),
+            (
+                "upper-case name",
+                &[("X-Upper-Case", "value")],
+                UpperCaseName,
+            ),
+            ("upper-case letter", &[("x-uppeR", "value")], UpperCaseName),
+            ("space in name", &[("x name", "value")], InvalidName),
+            ("upper-case, space", &[("X Name", "value")], InvalidName),
+            ("colon in name", &[("x:name", "value")], InvalidName),
+            ("separator in name", &[("x(name)", "value")], InvalidName),
+            ("non-ASCII name", &[("caf\u{e9}", "value")], InvalidName),
+            ("control in name", &[("x\tname", "value")], InvalidName),
+            ("NUL in value", &[("nul", "a\0b")], InvalidValue),
+            ("CR LF in value", &[("x", "a\r\nInjected: 1")], InvalidValue),
+            ("CR in value", &[("x", "a\rb")], InvalidValue),
+            ("LF in value", &[("x", "a\nb")], InvalidValue),
+            ("LF in cookie", &[("cookie", "a=1\n")], InvalidValue),
+            (
+                "unknown pseudo-header",
+                &[(":bogus-pseudo", "x")],
+                UnknownPseudoHeader,
+            ),
+            ("bare colon", &[(":", "x")], UnknownPseudoHeader),
+            (
+                "upper-case pseudo-header",
+                &[(":Path", "/")],
+                UnknownPseudoHeader,
+            ),
             (
                 "pseudo-header after field",
                 &[("origin", "x"), (":status", "200")],
+                PseudoHeaderAfterField,
             ),
-            ("repeated :path", &[(":path", "/admin")]),
-            ("repeated :authority", &[(":authority", "evil.example")]),
+            (
+                "repeated :path",
+                &[(":path", "/admin")],
+                RepeatedPseudoHeader,
+            ),
+            (
+                "repeated :authority",
+                &[(":authority", "evil.example")],
+                RepeatedPseudoHeader,
+            ),
         ];
 
-        for (case, field_lines) in cases {
+        for (case, field_lines, rule) in cases {
+            let field_lines = connect_with(field_lines);
             assert!(
-                matches!(parse(&connect_with(field_lines)), Err(ErrorCode::Message)),
+                matches!(parse(&field_lines), Err(ErrorCode::Message)),
                 "{case}"
             );
+            assert_eq!(refusal(&field_lines), Some(*rule), "{case}");
+            assert_eq!(rule.error_code(), ErrorCode::Message, "{case}");
         }
 
-        let responses: &[(&str, &[(&str, &str)])] = &[
-            ("CR LF in pseudo-header", &[(":status", "200\r\nx: 1")]),
+        let responses: &[Malformed] = &[
+            (
+                "CR LF in pseudo-header",
+                &[(":status", "200\r\nx: 1")],
+                InvalidValue,
+            ),
             (
                 "repeated :status",
                 &[(":status", "200"), (":status", "404")],
+                RepeatedPseudoHeader,
             ),
             (
                 "pseudo-header after field",
                 &[("x", "1"), (":status", "200")],
+                PseudoHeaderAfterField,
             ),
         ];
 
-        for (case, field_lines) in responses {
+        for (case, field_lines, rule) in responses {
             assert!(
                 matches!(parse(field_lines), Err(ErrorCode::Message)),
                 "{case}"
             );
+            assert_eq!(refusal(field_lines), Some(*rule), "{case}");
         }
     }
 
@@ -857,15 +972,31 @@ mod tests {
             .keys()
             .all(|name| !name.bytes().any(|byte| byte.is_ascii_uppercase())));
 
-        for field_lines in [
-            vec![(":Method", "CONNECT")],
-            connect_with(&[(":Path", "/")]),
-            connect_with(&[("X Name", "value")]),
-            connect_with(&[("X-Name", "a\r\nInjected: 1")]),
-            connect_with(&[("X-Name", "value"), (":status", "200")]),
+        for (field_lines, rule) in [
+            (
+                vec![(":Method", "CONNECT")],
+                ReceiveError::UnknownPseudoHeader,
+            ),
+            (
+                connect_with(&[(":Path", "/")]),
+                ReceiveError::UnknownPseudoHeader,
+            ),
+            (
+                connect_with(&[("X Name", "value")]),
+                ReceiveError::InvalidName,
+            ),
+            (
+                connect_with(&[("X-Name", "a\r\nInjected: 1")]),
+                ReceiveError::InvalidValue,
+            ),
+            (
+                connect_with(&[("X-Name", "value"), (":status", "200")]),
+                ReceiveError::PseudoHeaderAfterField,
+            ),
         ] {
-            assert!(
-                matches!(parse_lenient(&field_lines), Err(ErrorCode::Message)),
+            assert_eq!(
+                parse_lenient(&field_lines).err(),
+                Some(rule),
                 "{field_lines:?}"
             );
         }
@@ -882,11 +1013,16 @@ mod tests {
     fn amplified_section_is_refused() {
         let mut payload = Encoder::encode(CONNECT).into_vec();
         payload.resize(4096, 0xC0 | 58);
+        let frame = Frame::new_headers(Cow::Owned(payload));
 
         assert!(matches!(
-            Headers::with_frame(&Frame::new_headers(Cow::Owned(payload))),
+            Headers::with_frame(&frame),
             Err(ErrorCode::Message)
         ));
+        assert_eq!(
+            Headers::with_frame_and_options(&frame, ReceiveOptions::default()).err(),
+            Some(ReceiveError::SectionTooLarge)
+        );
     }
 
     #[test]
@@ -910,6 +1046,7 @@ mod tests {
             [field_lines, vec![("x-pad", "a")]].concat(),
         ] {
             assert!(matches!(parse(&field_lines), Err(ErrorCode::Message)));
+            assert_eq!(refusal(&field_lines), Some(ReceiveError::SectionTooLarge));
         }
     }
 
@@ -927,12 +1064,15 @@ mod tests {
         ] {
             let mut payload = Encoder::encode(CONNECT).into_vec();
             payload.extend_from_slice(field_line);
+            let frame = Frame::new_headers(Cow::Owned(payload));
 
             assert!(
-                matches!(
-                    Headers::with_frame(&Frame::new_headers(Cow::Owned(payload))),
-                    Err(ErrorCode::Message)
-                ),
+                matches!(Headers::with_frame(&frame), Err(ErrorCode::Message)),
+                "{field_line:02x?}"
+            );
+            assert_eq!(
+                Headers::with_frame_and_options(&frame, ReceiveOptions::default()).err(),
+                Some(ReceiveError::NotUtf8),
                 "{field_line:02x?}"
             );
         }
@@ -947,11 +1087,15 @@ mod tests {
             // An index past the end of the static table.
             &[0x00, 0x00, 0xFF, 0x7F],
         ] {
+            let frame = Frame::new_headers(Cow::Borrowed(payload));
+
             assert!(
-                matches!(
-                    Headers::with_frame(&Frame::new_headers(Cow::Borrowed(payload))),
-                    Err(ErrorCode::Decompression)
-                ),
+                matches!(Headers::with_frame(&frame), Err(ErrorCode::Decompression)),
+                "{payload:02x?}"
+            );
+            assert_eq!(
+                Headers::with_frame_and_options(&frame, ReceiveOptions::default()).err(),
+                Some(ReceiveError::Undecodable),
                 "{payload:02x?}"
             );
         }

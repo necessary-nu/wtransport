@@ -484,6 +484,7 @@ pub struct ServerConfig {
     pub(crate) endpoint_config: quinn::EndpointConfig,
     pub(crate) quic_config: quinn::ServerConfig,
     pub(crate) handshake_timeout: Option<Duration>,
+    pub(crate) accept_upper_case_header_names: bool,
     pre_session: Option<PreSessionTransport>,
 }
 
@@ -544,6 +545,20 @@ impl ServerConfig {
     )]
     pub fn set_handshake_timeout(&mut self, timeout: Option<Duration>) {
         self.handshake_timeout = timeout;
+    }
+
+    /// Returns whether header field names with upper-case letters are accepted from clients.
+    ///
+    /// See [`ServerConfigBuilder::accept_upper_case_header_names`].
+    pub fn accept_upper_case_header_names(&self) -> bool {
+        self.accept_upper_case_header_names
+    }
+
+    /// Sets whether header field names with upper-case letters are accepted from clients.
+    ///
+    /// See [`ServerConfigBuilder::accept_upper_case_header_names`].
+    pub fn set_accept_upper_case_header_names(&mut self, enabled: bool) {
+        self.accept_upper_case_header_names = enabled;
     }
 
     /// Returns a reference to the inner QUIC endpoint configuration.
@@ -947,6 +962,7 @@ impl ServerConfigBuilder<states::WantsIdentity> {
             endpoint_config: quinn::EndpointConfig::default(),
             quic_config,
             handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
+            accept_upper_case_header_names: false,
             pre_session: None,
         }
     }
@@ -964,6 +980,7 @@ impl ServerConfigBuilder<states::WantsIdentity> {
             transport,
             migration: true,
             handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
+            accept_upper_case_header_names: false,
         })
     }
 }
@@ -999,6 +1016,7 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
             endpoint_config: self.0.endpoint_config,
             quic_config,
             handshake_timeout: self.0.handshake_timeout,
+            accept_upper_case_header_names: self.0.accept_upper_case_header_names,
             pre_session,
         }
     }
@@ -1058,6 +1076,33 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// connection, and the task awaiting it, for as long as it keeps the connection alive.
     pub fn handshake_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.0.handshake_timeout = timeout;
+        self
+    }
+
+    /// Whether to accept header field names with upper-case letters from clients, lower-casing
+    /// them, rather than refuse the request as malformed. Off by default, as RFC 9114 §4.2
+    /// requires.
+    ///
+    /// Releases of this crate from before it checked headers sent names as the application
+    /// wrote them, `Authorization` for example. A server that refuses such names, as this one
+    /// does by default, cannot serve those clients: it stops their request stream with
+    /// `H3_MESSAGE_ERROR`, and logs at debug level which rule the request broke. Turn this on
+    /// where such clients must still be served, and off again once they are gone.
+    ///
+    /// It lets a deployment move to this release without an outage:
+    /// 1. upgrade the servers, with this on: they serve old clients and new ones, and send
+    ///    names in lower case, which old clients accept;
+    /// 2. upgrade the clients;
+    /// 3. turn this off.
+    ///
+    /// Old clients look response headers up by exact name, so one that looks up a name with
+    /// upper-case letters stops finding it at step 1, and has to look up the lower-case name.
+    ///
+    /// Only regular field names are lower-cased, before fields with the same name are joined.
+    /// Every other rule still applies, so a request with an upper-case pseudo-header name, a
+    /// pseudo-header field after a regular one, or a value with NUL, CR or LF is refused.
+    pub fn accept_upper_case_header_names(mut self, enabled: bool) -> Self {
+        self.0.accept_upper_case_header_names = enabled;
         self
     }
 
@@ -1298,6 +1343,7 @@ pub struct ClientConfig {
     pub(crate) quic_config: quinn::ClientConfig,
     pub(crate) dns_resolver: Arc<dyn DnsResolver + Send + Sync>,
     pub(crate) handshake_timeout: Option<Duration>,
+    pub(crate) accept_upper_case_header_names: bool,
 }
 
 impl ClientConfig {
@@ -1336,6 +1382,20 @@ impl ClientConfig {
     )]
     pub fn set_handshake_timeout(&mut self, timeout: Option<Duration>) {
         self.handshake_timeout = timeout;
+    }
+
+    /// Returns whether header field names with upper-case letters are accepted from servers.
+    ///
+    /// See [`ClientConfigBuilder::accept_upper_case_header_names`].
+    pub fn accept_upper_case_header_names(&self) -> bool {
+        self.accept_upper_case_header_names
+    }
+
+    /// Sets whether header field names with upper-case letters are accepted from servers.
+    ///
+    /// See [`ClientConfigBuilder::accept_upper_case_header_names`].
+    pub fn set_accept_upper_case_header_names(&mut self, enabled: bool) {
+        self.accept_upper_case_header_names = enabled;
     }
 
     /// Returns a reference to the inner QUIC endpoint configuration.
@@ -1770,6 +1830,7 @@ impl ClientConfigBuilder<states::WantsRootStore> {
             quic_config,
             dns_resolver: Arc::<TokioDnsResolver>::default(),
             handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
+            accept_upper_case_header_names: false,
         }
     }
 
@@ -1786,6 +1847,7 @@ impl ClientConfigBuilder<states::WantsRootStore> {
             transport,
             dns_resolver: Arc::<TokioDnsResolver>::default(),
             handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
+            accept_upper_case_header_names: false,
         })
     }
 }
@@ -1805,6 +1867,7 @@ impl ClientConfigBuilder<states::WantsTransportConfigClient> {
             quic_config,
             dns_resolver: self.0.dns_resolver,
             handshake_timeout: self.0.handshake_timeout,
+            accept_upper_case_header_names: self.0.accept_upper_case_header_names,
         }
     }
 
@@ -1857,6 +1920,27 @@ impl ClientConfigBuilder<states::WantsTransportConfigClient> {
     /// for as long as it keeps the connection alive.
     pub fn handshake_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.0.handshake_timeout = timeout;
+        self
+    }
+
+    /// Whether to accept header field names with upper-case letters in the server's response,
+    /// lower-casing them, rather than close the connection with `H3_MESSAGE_ERROR`. Off by
+    /// default, as RFC 9114 §4.2 requires.
+    ///
+    /// Releases of this crate from before it checked headers sent names as the application
+    /// wrote them, and a client that refuses such names, as this one does by default, cannot
+    /// connect to a server that answers with them. Turn this on where such servers must still
+    /// be reached, and off again once they are gone.
+    ///
+    /// Upgrading the servers first, as
+    /// [`ServerConfigBuilder::accept_upper_case_header_names`] describes, needs no client to
+    /// turn this on: it is for clients that have to move to this release before their servers.
+    ///
+    /// Only regular field names are lower-cased, before fields with the same name are joined.
+    /// Every other rule still applies, so a response with an upper-case pseudo-header name, a
+    /// pseudo-header field after a regular one, or a value with NUL, CR or LF is refused.
+    pub fn accept_upper_case_header_names(mut self, enabled: bool) -> Self {
+        self.0.accept_upper_case_header_names = enabled;
         self
     }
 
@@ -2056,6 +2140,7 @@ pub mod states {
         pub(super) transport: TransportBuilder,
         pub(super) migration: bool,
         pub(super) handshake_timeout: Option<Duration>,
+        pub(super) accept_upper_case_header_names: bool,
     }
 
     /// Config builder state where transport properties can be set.
@@ -2066,6 +2151,7 @@ pub mod states {
         pub(super) transport: TransportBuilder,
         pub(super) dns_resolver: Arc<dyn DnsResolver + Send + Sync>,
         pub(super) handshake_timeout: Option<Duration>,
+        pub(super) accept_upper_case_header_names: bool,
     }
 }
 
@@ -2315,6 +2401,46 @@ mod tests {
     async fn is_pending(future: impl Future) -> bool {
         let mut future = std::pin::pin!(future);
         std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx).is_pending())).await
+    }
+
+    #[test]
+    fn upper_case_header_names_are_refused_unless_configured() {
+        let server = |accept| {
+            ServerConfig::builder()
+                .with_bind_address(localhost())
+                .with_identity(Identity::self_signed(["localhost"]).unwrap())
+                .unwrap()
+                .accept_upper_case_header_names(accept)
+                .build()
+        };
+        let client = |accept| {
+            ClientConfig::builder()
+                .with_bind_address(localhost())
+                .with_server_certificate_hashes([])
+                .accept_upper_case_header_names(accept)
+                .build()
+        };
+
+        let mut server_config = ServerConfig::builder()
+            .with_bind_address(localhost())
+            .with_identity(Identity::self_signed(["localhost"]).unwrap())
+            .unwrap()
+            .build();
+        assert!(!server_config.accept_upper_case_header_names());
+        server_config.set_accept_upper_case_header_names(true);
+        assert!(server_config.accept_upper_case_header_names());
+        assert!(server(true).accept_upper_case_header_names());
+        assert!(!server(false).accept_upper_case_header_names());
+
+        let mut client_config = ClientConfig::builder()
+            .with_bind_address(localhost())
+            .with_server_certificate_hashes([])
+            .build();
+        assert!(!client_config.accept_upper_case_header_names());
+        client_config.set_accept_upper_case_header_names(true);
+        assert!(client_config.accept_upper_case_header_names());
+        assert!(client(true).accept_upper_case_header_names());
+        assert!(!client(false).accept_upper_case_header_names());
     }
 
     #[test]

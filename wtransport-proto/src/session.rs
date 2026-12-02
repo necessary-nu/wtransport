@@ -285,15 +285,25 @@ impl SessionRequest {
     /// # Errors
     ///
     /// The request is left as it was, and [`InvalidHeader::PseudoHeader`] if the key starts
-    /// with `:` (the pseudo-header fields are set from the URL), or another [`InvalidHeader`]
-    /// if the key is not a token, the value contains a control character other than
-    /// horizontal tab, the field is connection-specific (RFC 9114 §4.2), or the request would
-    /// be larger than [`MAX_FIELD_SECTION_SIZE`].
+    /// with `:` (the pseudo-header fields are set from the URL);
+    /// [`InvalidHeader::HostMismatch`] if the key is `host` and the value differs from
+    /// [`authority`](Self::authority) other than in ASCII case, as RFC 9114 §4.3.1 forbids and
+    /// `SessionRequest::try_from` refuses on receipt; or another [`InvalidHeader`] if the key
+    /// is not a token, the value contains a control character other than horizontal tab, the
+    /// field is connection-specific (RFC 9114 §4.2), or the request would be larger than
+    /// [`MAX_FIELD_SECTION_SIZE`].
     pub fn insert<K, V>(&mut self, key: K, value: V) -> Result<(), InvalidHeader>
     where
         K: ToString,
         V: ToString,
     {
+        let key = key.to_string();
+        let value = value.to_string();
+
+        if key.eq_ignore_ascii_case("host") && !value.eq_ignore_ascii_case(self.authority()) {
+            return Err(InvalidHeader::HostMismatch);
+        }
+
         self.0.insert(key, value)
     }
 
@@ -867,6 +877,49 @@ mod tests {
         );
 
         assert_eq!(request.headers().as_ref(), &before);
+    }
+
+    /// A `host` field is inserted only if the request is then one that a peer accepts: with
+    /// the value of `:authority`, but for ASCII case.
+    #[test]
+    fn insert_host() {
+        for (url, host) in [
+            ("https://example.com/", "other.example"),
+            ("https://example.com/", "example.com:443"),
+            ("https://example.com/", ""),
+            ("https://example.com/", "example.com, other.example"),
+            ("https://example.com:4433/", "example.com"),
+            ("https://[::1]:4433/", "::1"),
+        ] {
+            let mut request = SessionRequest::new(url).unwrap();
+            let before = request.headers().as_ref().clone();
+
+            for key in ["host", "Host"] {
+                assert_eq!(
+                    request.insert(key, host),
+                    Err(InvalidHeader::HostMismatch),
+                    "{url}: {key}: {host:?}"
+                );
+            }
+            assert_eq!(request.headers().as_ref(), &before, "{url}");
+        }
+
+        for (url, host) in [
+            ("https://example.com/", "example.com"),
+            ("https://example.com/", "EXAMPLE.Com"),
+            ("https://example.com:4433/", "example.com:4433"),
+            ("https://[::1]:4433/", "[::1]:4433"),
+        ] {
+            let mut request = SessionRequest::new(url).unwrap();
+            request.insert("Host", host).unwrap();
+            assert_eq!(request.get("host"), Some(host), "{url}");
+
+            let received = SessionRequest::try_from(
+                Headers::with_frame(&request.headers().generate_frame()).unwrap(),
+            )
+            .unwrap_or_else(|error| panic!("{url}: {host:?}: {error}"));
+            assert_eq!(received.get("host"), Some(host), "{url}");
+        }
     }
 
     #[test]

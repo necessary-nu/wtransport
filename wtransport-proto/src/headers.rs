@@ -36,11 +36,18 @@ const PSEUDO_HEADERS: &[&str] = &[
 /// [`SessionResponse`](crate::session::SessionResponse).
 ///
 /// The rules are those that [`Headers::with_frame`] applies on receipt, so that whatever these
-/// types hold, a peer that validates field sections, this crate among them, accepts, as long
-/// as the frame that carries it is not larger than the peer reads. This crate reads a HEADERS
-/// frame as large as any that [`Headers::generate_frame`] makes of fields within
-/// [`MAX_FIELD_SECTION_SIZE`] (see [`FrameKind::max_parse_payload`]); releases of it that
-/// advertise no `SETTINGS_MAX_FIELD_SECTION_SIZE` read one of at most 4,096 bytes.
+/// types hold, `with_frame` accepts, as long as the frame that carries it is not larger than
+/// the peer reads. This crate reads a HEADERS frame as large as any that
+/// [`Headers::generate_frame`] makes of fields within [`MAX_FIELD_SECTION_SIZE`] (see
+/// [`FrameKind::max_parse_payload`]); releases of it that advertise no
+/// `SETTINGS_MAX_FIELD_SECTION_SIZE` read one of at most 4,096 bytes.
+///
+/// A request is held to one rule more on receipt: a `host` field must equal `:authority`,
+/// but for ASCII case (RFC 9114 §4.3.1).
+/// [`SessionRequest::insert`](crate::session::SessionRequest::insert) applies it
+/// ([`HostMismatch`](Self::HostMismatch)). [`Headers`] knows no authority, so
+/// [`Headers::insert`] takes a `host` field of any value, and a request built from such
+/// headers is refused by a peer that checks it, this crate among them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidHeader {
     /// The name, once lower-cased, is empty or is not a token (RFC 9110 §5.6.2).
@@ -65,6 +72,13 @@ pub enum InvalidHeader {
     /// value other than `trailers`.
     #[error("header field is connection-specific")]
     ConnectionSpecific,
+
+    /// The field is `host`, and its value differs from the request's `:authority` other than
+    /// in ASCII case (RFC 9114 §4.3.1).
+    ///
+    /// Only [`SessionRequest::insert`](crate::session::SessionRequest::insert) returns it.
+    #[error("'host' field differs from ':authority'")]
+    HostMismatch,
 
     /// The field would make the headers larger than [`MAX_FIELD_SECTION_SIZE`], as
     /// [`Headers::field_section_size`] counts it.

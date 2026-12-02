@@ -14,7 +14,7 @@ pub(super) const MAX_PAYLOAD_LEN: usize = 4 + MAX_REASON_LEN;
 #[derive(Debug)]
 pub struct CloseWebTransportSession {
     error_code: u32,
-    reason: String,
+    reason: Vec<u8>,
 }
 
 impl CloseWebTransportSession {
@@ -38,9 +38,7 @@ impl CloseWebTransportSession {
 
         let error_code =
             u32::from_be_bytes(payload[..4].try_into().expect("4B to u32 should succeed"));
-        let reason = std::str::from_utf8(&payload[4..])
-            .map_err(|_| ErrorCode::Datagram)?
-            .to_string();
+        let reason = payload[4..].to_vec();
 
         Ok(Self { error_code, reason })
     }
@@ -50,8 +48,9 @@ impl CloseWebTransportSession {
         VarInt::from_u32(self.error_code)
     }
 
-    /// Returns the reason sent over this capsule.
-    pub fn reason(&self) -> &str {
+    /// Returns the reason sent over this capsule, as it was sent: the draft calls for UTF-8, but
+    /// a reason that is not still closes the session.
+    pub fn reason(&self) -> &[u8] {
         &self.reason
     }
 }

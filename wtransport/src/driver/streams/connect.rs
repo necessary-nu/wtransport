@@ -78,11 +78,7 @@ impl ConnectStream {
 
                 DriverError::ApplicationClosed(ApplicationClose::new(
                     close_session.error_code(),
-                    close_session
-                        .reason()
-                        .as_bytes()
-                        .to_vec()
-                        .into_boxed_slice(),
+                    close_session.reason().into(),
                 ))
             }
         }
@@ -266,6 +262,26 @@ mod tests {
 
         let (error, _) = end_session_with(&server, &client, &data).await;
         assert_eq!(error, closed_with(42, "ledger locked"));
+    }
+
+    #[tokio::test]
+    async fn close_capsule_with_a_reason_that_is_not_utf8() {
+        let (server, client) = server_and_client();
+        let reason = b"caf\xe9 \x1b[31m";
+        let data = data_frame(&capsule(
+            0x2843,
+            &[&42u32.to_be_bytes()[..], reason].concat(),
+        ));
+
+        let (error, client_connection) = end_session_with(&server, &client, &data).await;
+        assert_eq!(
+            error,
+            ConnectionError::ApplicationClosed(ApplicationClose::new(
+                VarInt::from_u32(42),
+                reason.as_slice().into(),
+            ))
+        );
+        assert_closed_with(&client_connection, ErrorCode::NoError).await;
     }
 
     #[tokio::test]

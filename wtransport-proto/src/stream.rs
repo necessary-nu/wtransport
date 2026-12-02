@@ -1940,7 +1940,7 @@ mod tests {
         fn assert_close(capsule: Result<Capsule, IoReadError>, code: u32, reason: &str) {
             let close = CloseWebTransportSession::with_capsule(&capsule.unwrap()).unwrap();
             assert_eq!(close.error_code(), VarInt::from_u32(code));
-            assert_eq!(close.reason(), reason);
+            assert_eq!(close.reason(), reason.as_bytes());
         }
 
         #[tokio::test]

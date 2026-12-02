@@ -219,7 +219,7 @@ mod tests {
     fn assert_close(capsule: Capsule, code: u32, reason: &str) {
         let close = capsules::CloseWebTransportSession::with_capsule(&capsule).unwrap();
         assert_eq!(close.error_code(), VarInt::from_u32(code));
-        assert_eq!(close.reason(), reason);
+        assert_eq!(close.reason(), reason.as_bytes());
     }
 
     #[test]
@@ -319,6 +319,23 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_close(capsule, 42, &reason);
+    }
+
+    #[test]
+    fn close_capsule_with_a_reason_that_is_not_utf8() {
+        let reason = b"caf\xe9 \x1b[31m";
+        let data = capsule(
+            capsule_types::CAPSULE_TYPE_CLOSE_WEBTRANSPORT_SESSION,
+            &[&42u32.to_be_bytes()[..], reason].concat(),
+        );
+
+        let capsule = CapsuleDecoder::default()
+            .decode(&mut data.as_slice())
+            .unwrap()
+            .unwrap();
+        let close = capsules::CloseWebTransportSession::with_capsule(&capsule).unwrap();
+        assert_eq!(close.error_code(), VarInt::from_u32(42));
+        assert_eq!(close.reason(), reason);
     }
 
     #[test]

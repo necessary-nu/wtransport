@@ -391,7 +391,8 @@ impl ApplicationClose {
         self.code
     }
 
-    /// Data containing the reason for closing operation.
+    /// Data containing the reason for closing operation, as the peer sent it, which need not be
+    /// UTF-8.
     pub fn reason(&self) -> &[u8] {
         &self.reason
     }

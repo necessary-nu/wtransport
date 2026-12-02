@@ -1628,7 +1628,12 @@ mod tests {
         .await
         .expect("the session request ends");
 
-        assert!(connected.is_err());
+        let error = connected.unwrap_err();
+        assert!(
+            matches!(&error, ConnectingError::ReservedHeader(name) if name == "x-note"),
+            "{error:?}"
+        );
+        assert_eq!(error.to_string(), "additional header 'x-note' is refused");
         assert!(requested.is_err());
     }
 

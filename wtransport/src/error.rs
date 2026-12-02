@@ -93,8 +93,10 @@ pub enum ConnectingError {
     #[error("server rejected WebTransport session request")]
     SessionRejected,
 
-    /// Cannot use reserved key for additional headers.
-    #[error("additional header '{0}' is reserved")]
+    /// An additional header was refused: its name starts with `:` or is not a token, its
+    /// value contains NUL, CR or LF, or it makes the request too large (see
+    /// [`ConnectRequestBuilder::add_header`](crate::endpoint::ConnectRequestBuilder::add_header)).
+    #[error("additional header '{0}' is refused")]
     ReservedHeader(String),
 
     /// The endpoint can no longer create new connections

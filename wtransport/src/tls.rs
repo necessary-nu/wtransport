@@ -2794,8 +2794,8 @@ mod tests {
 
     /// What a stored file takes from the file it replaces. The umask is the same for every
     /// thread of a process, so the cases that depend on it run
-    /// [`probe`](replaced_file_attributes::probe) in a child process of this test binary
-    /// started with the umask of the case.
+    /// [`probe`](replaced_file_attributes::probe) in a child process of this test binary,
+    /// which sets the umask of the case before it stores anything.
     #[cfg(unix)]
     mod replaced_file_attributes {
         use super::*;
@@ -2808,11 +2808,13 @@ mod tests {
         const PROBE_DONE: &str = "replaced-file-probe: done";
 
         /// Runs [`probe`] in a child process whose umask is `umask`.
+        ///
+        /// The test binary is started directly, not through a shell: on macOS a shell from
+        /// `/bin` drops the `DYLD_` variables that let the binary find the libraries cargo
+        /// built, such as those of the `fips` feature.
         fn run_probe(umask: u32) {
             let umask = format!("{umask:03o}");
-            let output = std::process::Command::new("/bin/sh")
-                .args(["-c", "umask \"$1\" && shift && exec \"$@\"", "sh", &umask])
-                .arg(std::env::current_exe().unwrap())
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([PROBE, "--exact", "--ignored", "--nocapture"])
                 .env(PROBE_UMASK, &umask)
                 .output()
@@ -2833,6 +2835,10 @@ mod tests {
                 return;
             };
             let umask = u32::from_str_radix(umask.to_str().unwrap(), 8).unwrap();
+            let mode_mask = libc::mode_t::try_from(umask).unwrap();
+            // SAFETY: `umask` only swaps the process's file mode creation mask, and this
+            // process runs this test alone.
+            unsafe { libc::umask(mode_mask) };
             let mode = |path: &Path| format!("{:03o}", file_mode(path));
             let octal = |mode: u32| format!("{mode:03o}");
 

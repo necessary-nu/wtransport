@@ -1183,7 +1183,7 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// window and leave none for the stream it is reading. Neither side can then make progress,
     /// until the connection's idle timeout ends it, or for ever with keep-alive on. With a
     /// smaller window, every stream has to be read concurrently or stopped. [`VarInt::MAX`]
-    /// removes the bound, as quinn's own default does.
+    /// removes the bound, as quinn's own default does, which this crate used to keep.
     ///
     /// Nothing is derived for a transport configuration the caller supplied: this sets its
     /// window, and if not called, its own window applies.
@@ -1208,8 +1208,8 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// memory: 1,250,000 bytes with 4 streams of each kind still makes 10,000,000 bytes per
     /// connection.
     ///
-    /// The default is 50,000 bytes. HTTP/3 expects at least 1,024 bytes (RFC 9114,
-    /// section 6.2).
+    /// The default is 50,000 bytes; this crate used to keep quinn's default of 1,250,000
+    /// bytes. HTTP/3 expects at least 1,024 bytes (RFC 9114, section 6.2).
     pub fn stream_receive_window(mut self, value: VarInt) -> Self {
         self.0.transport.stream_receive_window(value);
         self
@@ -2051,7 +2051,7 @@ impl ClientConfigBuilder<states::WantsTransportConfigClient> {
     /// window and leave none for the stream it is reading. Neither side can then make progress,
     /// until the connection's idle timeout ends it, or for ever with keep-alive on. With a
     /// smaller window, every stream has to be read concurrently or stopped. [`VarInt::MAX`]
-    /// removes the bound, as quinn's own default does.
+    /// removes the bound, as quinn's own default does, which this crate used to keep.
     ///
     /// Nothing is derived for a transport configuration the caller supplied: this sets its
     /// window, and if not called, its own window applies.
@@ -2076,8 +2076,8 @@ impl ClientConfigBuilder<states::WantsTransportConfigClient> {
     /// memory: 1,250,000 bytes with 4 streams of each kind still makes 10,000,000 bytes per
     /// connection.
     ///
-    /// The default is 50,000 bytes. HTTP/3 expects at least 1,024 bytes (RFC 9114,
-    /// section 6.2).
+    /// The default is 50,000 bytes; this crate used to keep quinn's default of 1,250,000
+    /// bytes. HTTP/3 expects at least 1,024 bytes (RFC 9114, section 6.2).
     pub fn stream_receive_window(mut self, value: VarInt) -> Self {
         self.0.transport.stream_receive_window(value);
         self

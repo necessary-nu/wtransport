@@ -79,10 +79,17 @@ pub mod endpoint_side {
 /// Use [`Endpoint::server`] for creating a server-side endpoint.
 /// Afterwards use the method [`Endpoint::accept`] for awaiting on incoming session request.
 ///
+/// Handle each connection in a task of its own, which handles its own errors: awaiting an
+/// [`IncomingSession`] lasts until the client has sent its session request, up to the
+/// [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout), so an accept
+/// loop that awaited it would let one slow client hold up every other, and one that returned
+/// its error would let one failing client end the server.
+///
 /// ```no_run
 /// # use anyhow::Result;
 /// # use wtransport::ServerConfig;
 /// # use wtransport::Identity;
+/// use wtransport::endpoint::IncomingSession;
 /// use wtransport::Endpoint;
 ///
 /// # async fn run() -> Result<()> {
@@ -92,9 +99,77 @@ pub mod endpoint_side {
 /// #       .build();
 /// let server = Endpoint::server(config)?;
 /// while let Some(incoming_session) = server.accept().await {
-///     // Spawn task that handles client incoming session...
+///     tokio::spawn(async move {
+///         if let Err(error) = handle_connection(incoming_session).await {
+///             eprintln!("Connection failed: {error}");
+///         }
+///     });
 /// }
 /// # Ok(())
+/// # }
+///
+/// async fn handle_connection(incoming_session: IncomingSession) -> anyhow::Result<()> {
+///     let session_request = incoming_session.await?;
+///     let connection = session_request.accept().await?;
+///     // ...
+///     Ok(())
+/// }
+/// ```
+///
+/// # Bounding load
+///
+/// A server endpoint queues every connection attempt it is sent, up to 65,536 that
+/// [`accept`](Endpoint::accept) has not yet returned, and each connection the application
+/// takes in costs memory and a task whatever the client goes on to do. With a configuration
+/// whose transport the builder made, one connection can make the endpoint hold:
+///
+/// - Before the application accepts its session: up to 65,536 bytes of stream data, the part
+///   of the [`receive_window`](crate::config::ServerConfigBuilder::receive_window) granted
+///   until then, and, once the client's session request has arrived, up to 1,250,000 bytes of
+///   datagrams that wait for [`Connection::receive_datagram`]. Awaiting the [`IncomingSession`]
+///   fails once the [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout)
+///   has passed, 10 seconds by default, but the [`SessionRequest`] it yields keeps the
+///   connection until the application answers it or drops it.
+/// - Once its session is accepted: up to the whole `receive_window`, 10,000,000 bytes by
+///   default, of stream data the application has not read, and up to the same 1,250,000 bytes
+///   of datagrams, for as long as the client keeps the connection alive.
+/// - From the start: state for every stream that
+///   [`max_concurrent_bidi_streams`](crate::config::ServerConfigBuilder::max_concurrent_bidi_streams)
+///   and
+///   [`max_concurrent_uni_streams`](crate::config::ServerConfigBuilder::max_concurrent_uni_streams)
+///   let the client open, 100 of each by default.
+///
+/// A transport configuration the caller supplies through the `quinn` feature sets its own
+/// limits instead, and its connections get its whole receive window from the start.
+///
+/// Nothing but the application bounds the number of connections, and so the total. Check
+/// [`open_connections`](Endpoint::open_connections) before taking in an attempt, and
+/// [`refuse`](IncomingSession::refuse) it when there are too many. Before that,
+/// [`retry`](IncomingSession::retry) can make a client prove that it receives at the address
+/// it sends from, which a sender of spoofed packets cannot, at the cost of a round trip.
+/// `open_connections` counts a connection from when its [`IncomingSession`] is first awaited
+/// until it has closed, so attempts handed to tasks that have not yet run are not in it:
+/// leave room for them, or count the tasks.
+///
+/// ```no_run
+/// # use wtransport::endpoint::endpoint_side::Server;
+/// # use wtransport::endpoint::IncomingSession;
+/// # use wtransport::Endpoint;
+/// # async fn handle_connection(_: IncomingSession) {}
+/// const MAX_CONNECTIONS: usize = 1_000;
+///
+/// # async fn run(server: Endpoint<Server>) {
+/// while let Some(incoming_session) = server.accept().await {
+///     let open = server.open_connections();
+///
+///     if open >= MAX_CONNECTIONS {
+///         incoming_session.refuse();
+///     } else if open >= MAX_CONNECTIONS / 2 && !incoming_session.remote_address_validated() {
+///         incoming_session.retry();
+///     } else {
+///         tokio::spawn(handle_connection(incoming_session));
+///     }
+/// }
 /// # }
 /// ```
 ///

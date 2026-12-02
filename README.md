@@ -50,10 +50,24 @@ async fn main() -> Result<()> {
         .with_identity(identity)?
         .build();
 
-    let connection = Endpoint::server(config)?
-        .accept()
-        .await     // Awaits connection
-        .context("endpoint closed")?
+    let server = Endpoint::server(config)?;
+
+    // Awaits connections
+    while let Some(incoming) = server.accept().await {
+        // One task per connection, so that a slow
+        // or failing client holds up no other
+        tokio::spawn(async move {
+            if let Err(error) = handle(incoming).await {
+                eprintln!("{error}");
+            }
+        });
+    }
+
+    Ok(())
+}
+
+async fn handle(incoming: IncomingSession) -> Result<()> {
+    let connection = incoming
         .await?    // Awaits session request
         .accept()  // Accepts request
         .await?;   // Awaits ready session

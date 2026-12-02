@@ -44,6 +44,7 @@
 //! ## Server
 //! ```no_run
 //! # use anyhow::Result;
+//! use wtransport::endpoint::IncomingSession;
 //! use wtransport::Endpoint;
 //! use wtransport::Identity;
 //! use wtransport::ServerConfig;
@@ -58,16 +59,28 @@
 //!     let server = Endpoint::server(config)?;
 //!
 //!     while let Some(incoming_session) = server.accept().await {
-//!         let incoming_request = incoming_session.await?;
-//!         let connection = incoming_request.accept().await?;
-//!         // ...
+//!         // A task per connection, which handles its own errors: one slow or failing client
+//!         // can neither hold up the loop nor end it.
+//!         tokio::spawn(async move {
+//!             if let Err(error) = handle_connection(incoming_session).await {
+//!                 eprintln!("Connection failed: {error}");
+//!             }
+//!         });
 //!     }
 //!
 //!     Ok(())
 //! }
+//!
+//! async fn handle_connection(incoming_session: IncomingSession) -> Result<()> {
+//!     let session_request = incoming_session.await?;
+//!     let connection = session_request.accept().await?;
+//!     // ...
+//!     Ok(())
+//! }
 //! ```
 //! See [repository server example](https://github.com/BiagioFesta/wtransport/blob/master/wtransport/examples/server.rs)
-//! for the complete code.
+//! for the complete code, and [Bounding load](Endpoint#bounding-load) for how to cap what
+//! clients can make a server hold.
 //!
 //! ## Client
 //! ```no_run

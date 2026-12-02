@@ -8,6 +8,7 @@ use crate::error::StreamWriteError;
 use crate::SessionId;
 use crate::StreamId;
 use crate::VarInt;
+use std::future::poll_fn;
 use std::pin::Pin;
 use std::task::ready;
 use std::task::Context;
@@ -163,83 +164,116 @@ impl tokio::io::AsyncWrite for QuicSendStream {
 }
 
 #[derive(Debug)]
-pub struct QuicRecvStream(quinn::RecvStream);
+pub struct QuicRecvStream {
+    stream: quinn::RecvStream,
+    /// The error the first failed read reported. quinn reports a reset by the peer to a single
+    /// read and a clean end of the stream to every read after it, so every later read reports
+    /// this error instead: a reader that retries never takes a truncated message for a whole one.
+    error: Option<quinn::ReadError>,
+}
 
 impl QuicRecvStream {
-    #[inline(always)]
-    pub async fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>, StreamReadError> {
-        match self.0.read(buf).await? {
-            Some(read) => Ok(Some(read)),
-            None => Ok(None),
+    fn new(stream: quinn::RecvStream) -> Self {
+        Self {
+            stream,
+            error: None,
         }
     }
 
-    #[inline(always)]
+    /// Reads into `buf` as [`quinn::RecvStream::poll_read_buf`] does, except that once a read has
+    /// failed every later read fails with the same error.
+    fn poll_read_buf(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<Result<(), quinn::ReadError>> {
+        if let Some(error) = &self.error {
+            return Poll::Ready(Err(error.clone()));
+        }
+
+        let result = ready!(self.stream.poll_read_buf(cx, buf));
+        if let Err(error) = &result {
+            self.error = Some(error.clone());
+        }
+        Poll::Ready(result)
+    }
+
+    pub async fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>, StreamReadError> {
+        let mut buf = ReadBuf::new(buf);
+        poll_fn(|cx| self.poll_read_buf(cx, &mut buf)).await?;
+
+        match buf.filled().len() {
+            0 if buf.capacity() != 0 => Ok(None),
+            read => Ok(Some(read)),
+        }
+    }
+
     pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), StreamReadExactError> {
-        self.0
-            .read_exact(buf)
-            .await
-            .map_err(|quic_error| match quic_error {
-                quinn::ReadExactError::FinishedEarly(read) => {
-                    StreamReadExactError::FinishedEarly(read)
+        let mut buf = ReadBuf::new(buf);
+        poll_fn(|cx| {
+            while buf.remaining() > 0 {
+                let remaining = buf.remaining();
+                if let Err(error) = ready!(self.poll_read_buf(cx, &mut buf)) {
+                    return Poll::Ready(Err(StreamReadExactError::Read(error.into())));
                 }
-                quinn::ReadExactError::ReadError(read) => StreamReadExactError::Read(read.into()),
-            })
+                if buf.remaining() == remaining {
+                    return Poll::Ready(Err(StreamReadExactError::FinishedEarly(
+                        buf.filled().len(),
+                    )));
+                }
+            }
+            Poll::Ready(Ok(()))
+        })
+        .await
     }
 
     #[inline(always)]
     pub fn stop(&mut self, error_code: VarInt) -> Result<(), AlreadyStop> {
-        self.0.stop(varint_w2q(error_code)).map_err(|_| AlreadyStop)
+        self.stream
+            .stop(varint_w2q(error_code))
+            .map_err(|_| AlreadyStop)
     }
 
     #[inline(always)]
     pub fn id(&self) -> StreamId {
-        streamid_q2w(self.0.id())
+        streamid_q2w(self.stream.id())
     }
 
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     #[inline(always)]
     pub fn quic_stream(&self) -> &quinn::RecvStream {
-        &self.0
+        &self.stream
     }
 
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     #[inline(always)]
     pub fn quic_stream_mut(&mut self) -> &mut quinn::RecvStream {
-        &mut self.0
+        &mut self.stream
     }
 }
 
 impl wtransport_proto::bytes::AsyncRead for QuicRecvStream {
-    #[inline(always)]
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<std::io::Result<usize>> {
         let mut buffer = ReadBuf::new(buf);
-
-        match ready!(tokio::io::AsyncRead::poll_read(
-            Pin::new(&mut self.0),
-            cx,
-            &mut buffer
-        )) {
-            Ok(()) => Poll::Ready(Ok(buffer.filled().len())),
-            Err(io_error) => Poll::Ready(Err(io_error)),
-        }
+        ready!(self.poll_read_buf(cx, &mut buffer))?;
+        Poll::Ready(Ok(buffer.filled().len()))
     }
 }
 
 impl tokio::io::AsyncRead for QuicRecvStream {
-    #[inline(always)]
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        tokio::io::AsyncRead::poll_read(Pin::new(&mut self.0), cx, buf)
+        ready!(self.poll_read_buf(cx, buf))?;
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -265,7 +299,7 @@ pub mod biremote {
         pub async fn accept_bi(quic_connection: &quinn::Connection) -> Option<Self> {
             let stream = quic_connection.accept_bi().await.ok()?;
             Some(Self {
-                stream: (QuicSendStream(stream.0), QuicRecvStream(stream.1)),
+                stream: (QuicSendStream(stream.0), QuicRecvStream::new(stream.1)),
                 proto: StreamProto::accept_bi(),
             })
         }
@@ -345,7 +379,7 @@ pub mod bilocal {
         pub async fn open_bi(quic_connection: &quinn::Connection) -> Option<Self> {
             let stream = quic_connection.open_bi().await.ok()?;
             Some(Self {
-                stream: (QuicSendStream(stream.0), QuicRecvStream(stream.1)),
+                stream: (QuicSendStream(stream.0), QuicRecvStream::new(stream.1)),
                 proto: StreamProto::open_bi(),
             })
         }
@@ -403,7 +437,7 @@ pub mod uniremote {
         pub async fn accept_uni(quic_connection: &quinn::Connection) -> Option<Self> {
             let stream = quic_connection.accept_uni().await.ok()?;
             Some(Self {
-                stream: QuicRecvStream(stream),
+                stream: QuicRecvStream::new(stream),
                 proto: StreamProto::accept_uni(),
             })
         }

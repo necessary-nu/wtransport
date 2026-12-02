@@ -205,6 +205,16 @@ impl Drop for SendStream {
 }
 
 /// A stream that can only be used to receive data.
+///
+/// # Errors are final
+///
+/// Once a read through [`read`](Self::read), [`read_exact`](Self::read_exact) or
+/// [`AsyncRead`](tokio::io::AsyncRead) has failed with a [`StreamReadError`] (which `read_exact`
+/// wraps in [`StreamReadExactError::Read`]), every later read through any of them fails with the
+/// same error. A stream the peer [reset](SendStream::reset) part way through a message therefore
+/// never reads as cleanly finished, however often a reader retries. Reads made directly on the
+/// QUIC stream reached through `quic_stream_mut` are not covered: quinn reports a reset to one
+/// read and a clean end of the stream to the reads after it.
 #[derive(Debug)]
 pub struct RecvStream(QuicRecvStream);
 
@@ -216,7 +226,9 @@ impl RecvStream {
 
     /// Read data contiguously from the stream.
     ///
-    /// On success, returns the number of bytes read into `buf`.
+    /// On success, returns the number of bytes read into `buf`, or `None` once the peer has
+    /// finished the stream and every byte has been read. A failed read is final (see
+    /// [Errors are final](Self#errors-are-final)).
     #[inline(always)]
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>, StreamReadError> {
         self.0.read(buf).await
@@ -225,7 +237,8 @@ impl RecvStream {
     /// Reads an exact number of bytes contiguously from the stream.
     ///
     /// If the stream terminates before the entire length has been read, it
-    /// returns [`StreamReadExactError::FinishedEarly`].
+    /// returns [`StreamReadExactError::FinishedEarly`]. A failed read is final (see
+    /// [Errors are final](Self#errors-are-final)).
     pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), StreamReadExactError> {
         self.0.read_exact(buf).await
     }
@@ -486,6 +499,7 @@ mod tests {
     use crate::test_utils::session_pair;
     use crate::Connection;
     use std::time::Duration;
+    use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;
 
     const MESSAGE: &[u8] = b"DEBIT 100.00;CREDIT 100.00;";
@@ -718,6 +732,90 @@ mod tests {
         );
 
         assert!(poll_once(client.closed()).await.is_pending());
+    }
+
+    /// Opens a stream from `client` to `server`, writes [`TRUNCATED`] to it and resets it with
+    /// `code` once the server has read those bytes, returning both ends.
+    async fn reset_after_truncated(
+        server: &Connection,
+        client: &Connection,
+        code: VarInt,
+    ) -> (SendStream, RecvStream) {
+        let mut sender = open_uni(client).await;
+        sender.write_all(TRUNCATED).await.unwrap();
+
+        let mut receiver = within(server.accept_uni()).await.unwrap();
+        let mut received = [0; TRUNCATED.len()];
+        within(receiver.read_exact(&mut received)).await.unwrap();
+
+        sender.reset(code).unwrap();
+        (sender, receiver)
+    }
+
+    fn reset_code_of(error: &std::io::Error) -> Option<VarInt> {
+        match error.get_ref()?.downcast_ref::<quinn::ReadError>()? {
+            quinn::ReadError::Reset(code) => VarInt::try_from_u64(code.into_inner()).ok(),
+            _ => None,
+        }
+    }
+
+    /// Asserts, twice over, that every way of reading `stream` reports a reset with `code`.
+    async fn assert_reads_report_reset(stream: &mut RecvStream, code: VarInt) {
+        let mut buffer = [0; 8];
+        for _ in 0..2 {
+            assert_eq!(
+                within(stream.read(&mut buffer)).await,
+                Err(StreamReadError::Reset(code))
+            );
+
+            match within(stream.read_exact(&mut buffer)).await {
+                Err(StreamReadExactError::Read(error)) => {
+                    assert_eq!(error, StreamReadError::Reset(code))
+                }
+                other => panic!("read_exact after a reset: {other:?}"),
+            }
+
+            let error = within(AsyncReadExt::read(stream, &mut buffer))
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+            assert_eq!(reset_code_of(&error), Some(code));
+
+            let error = within(AsyncReadExt::read_to_end(stream, &mut Vec::new()))
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        }
+    }
+
+    #[tokio::test]
+    async fn read_after_a_reset_reports_the_reset_again() {
+        let (server, client) = session_pair(None, None).await;
+        let code = VarInt::from_u32(9);
+        let mut buffer = [0; 8];
+
+        let (_sender, mut receiver) = reset_after_truncated(&server, &client, code).await;
+        assert_eq!(
+            within(receiver.read(&mut buffer)).await,
+            Err(StreamReadError::Reset(code))
+        );
+        assert_reads_report_reset(&mut receiver, code).await;
+
+        let (_sender, mut receiver) = reset_after_truncated(&server, &client, code).await;
+        match within(receiver.read_exact(&mut buffer)).await {
+            Err(StreamReadExactError::Read(error)) => {
+                assert_eq!(error, StreamReadError::Reset(code))
+            }
+            other => panic!("read_exact of a reset stream: {other:?}"),
+        }
+        assert_reads_report_reset(&mut receiver, code).await;
+
+        let (_sender, mut receiver) = reset_after_truncated(&server, &client, code).await;
+        let error = within(AsyncReadExt::read(&mut receiver, &mut buffer))
+            .await
+            .unwrap_err();
+        assert_eq!(reset_code_of(&error), Some(code));
+        assert_reads_report_reset(&mut receiver, code).await;
     }
 
     #[tokio::test]

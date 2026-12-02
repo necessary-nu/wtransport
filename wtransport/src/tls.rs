@@ -860,17 +860,70 @@ impl FromStr for Sha256Digest {
 /// are an operator override: if either is set, root certificates are loaded *only* from
 /// the PEM file and the directories they name, and the platform's store is not consulted.
 /// See [`rustls_native_certs::load_native_certs`] for the exact format.
+///
+/// The override holds even when it yields no certificate, for example because the file is
+/// missing, unreadable or holds no certificate, or because `SSL_CERT_FILE` is set to an
+/// empty string. The store is then empty, and a client configured with it refuses every
+/// server certificate.
+///
+/// This function reads these variables and never changes the environment.
+///
+/// # Logging
+///
+/// Each error met while loading certificates is logged as a warning. So is an empty store,
+/// naming the environment variables in effect, if any.
 pub fn build_native_cert_store() -> RootCertStore {
-    let mut root_store = RootCertStore::empty();
+    let overrides = native_cert_overrides();
 
-    let rustls_native_certs::CertificateResult { certs, .. } =
+    let rustls_native_certs::CertificateResult { certs, errors, .. } =
         rustls_native_certs::load_native_certs();
 
-    for c in certs {
-        let _ = root_store.add(c);
+    for error in errors {
+        tracing::warn!("cannot load root certificates: {error}");
+    }
+
+    let mut root_store = RootCertStore::empty();
+    let (_, unparsable) = root_store.add_parsable_certificates(certs);
+    if unparsable > 0 {
+        tracing::debug!("{unparsable} root certificates cannot be parsed and are not trusted");
+    }
+
+    if root_store.is_empty() {
+        if overrides.is_empty() {
+            tracing::warn!(
+                "no root certificate was loaded from the platform's certificate store, \
+                 so no server certificate can be verified"
+            );
+        } else {
+            tracing::warn!(
+                "no root certificate was loaded from {}; while SSL_CERT_FILE or SSL_CERT_DIR \
+                 is set the platform's certificate store is not used, so no server \
+                 certificate can be verified",
+                overrides.join(" and ")
+            );
+        }
     }
 
     root_store
+}
+
+/// The settings of `SSL_CERT_FILE` and `SSL_CERT_DIR`, formatted for a log, that make
+/// [`rustls_native_certs::load_native_certs`] pass over the platform's store.
+fn native_cert_overrides() -> Vec<String> {
+    let mut overrides = Vec::new();
+
+    // `rustls_native_certs` takes a set `SSL_CERT_FILE` even if it is empty, but ignores
+    // empty entries of `SSL_CERT_DIR`.
+    if let Some(file) = std::env::var_os("SSL_CERT_FILE") {
+        overrides.push(format!("SSL_CERT_FILE={file:?}"));
+    }
+    if let Some(dirs) = std::env::var_os("SSL_CERT_DIR") {
+        if std::env::split_paths(&dirs).any(|dir| !dir.as_os_str().is_empty()) {
+            overrides.push(format!("SSL_CERT_DIR={dirs:?}"));
+        }
+    }
+
+    overrides
 }
 
 fn default_crypto_provider() -> CryptoProvider {
@@ -1925,6 +1978,17 @@ mod tests {
         struct Report {
             roots: usize,
             environment_changed: bool,
+            /// The events of level warning or above logged while building the store.
+            warnings: Vec<String>,
+        }
+
+        impl Report {
+            /// Whether a warning holds every one of `parts`.
+            fn warns(&self, parts: &[&str]) -> bool {
+                self.warnings
+                    .iter()
+                    .any(|warning| parts.iter().all(|part| warning.contains(part)))
+            }
         }
 
         /// Runs [`probe`] in a child process whose `SSL_CERT_FILE` and `SSL_CERT_DIR` are
@@ -1962,6 +2026,26 @@ mod tests {
             Report {
                 roots: value("roots").parse().unwrap(),
                 environment_changed: value("environment-changed").parse().unwrap(),
+                warnings: lines
+                    .iter()
+                    .filter_map(|line| line.strip_prefix("warning="))
+                    .map(str::to_owned)
+                    .collect(),
+            }
+        }
+
+        /// A writer that keeps what is written to it.
+        #[derive(Clone, Default)]
+        struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
             }
         }
 
@@ -2004,7 +2088,18 @@ mod tests {
                 }
             });
 
-            let store = build_native_cert_store();
+            let log = Captured::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer({
+                    let log = log.clone();
+                    move || log.clone()
+                })
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .without_time()
+                .with_target(false)
+                .finish();
+            let store = tracing::subscriber::with_default(subscriber, build_native_cert_store);
 
             done.store(true, Ordering::Relaxed);
             let changed_during = watcher.join().unwrap();
@@ -2012,6 +2107,9 @@ mod tests {
 
             println!("{REPORT_PREFIX}roots={}", store.len());
             println!("{REPORT_PREFIX}environment-changed={changed}");
+            for warning in String::from_utf8_lossy(&log.0.lock().unwrap()).lines() {
+                println!("{REPORT_PREFIX}warning={}", warning.trim());
+            }
         }
 
         /// Writes a self-signed certificate in PEM format to `path`.
@@ -2030,6 +2128,7 @@ mod tests {
 
             assert_eq!(report.roots, 1, "{report:?}");
             assert!(!report.environment_changed, "{report:?}");
+            assert!(report.warnings.is_empty(), "{report:?}");
         }
 
         #[test]
@@ -2057,6 +2156,85 @@ mod tests {
 
             assert_eq!(report.roots, 2, "{report:?}");
             assert!(!report.environment_changed, "{report:?}");
+        }
+
+        #[test]
+        fn missing_certificate_file_is_reported() {
+            let directory = temp_dir("native-missing-file");
+            let file = directory.0.join("missing.pem");
+
+            let report = run_probe(Some(file.as_os_str()), None);
+
+            assert_eq!(report.roots, 0, "{report:?}");
+            let path = file.display().to_string();
+            assert!(report.warns(&[&path, "No such file"]), "{report:?}");
+            assert!(
+                report.warns(&["no root certificate", "SSL_CERT_FILE", &path]),
+                "{report:?}"
+            );
+        }
+
+        #[test]
+        fn certificate_file_without_certificate_is_reported() {
+            let directory = temp_dir("native-empty-file");
+            let file = directory.0.join("roots.pem");
+            std::fs::write(&file, "not a certificate\n").unwrap();
+
+            let report = run_probe(Some(file.as_os_str()), None);
+
+            assert_eq!(report.roots, 0, "{report:?}");
+            assert!(
+                report.warns(&[
+                    "no root certificate",
+                    "SSL_CERT_FILE",
+                    &file.display().to_string()
+                ]),
+                "{report:?}"
+            );
+        }
+
+        #[test]
+        fn empty_certificate_file_variable_is_reported() {
+            let report = run_probe(Some(OsStr::new("")), None);
+
+            assert_eq!(report.roots, 0, "{report:?}");
+            assert!(
+                report.warns(&["no root certificate", "SSL_CERT_FILE=\"\""]),
+                "{report:?}"
+            );
+        }
+
+        #[test]
+        fn missing_certificate_directory_is_reported() {
+            let directory = temp_dir("native-missing-dir");
+            let missing = directory.0.join("missing");
+
+            let report = run_probe(None, Some(missing.as_os_str()));
+
+            assert_eq!(report.roots, 0, "{report:?}");
+            let path = missing.display().to_string();
+            assert!(report.warns(&[&path, "No such file"]), "{report:?}");
+            assert!(
+                report.warns(&["no root certificate", "SSL_CERT_DIR", &path]),
+                "{report:?}"
+            );
+        }
+
+        #[test]
+        fn errors_are_reported_even_when_roots_are_loaded() {
+            let directory = temp_dir("native-partial");
+            let file = directory.0.join("roots.pem");
+            write_certificate(&file);
+            let missing = directory.0.join("missing");
+
+            let report = run_probe(Some(file.as_os_str()), Some(missing.as_os_str()));
+
+            assert_eq!(report.roots, 1, "{report:?}");
+            assert!(
+                report.warns(&[&missing.display().to_string(), "No such file"]),
+                "{report:?}"
+            );
+            assert!(!report.warns(&["no root certificate"]), "{report:?}");
         }
     }
 

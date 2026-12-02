@@ -132,14 +132,15 @@ pub mod endpoint_side {
 ///   until then, on at most 8 unidirectional and 3 bidirectional streams, fewer if the stream
 ///   limits below are lower, and the packets that carried it, which quinn keeps whole while
 ///   any of their data is unread: about 0.4 MB (see `receive_window`). Once the client's
-///   session request has arrived, up to 1,250,000 bytes of datagrams, with their bookkeeping,
-///   wait for [`Connection::receive_datagram`]. Awaiting the [`IncomingSession`] fails once
-///   the [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) has
-///   passed, 10 seconds by default, but the [`SessionRequest`] it yields keeps the connection
-///   until the application answers it or drops it.
+///   session request has arrived, about 1,250,000 bytes of datagrams, their payloads and the
+///   queue that holds them, wait for [`Connection::receive_datagram`]. Awaiting the
+///   [`IncomingSession`] fails once the
+///   [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) has passed,
+///   10 seconds by default, but the [`SessionRequest`] it yields keeps the connection until
+///   the application answers it or drops it, which closes the connection.
 /// - Once its session is accepted: up to the whole `receive_window`, 11,428,572 bytes by
 ///   default, of stream data the application has not read, and the packets that carried it,
-///   and up to the same 1,250,000 bytes of datagrams, for as long as the client keeps the
+///   and about the same 1,250,000 bytes of datagrams, for as long as the client keeps the
 ///   connection alive and the application a [`Connection`] handle: dropping the last one
 ///   closes the connection.
 /// - State for every stream that
@@ -151,14 +152,21 @@ pub mod endpoint_side {
 /// - From the start: a HEADERS frame of up to [`MAX_FIELD_SECTION_SIZE`] (16,384) bytes, which
 ///   it reads whole before it parses the request, one request stream at a time; and, once the
 ///   session is accepted, one more for trailers on its CONNECT stream.
+/// - What the application sends: quinn keeps the data written on the connection's streams
+///   until the client acknowledges it, up to its send window of 10,000,000 bytes per
+///   connection, which the builder leaves at quinn's default. A client that reads nothing, or
+///   that grants credit but stops acknowledging, keeps that data held, and keeps
+///   [`write`](crate::stream::SendStream::write),
+///   [`write_all`](crate::stream::SendStream::write_all) and
+///   [`finish`](crate::stream::SendStream::finish) waiting, without bound, for as long as it
+///   keeps the connection alive: any packet from it, an acknowledgement of a keep-alive
+///   included, restarts the idle timeout. Give such writes a deadline, as
+///   [`SendStream`](crate::stream::SendStream#waiting-on-the-peer) shows; the task that
+///   awaits them is held as long as they are.
 ///
 /// A transport configuration the caller supplies through the `quinn` feature sets its own
 /// limits instead, and its connections get its whole receive window and its stream limits from
 /// the start.
-///
-/// A client can also hold a task: a write waits for as long as the client withholds
-/// flow-control credit and keeps the connection alive. Bound such writes with a deadline, as
-/// [`SendStream`](crate::stream::SendStream#waiting-on-the-peer) shows.
 ///
 /// Nothing but the application bounds the number of connections, and so the total. Check
 /// [`open_connections`](Endpoint::open_connections) before taking in an attempt, and
@@ -385,8 +393,8 @@ impl Endpoint<endpoint_side::Client> {
     ///   and connect to the first address of a family the client's socket can send to (see
     ///   [`DnsResolver`]).
     ///
-    /// Only that one address is tried. If it does not answer, as an address that drops what
-    /// is sent to it does not, this waits out the whole
+    /// Only that one address is tried. If nothing answers there, as when the packets sent to
+    /// it are dropped, this waits out the whole
     /// [`handshake_timeout`](crate::config::ClientConfigBuilder::handshake_timeout) and fails
     /// with [`ConnectionError::TimedOut`], whatever the other addresses would do. A socket
     /// bound to the unspecified IPv6 address and open to IPv4 too, as the default binding is,

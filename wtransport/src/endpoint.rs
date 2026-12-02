@@ -1,6 +1,7 @@
 use crate::config::ClientConfig;
 use crate::config::DnsResolver;
 use crate::config::ServerConfig;
+#[cfg(feature = "quinn")]
 use crate::config::DEFAULT_HANDSHAKE_TIMEOUT;
 use crate::connection::Connection;
 use crate::driver::streams::session::StreamSession;

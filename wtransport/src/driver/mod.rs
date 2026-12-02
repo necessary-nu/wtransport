@@ -46,11 +46,12 @@ pub enum DriverError {
 
 pub(crate) const H3_INTERNAL_ERROR: quinn::VarInt = quinn::VarInt::from_u32(0x0102);
 
-/// The most bytes of received datagrams, [`DATAGRAM_ENTRY_OVERHEAD`] included for each, that
-/// wait for the application: the size of quinn's default datagram receive buffer. Beyond it
-/// the oldest are dropped.
+/// The most bytes that received datagrams waiting for the application take: their payloads
+/// plus per-entry bookkeeping, the [`DATAGRAM_SLOT_SIZE`]-byte slots of the array that holds
+/// them, before allocator rounding. The size of quinn's default datagram receive buffer.
+/// Beyond it the oldest are dropped.
 ///
-/// [`DATAGRAM_ENTRY_OVERHEAD`]: utils::DATAGRAM_ENTRY_OVERHEAD
+/// [`DATAGRAM_SLOT_SIZE`]: utils::DATAGRAM_SLOT_SIZE
 pub const DATAGRAM_QUEUE_CAPACITY: usize = 1_250_000;
 
 #[derive(Debug)]

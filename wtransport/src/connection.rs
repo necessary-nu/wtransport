@@ -339,9 +339,9 @@ impl Connection {
     /// It waits for a datagram to become available and returns the received [`Datagram`].
     ///
     /// Datagrams are returned in the order they arrived. Those not yet received by the
-    /// application wait in a queue of up to 1,250,000 bytes, counting a small overhead for each
-    /// datagram; when it is full, the oldest are dropped. A server drops any datagram that
-    /// arrives before the client's session request has been received.
+    /// application wait in a queue of up to 1,250,000 bytes: their payloads plus per-entry
+    /// bookkeeping, before allocator rounding. When it is full, the oldest are dropped. A server
+    /// drops any datagram that arrives before the client's session request has been received.
     ///
     /// # Example
     ///

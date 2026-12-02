@@ -167,8 +167,10 @@ impl<T> BiChannelEndpoint<T> {
 /// The worker moves every datagram out of quinn as it arrives, because a datagram left in
 /// quinn's receive buffer is charged only its own length but keeps the whole received UDP
 /// datagram allocated. Here each holds a right-sized copy of its payload, and the queue is
-/// bounded in bytes with [`DATAGRAM_ENTRY_OVERHEAD`] counted for each, so that a peer
-/// sending small datagrams cannot hold more than about the bound.
+/// bounded in what it holds: the payloads, plus the array of the entries'
+/// [`DATAGRAM_SLOT_SIZE`]-byte slots, before allocator rounding. The array shrinks as entries
+/// go, to stay within about four slots for each, so whatever sizes of datagram a peer sends,
+/// and in whatever order, the queue holds about as many bytes of payload as its bound allows.
 pub struct DatagramQueue {
     state: std::sync::Mutex<DatagramQueueState>,
     ready: Notify,
@@ -177,24 +179,70 @@ pub struct DatagramQueue {
 struct DatagramQueueState {
     session_id: Option<SessionId>,
     datagrams: VecDeque<Datagram>,
-    size: usize,
+    /// The sum of the lengths of the payloads queued.
+    payload_size: usize,
     capacity: usize,
     closed: bool,
 }
 
-/// What a queued datagram costs beyond its payload: its slot in the queue, which may keep up
-/// to twice as many slots as entries, and the allocator's rounding of the payload's buffer.
-pub const DATAGRAM_ENTRY_OVERHEAD: usize = 2 * size_of::<Datagram>() + 16;
+/// The size of a slot in the queue's array, which each entry takes, and each spare slot too.
+pub const DATAGRAM_SLOT_SIZE: usize = size_of::<Datagram>();
+
+/// The fewest slots the queue's array shrinks to.
+const MIN_SLOTS: usize = 64;
+
+impl DatagramQueueState {
+    /// What the queue holds: the payloads, and every slot of the array.
+    fn size(&self) -> usize {
+        self.payload_size + self.datagrams.capacity() * DATAGRAM_SLOT_SIZE
+    }
+
+    /// The slots the array has once one more entry is pushed.
+    fn slots_with_one_more(&self) -> usize {
+        let slots = self.datagrams.capacity();
+        if self.datagrams.len() < slots {
+            slots
+        } else {
+            (2 * slots).max(MIN_SLOTS)
+        }
+    }
+
+    fn push_back(&mut self, datagram: Datagram) {
+        // Grown as a VecDeque grows, but exactly, so that the size the array will have is
+        // known before the entry is pushed.
+        let additional = self.slots_with_one_more() - self.datagrams.len();
+        self.datagrams.reserve_exact(additional);
+
+        self.payload_size += datagram.len();
+        self.datagrams.push_back(datagram);
+    }
+
+    fn pop_front(&mut self) -> Option<Datagram> {
+        let datagram = self.datagrams.pop_front()?;
+        self.payload_size -= datagram.len();
+
+        // Once only a quarter full, the array is halved, to twice the entries: it stays
+        // proportional to them, and the entries can double again before it has to grow, so
+        // that a queue whose length goes up and down does not reallocate at every turn.
+        let slots = self.datagrams.capacity();
+        if slots > MIN_SLOTS && self.datagrams.len() < slots / 4 {
+            self.datagrams
+                .shrink_to((2 * self.datagrams.len()).max(MIN_SLOTS));
+        }
+
+        Some(datagram)
+    }
+}
 
 impl DatagramQueue {
-    /// Creates a queue that holds up to `capacity` bytes, overhead included, and drops every
-    /// datagram until [`set_session`](Self::set_session) is called.
+    /// Creates a queue that holds up to `capacity` bytes, as [`DatagramQueue`] counts them,
+    /// and drops every datagram until [`set_session`](Self::set_session) is called.
     pub fn new(capacity: usize) -> Self {
         Self {
             state: std::sync::Mutex::new(DatagramQueueState {
                 session_id: None,
                 datagrams: VecDeque::new(),
-                size: 0,
+                payload_size: 0,
                 capacity,
                 closed: false,
             }),
@@ -215,10 +263,13 @@ impl DatagramQueue {
     /// another session, or one that arrives before the session is set or after the queue is
     /// closed, is dropped.
     pub fn push(&self, datagram: Datagram) {
-        let cost = Self::cost(&datagram);
         let mut state = self.lock();
 
-        if state.closed || state.session_id != Some(datagram.session_id()) || cost > state.capacity
+        // An empty queue's array has at most MIN_SLOTS slots, so one that passes this check
+        // fits once every older entry is dropped.
+        if state.closed
+            || state.session_id != Some(datagram.session_id())
+            || datagram.len() + MIN_SLOTS * DATAGRAM_SLOT_SIZE > state.capacity
         {
             trace!(
                 "Incoming datagram dropped (session_id: {})",
@@ -227,16 +278,16 @@ impl DatagramQueue {
             return;
         }
 
-        while state.size + cost > state.capacity {
-            let Some(oldest) = state.datagrams.pop_front() else {
+        while state.payload_size + datagram.len() + state.slots_with_one_more() * DATAGRAM_SLOT_SIZE
+            > state.capacity
+        {
+            if state.pop_front().is_none() {
                 break;
-            };
-            state.size -= Self::cost(&oldest);
+            }
             trace!("Queue full: oldest datagram dropped");
         }
 
-        state.size += cost;
-        state.datagrams.push_back(datagram);
+        state.push_back(datagram);
         drop(state);
 
         self.ready.notify_one();
@@ -253,8 +304,7 @@ impl DatagramQueue {
 
             {
                 let mut state = self.lock();
-                if let Some(datagram) = state.datagrams.pop_front() {
-                    state.size -= Self::cost(&datagram);
+                if let Some(datagram) = state.pop_front() {
                     return Some(datagram);
                 }
                 if state.closed {
@@ -273,10 +323,6 @@ impl DatagramQueue {
         self.ready.notify_waiters();
     }
 
-    fn cost(datagram: &Datagram) -> usize {
-        datagram.len() + DATAGRAM_ENTRY_OVERHEAD
-    }
-
     fn lock(&self) -> std::sync::MutexGuard<'_, DatagramQueueState> {
         // Nothing panics while the lock is held, so a poisoned state is still consistent.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -290,7 +336,7 @@ impl fmt::Debug for DatagramQueue {
         f.debug_struct("DatagramQueue")
             .field("session_id", &state.session_id)
             .field("datagrams", &state.datagrams.len())
-            .field("size", &state.size)
+            .field("size", &state.size())
             .field("capacity", &state.capacity)
             .field("closed", &state.closed)
             .finish()
@@ -316,6 +362,7 @@ pub fn bichannel<T>(capacity: usize) -> (BiChannelEndpoint<T>, BiChannelEndpoint
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver::DATAGRAM_QUEUE_CAPACITY;
     use utils::poll_once;
 
     #[tokio::test]
@@ -405,21 +452,63 @@ mod tests {
 
     #[tokio::test]
     async fn datagram_queue_drops_the_oldest_beyond_its_capacity() {
-        let entry = |payload: &[u8]| payload.len() + DATAGRAM_ENTRY_OVERHEAD;
-        let queue = DatagramQueue::new(entry(b"0") * 3 + entry(b"") - 1);
+        // The fewest slots, and three bytes of payload.
+        let queue = DatagramQueue::new(MIN_SLOTS * DATAGRAM_SLOT_SIZE + 3);
         queue.set_session(session_id(0));
         for payload in [b"0", b"1", b"2", b"3"] {
             queue.push(datagram(0, payload));
         }
-        // Only the overhead of an empty datagram, so the oldest has to go.
+        // Takes a slot, which the array already has, and nothing more.
         queue.push(datagram(0, b""));
         // Larger than the whole queue: dropped, and nothing else with it.
         queue.push(datagram(0, &[0; 1024]));
 
         assert_eq!(
             payloads(&queue).await,
-            [b"2".to_vec(), b"3".to_vec(), b"".to_vec()]
+            [b"1".to_vec(), b"2".to_vec(), b"3".to_vec(), b"".to_vec()]
         );
+    }
+
+    /// What `queue` holds, counted from its entries and its array, not from its own count.
+    fn held(queue: &DatagramQueue) -> (usize, usize) {
+        let state = queue.lock();
+        let payloads = state.datagrams.iter().map(|datagram| datagram.len()).sum();
+        let slots = state.datagrams.capacity() * size_of::<Datagram>();
+        (payloads, slots)
+    }
+
+    #[tokio::test]
+    async fn datagram_queue_holds_its_capacity_whatever_the_sizes() {
+        let queue = DatagramQueue::new(DATAGRAM_QUEUE_CAPACITY);
+        queue.set_session(session_id(0));
+        let within_capacity =
+            |(payloads, slots): (usize, usize)| payloads + slots <= DATAGRAM_QUEUE_CAPACITY;
+
+        // As many entries as the queue takes, then datagrams as large as a packet carries.
+        for _ in 0..40_000 {
+            queue.push(datagram(0, b""));
+        }
+        assert!(within_capacity(held(&queue)), "{:?}", held(&queue));
+        for _ in 0..4_000 {
+            queue.push(datagram(0, &[0xab; 1413]));
+        }
+        let (payload_size, slot_size) = held(&queue);
+        assert!(
+            within_capacity((payload_size, slot_size)),
+            "{payload_size} + {slot_size}"
+        );
+        // The slots the small datagrams needed are given back for payloads.
+        assert!(
+            payload_size > DATAGRAM_QUEUE_CAPACITY * 8 / 10,
+            "{payload_size} + {slot_size}"
+        );
+
+        // Drained, the queue keeps only the fewest slots.
+        assert!(payloads(&queue)
+            .await
+            .iter()
+            .all(|payload| payload.len() == 1413));
+        assert!(held(&queue).1 <= MIN_SLOTS * DATAGRAM_SLOT_SIZE);
     }
 
     #[tokio::test]

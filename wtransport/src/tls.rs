@@ -167,11 +167,11 @@ impl PrivateKey {
     ///
     /// If the file does not exist, it will be created. If the file exists, it is replaced.
     ///
-    /// On Unix the key is never in a file that others can read, and `filepath` names either
-    /// its previous file or the complete key, even if the process or the system stops
-    /// midway. The key is written to a new file in the same directory, created with mode
-    /// `0600` (readable and writable by its owner only) and synced to disk, which is then
-    /// renamed over `filepath`. Therefore:
+    /// On Unix the key is never in a file whose mode bits let others read it, and `filepath`
+    /// names either its previous file or the complete key, even if the process or the system
+    /// stops midway. The key is written to a new file in the same directory, created with
+    /// mode `0600` (readable and writable by its owner only) and synced to disk, which is
+    /// then renamed over `filepath`. Therefore:
     ///
     /// - the directory has to be writable, and the new file belongs to the calling user
     ///   whatever the owner and permissions of the file it replaces;
@@ -180,11 +180,19 @@ impl PrivateKey {
     /// - if `filepath` is a symbolic link, the link itself is replaced and the file it
     ///   points to is not written.
     ///
+    /// The mode bits are the only permissions this sets. Access control list entries that the
+    /// new file inherits from its directory, on macOS for example, are not removed, and an
+    /// entry that allows reading lets other users read the key whatever the mode. Since the
+    /// file is replaced, such an entry applies even if the file it replaces had none. Keep the
+    /// key in a directory whose own mode and access control list exclude other users.
+    ///
     /// If any step fails, the new file is removed and `filepath` is left as it was. The steps
     /// run on a blocking thread that dropping the returned future does not stop, so a
     /// cancelled call still either completes the replacement or leaves `filepath` as it was.
     ///
-    /// On other platforms the file is truncated and written in place.
+    /// On other platforms the file is truncated and written in place, and who may read it is
+    /// left to the platform: on Windows, for example, a new file takes the access control
+    /// list its directory passes on.
     pub async fn store_secret_pemfile(&self, filepath: impl AsRef<Path>) -> std::io::Result<()> {
         store_file(
             filepath.as_ref(),

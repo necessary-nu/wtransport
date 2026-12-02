@@ -16,7 +16,6 @@ use crate::error::ConnectionError;
 use crate::error::HeadersTooLarge;
 use crate::VarInt;
 use quinn::TokioRuntime;
-use std::collections::HashMap;
 use std::future::Future;
 use std::future::IntoFuture;
 use std::net::SocketAddr;
@@ -551,12 +550,13 @@ impl ConnectOptions {
         &self.url
     }
 
-    /// Gets the additional headers that will be passed when connecting, keyed by lower-case
-    /// name.
+    /// Gets the additional headers that will be passed when connecting.
     ///
-    /// See [`ConnectRequestBuilder::add_header`].
-    pub fn additional_headers(&self) -> &HashMap<String, String> {
-        self.additional_headers.as_ref()
+    /// Their names are lower case, and [`Headers::get`] finds a name in any case:
+    /// `get("Authorization")` gives the value added as `Authorization`. See
+    /// [`ConnectRequestBuilder::add_header`].
+    pub fn additional_headers(&self) -> &Headers {
+        &self.additional_headers
     }
 }
 
@@ -917,9 +917,10 @@ impl SessionRequest {
     /// Returns all header fields associated with the request, its pseudo-header fields
     /// (`:method`, `:scheme`, `:protocol`, `:authority` and `:path`) included.
     ///
-    /// The map is keyed by lower-case field names, as HTTP/3 sends them (RFC 9114 §4.2): look
-    /// up `authorization`, not `Authorization`. A field the client sent more than once is held
-    /// once, its values joined in the order received with `", "`, or with `"; "` for `cookie`.
+    /// Field names are lower case, as HTTP/3 sends them (RFC 9114 §4.2), and [`Headers::get`]
+    /// finds a name in any case: `get("Authorization")` gives the `authorization` field. A
+    /// field the client sent more than once is held once, its values joined in the order
+    /// received with `", "`, or with `"; "` for `cookie`.
     ///
     /// A malformed request never gets here: the server stops its request stream and resets its
     /// response stream with `H3_MESSAGE_ERROR`. That is a request with a name that is empty, not
@@ -930,8 +931,8 @@ impl SessionRequest {
     /// RFC 9114 §4.2.2 counts them, an `:authority` or `:path` of the wrong syntax (see
     /// [`authority`](Self::authority) and [`path`](Self::path)), or a `host` field that differs
     /// from `:authority`.
-    pub fn headers(&self) -> &HashMap<String, String> {
-        self.stream_session.request().headers().as_ref()
+    pub fn headers(&self) -> &Headers {
+        self.stream_session.request().headers()
     }
 
     /// Accepts the client request, sending `headers` with the response.
@@ -1618,8 +1619,8 @@ mod tests {
             assert!(server_connection.unwrap().response_headers().is_none());
             let client_connection = client_connection.unwrap();
             let headers = client_connection.response_headers().unwrap();
-            assert_eq!(headers.get(":status").map(String::as_str), Some("200"));
-            assert_eq!(headers.get("x-session-id").map(String::as_str), expected);
+            assert_eq!(headers.get(":status"), Some("200"));
+            assert_eq!(headers.get("x-session-id"), expected);
         }
     }
 
@@ -1643,9 +1644,10 @@ mod tests {
             .build();
 
         assert_eq!(
-            options.additional_headers(),
-            &HashMap::from([("x-token".to_string(), "second".to_string())])
+            options.additional_headers().iter().collect::<Vec<_>>(),
+            [("x-token", "second")]
         );
+        assert_eq!(options.additional_headers().get("X-Token"), Some("second"));
     }
 
     #[test]
@@ -1781,21 +1783,28 @@ mod tests {
         assert_closed_with_internal_error(connected);
     }
 
+    /// Names written in mixed case go on the wire in lower case, and both ends find them again
+    /// by the name as written.
     #[tokio::test]
-    async fn header_names_reach_the_peer_in_lower_case() {
+    async fn header_names_are_found_in_any_case_at_both_ends() {
         let (server, certificate_chain) = server_with_handshake_timeout(None);
         let client = pinning_client(&certificate_chain);
         let options = ConnectOptions::builder(format!("https://{}/", server.local_addr().unwrap()))
-            .add_header("Authorization", "token")
+            .add_header("Authorization", "Bearer abc")
             .unwrap()
             .build();
+        assert_eq!(
+            options.additional_headers().get("Authorization"),
+            Some("Bearer abc")
+        );
         // The same name in eight cases, so that the last one is sent by more than chance.
         let answer = Headers::try_from_iter(
             ["X-ANSWER", "X-Answer", "x-Answer", "x-ANSWER"]
                 .into_iter()
                 .chain(["X-aNSWER", "x-aNswer", "X-AnSwEr", "x-answer"])
                 .enumerate()
-                .map(|(index, name)| (name, index.to_string())),
+                .map(|(index, name)| (name, index.to_string()))
+                .chain([("X-Session-Id", "1".to_string())]),
         )
         .unwrap();
 
@@ -1815,19 +1824,19 @@ mod tests {
         server_connection.unwrap();
         let client_connection = client_connection.unwrap();
 
-        assert_eq!(
-            request_headers.get("authorization").map(String::as_str),
-            Some("token")
-        );
-        assert!(!request_headers.contains_key("Authorization"));
+        for name in ["Authorization", "authorization", "AUTHORIZATION"] {
+            assert_eq!(request_headers.get(name), Some("Bearer abc"), "{name}");
+            assert!(request_headers.contains(name), "{name}");
+        }
         let response_headers = client_connection.response_headers().unwrap();
-        assert_eq!(
-            response_headers.get("x-answer").map(String::as_str),
-            Some("7")
-        );
-        assert!(response_headers
-            .keys()
-            .all(|name| !name.bytes().any(|byte| byte.is_ascii_uppercase())));
+        for name in ["X-Session-Id", "x-session-id"] {
+            assert_eq!(response_headers.get(name), Some("1"), "{name}");
+        }
+        assert_eq!(response_headers.get("X-Answer"), Some("7"));
+        assert!(request_headers
+            .iter()
+            .chain(response_headers)
+            .all(|(name, _)| !name.bytes().any(|byte| byte.is_ascii_uppercase())));
     }
 
     #[tokio::test]

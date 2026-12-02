@@ -114,11 +114,11 @@ use crate::tls::CertificateChain;
 use crate::tls::HandshakeData;
 use crate::SessionId;
 use crate::VarInt;
-use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use wtransport_proto::headers::Headers;
 use wtransport_proto::session::SessionResponse;
 
 /// A WebTransport session connection.
@@ -163,17 +163,18 @@ impl Connection {
     ///
     /// The headers include `:status`. Server-side connections return `None`.
     ///
-    /// The map is keyed by lower-case field names, as HTTP/3 sends them (RFC 9114 §4.2). A
-    /// field the server sent more than once is held once, its values joined in the order
-    /// received with `", "`, or with `"; "` for `cookie`; for `set-cookie`, whose values may
-    /// themselves contain commas, the join cannot be undone. A response whose field section is
-    /// malformed, or that carries a pseudo-header field other than `:status`, never gets here:
-    /// [`Endpoint::connect`](crate::Endpoint::connect) closes the connection with
-    /// `H3_MESSAGE_ERROR` instead.
-    pub fn response_headers(&self) -> Option<&HashMap<String, String>> {
+    /// Field names are lower case, as HTTP/3 sends them (RFC 9114 §4.2), and
+    /// [`Headers::get`] finds a name in any case: `get("X-Session-Id")` gives the
+    /// `x-session-id` field. A field the server sent more than once is held once, its values
+    /// joined in the order received with `", "`, or with `"; "` for `cookie`; for `set-cookie`,
+    /// whose values may themselves contain commas, the join cannot be undone. A response whose
+    /// field section is malformed, or that carries a pseudo-header field other than `:status`,
+    /// never gets here: [`Endpoint::connect`](crate::Endpoint::connect) closes the connection
+    /// with `H3_MESSAGE_ERROR` instead.
+    pub fn response_headers(&self) -> Option<&Headers> {
         self.session_response
             .as_deref()
-            .map(|response| response.headers().as_ref())
+            .map(SessionResponse::headers)
     }
 
     /// Asynchronously accepts a unidirectional stream.

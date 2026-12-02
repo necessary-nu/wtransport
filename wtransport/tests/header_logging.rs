@@ -113,7 +113,7 @@ async fn header_values_never_reach_the_log() {
     }
     let server_side = async {
         let request = server.accept().await.unwrap().await.unwrap();
-        assert_eq!(request.headers()["authorization"], HEADERS[0].1);
+        assert_eq!(request.headers().get("Authorization"), Some(HEADERS[0].1));
         request.accept().await.unwrap()
     };
     let (_server_connection, client_connection) =

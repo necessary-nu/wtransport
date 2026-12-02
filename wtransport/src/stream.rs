@@ -84,6 +84,55 @@ pub const RESET_ON_DROP_CODE: VarInt = match VarInt::try_from_u64(0x52e4_a40f_a8
 ///
 /// A [`BiStream`] ends its sending side the same way.
 ///
+/// # Waiting on the peer
+///
+/// [`write`](Self::write), [`write_all`](Self::write_all) and [`finish`](Self::finish) wait on
+/// the peer for as long as it withholds what they wait for, and so do writes through
+/// [`AsyncWrite`](tokio::io::AsyncWrite). A write waits while the peer's flow-control credit,
+/// or this side's send window of data the peer has not yet acknowledged, leaves no room: a peer
+/// that does not read the stream grants no more credit once its receive window is full.
+/// `finish` waits for the peer to acknowledge every byte. The connection's idle timeout does
+/// not end the wait while the peer keeps the connection alive: any packet from the peer
+/// restarts it, including its acknowledgement of a keep-alive that this side sends. Only that
+/// credit or acknowledgement, the peer's [stop](RecvStream::stop) or the end of the connection
+/// ends the wait.
+///
+/// A deadline, such as [`tokio::time::timeout`], bounds the wait. What dropping the stream then
+/// does depends on how far the writer got:
+///
+/// - If the deadline came before `finish` was first polled, dropping the stream resets it with
+///   [`RESET_ON_DROP_CODE`] and discards the data buffered here: the peer reads whatever part
+///   of the message reached it, then [`StreamReadError::Reset`] and never a clean end.
+/// - If it cut `finish` short, the stream is already finished and dropping it does nothing
+///   more. The QUIC layer keeps the data it has buffered, and keeps sending it until the peer
+///   acknowledges it or the connection ends, so the peer may yet read the whole message and a
+///   clean end. [Reset](Self::reset) the stream to discard that data instead; a peer that has
+///   already read the whole stream keeps it.
+///
+/// ```no_run
+/// use std::time::Duration;
+/// use wtransport::SendStream;
+/// use wtransport::VarInt;
+///
+/// # async fn run(mut stream: SendStream, reply: &[u8]) -> anyhow::Result<()> {
+/// let sent = tokio::time::timeout(Duration::from_secs(10), async {
+///     stream.write_all(reply).await?;
+///     stream.finish().await
+/// })
+/// .await;
+///
+/// match sent {
+///     Ok(result) => result?,
+///     Err(_elapsed) => {
+///         // `finish` may have been reached, so dropping the stream would not stop the reply.
+///         let _ = stream.reset(VarInt::from_u32(1));
+///         anyhow::bail!("the peer took more than 10 s to take the reply");
+///     }
+/// }
+/// # Ok(())
+/// # }
+/// ```
+///
 /// # Writing through `AsyncWrite`
 ///
 /// The [`AsyncWrite`](tokio::io::AsyncWrite) implementation, which [`BiStream`] shares, fails
@@ -124,7 +173,9 @@ impl SendStream {
     ///
     /// On success, returns the number of bytes written.
     /// Congestion and flow control may cause this to be shorter than `buf.len()`,
-    /// indicating that only a prefix of `buf` was written.
+    /// indicating that only a prefix of `buf` was written. While flow control leaves no room
+    /// for any of it, this waits for as long as the peer withholds credit (see
+    /// [Waiting on the peer](Self#waiting-on-the-peer)).
     ///
     /// Returns [`StreamWriteError::Closed`] once the stream has been [finished](Self::finish) or
     /// [reset](Self::reset), [`StreamWriteError::Stopped`] once the peer has stopped it, and
@@ -135,6 +186,9 @@ impl SendStream {
     }
 
     /// Convenience method to write an entire buffer to the stream.
+    ///
+    /// Waits for as long as the peer withholds the credit for the whole buffer (see
+    /// [Waiting on the peer](Self#waiting-on-the-peer)).
     ///
     /// Fails as [`write`](Self::write) does: with [`StreamWriteError::Closed`] once the stream has
     /// been finished or reset, [`StreamWriteError::Stopped`] once the peer has stopped it, and
@@ -157,13 +211,16 @@ impl SendStream {
     /// the macro builds on every pass without polling it.
     ///
     /// The future completes once the peer has acknowledged all sent data, retransmitting data as
-    /// needed. [`AsyncWriteExt::shutdown`](tokio::io::AsyncWriteExt::shutdown) finishes the
-    /// stream in the same way but does not wait for that acknowledgement.
+    /// needed, and waits for as long as the peer withholds that acknowledgement (see
+    /// [Waiting on the peer](Self#waiting-on-the-peer)).
+    /// [`AsyncWriteExt::shutdown`](tokio::io::AsyncWriteExt::shutdown) finishes the stream in the
+    /// same way but does not wait for that acknowledgement.
     ///
     /// Returns [`StreamWriteError::Stopped`] if the peer stops the stream before acknowledging
     /// all of its data, and [`StreamWriteError::NotConnected`] if the connection is lost first.
     /// Returns [`StreamWriteError::Closed`] at once if the stream has been [reset](Self::reset):
-    /// the peer reads that reset, never a clean end.
+    /// the peer reads that reset, never a clean end, unless the stream was finished before it
+    /// was reset and the peer read all of it before the reset arrived.
     pub async fn finish(&mut self) -> Result<(), StreamWriteError> {
         if self.reset {
             return Err(StreamWriteError::Closed);
@@ -894,6 +951,38 @@ mod tests {
         );
 
         assert!(poll_once(client.closed()).await.is_pending());
+    }
+
+    #[tokio::test]
+    async fn write_to_a_peer_that_does_not_read_outlasts_the_idle_timeout() {
+        let idle_timeout = Duration::from_millis(500);
+        let transport = |keep_alive_interval| {
+            let mut transport = quinn::TransportConfig::default();
+            transport.max_idle_timeout(Some(idle_timeout.try_into().unwrap()));
+            transport.keep_alive_interval(keep_alive_interval);
+            transport.stream_receive_window(quinn::VarInt::from_u32(1000));
+            transport
+        };
+        // Only the writer sends keep-alives: the peer's QUIC layer acknowledges them unprompted.
+        let (server, client) = session_pair(
+            Some(transport(Some(Duration::from_millis(50)))),
+            Some(transport(None)),
+        )
+        .await;
+
+        let (_request, mut reply_unread) = open_bi(&client).await.split();
+        let (mut reply, _) = within(server.accept_bi()).await.unwrap();
+        let message = [b'7'; 4000];
+        let written = tokio::time::timeout(idle_timeout * 2, reply.write_all(&message)).await;
+        assert!(written.is_err(), "{written:?}");
+        assert!(poll_once(server.closed()).await.is_pending());
+        assert!(poll_once(client.closed()).await.is_pending());
+
+        drop(reply);
+        let (received, end) = read_to_end(&mut reply_unread).await;
+        assert!(received.len() < message.len(), "{}", received.len());
+        assert!(message.starts_with(&received));
+        assert_eq!(end, Err(reset_on_drop()));
     }
 
     #[tokio::test]

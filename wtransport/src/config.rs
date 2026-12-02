@@ -1389,14 +1389,36 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// and in reply on each stream this endpoint opens, within the connection's
     /// [`receive_window`](Self::receive_window).
     ///
-    /// It also bounds each stream's throughput to about one window per round trip: the default
-    /// of 50,000 bytes caps a stream at about 500 KB/s over a path with a 100 ms round trip,
-    /// however fast the path. To carry more on fewer streams, raise this window, which raises
-    /// the derived connection window with it, and lower
-    /// [`max_concurrent_bidi_streams`](Self::max_concurrent_bidi_streams) and
-    /// [`max_concurrent_uni_streams`](Self::max_concurrent_uni_streams) to keep the bound on
-    /// memory: 1,250,000 bytes with 4 streams of each kind still makes 11,428,572 bytes per
-    /// connection.
+    /// # Throughput
+    ///
+    /// It also bounds what a client sends on one stream, however fast the path, to about 0.95
+    /// of this window per round trip: quinn returns the credit as the application reads, an
+    /// eighth of the window at a time. Measured with one 16 MB stream over lossless paths with
+    /// round trips of 20, 50, 100 and 200 ms, the default of 50,000 bytes gave 2.1, 0.9, 0.47
+    /// and 0.24 MB/s, and a window of 1,250,000 bytes 31, 14, 7.4 and 3.8 MB/s. Exchanges of a
+    /// request and a response are not slowed, nor are many small streams at once: 200
+    /// exchanges of 4 KB took a round trip each under either window, and fifty concurrent
+    /// streams of 256 KB took 0.77 s at 50 ms under the default, against 0.69 s.
+    ///
+    /// An application whose clients upload documents of several megabytes can raise this
+    /// window and lower the stream limits with it. That keeps the derived
+    /// [`receive_window`](Self::receive_window), the stream data a client can make this
+    /// endpoint hold per connection, at the default's 11,428,572 bytes, and costs streams the
+    /// client may have open at once. A client of this crate takes 1 of the unidirectional
+    /// streams for its control stream, and a browser 3 for its control and QPACK streams; the
+    /// session request takes 1 bidirectional stream. These were measured:
+    ///
+    /// | Window | Limits (uni, bidi) | Streams left to the application | One stream at 50, 100, 200 ms |
+    /// |---|---|---|---|
+    /// | 50,000 | 100, 100 | 99 uni and 99 bidi (a browser: 97 and 99) | 0.9, 0.47, 0.24 MB/s |
+    /// | 625,000 | 8, 8 | 7 and 7 (a browser: 5 and 7) | 8.8, 4.7, 2.4 MB/s |
+    /// | 1,250,000 | 4, 4 | 3 and 3 (a browser: 1 and 3) | 14, 7.3, 3.8 MB/s |
+    ///
+    /// A client that wants more streams at once than are left waits for one to close: at
+    /// 50 ms, fifty concurrent streams of 256 KB took 1.07 s with limits of 8 and 1.49 s with
+    /// limits of 4. Size the limits for the streams a browser needs if browsers connect:
+    /// limits of 7 and 5 leave a browser 4 streams of each kind, and with 1,250,000-byte
+    /// windows make a window of 17,142,858 bytes.
     ///
     /// The default is 50,000 bytes. HTTP/3 expects at least 1,024 bytes (RFC 9114, section
     /// 6.2), so smaller values are raised to 1,024: with a window of `0` the client could not
@@ -2282,14 +2304,35 @@ impl ClientConfigBuilder<states::WantsTransportConfigClient> {
     /// and in reply on each stream this endpoint opens, within the connection's
     /// [`receive_window`](Self::receive_window).
     ///
-    /// It also bounds each stream's throughput to about one window per round trip: the default
-    /// of 50,000 bytes caps a stream at about 500 KB/s over a path with a 100 ms round trip,
-    /// however fast the path. To carry more on fewer streams, raise this window, which raises
-    /// the derived connection window with it, and lower
-    /// [`max_concurrent_bidi_streams`](Self::max_concurrent_bidi_streams) and
-    /// [`max_concurrent_uni_streams`](Self::max_concurrent_uni_streams) to keep the bound on
-    /// memory: 1,250,000 bytes with 4 streams of each kind still makes 11,428,572 bytes per
-    /// connection.
+    /// # Throughput
+    ///
+    /// It also bounds what a server sends on one stream, the response to a request this
+    /// endpoint sends included, however fast the path, to about 0.95 of this window per round
+    /// trip: quinn returns the credit as the application reads, an eighth of the window at a
+    /// time. Measured with one 16 MB stream over lossless paths with round trips of 20, 50, 100
+    /// and 200 ms, the default of 50,000 bytes gave 2.0, 0.9, 0.46 and 0.24 MB/s, and a window
+    /// of 1,250,000 bytes 33, 15, 7.6 and 3.9 MB/s. Exchanges of a request and a response are
+    /// not slowed, nor are many small streams at once: 200 exchanges of 4 KB took a round trip
+    /// each under either window, and fifty concurrent streams of 256 KB, sent the other way,
+    /// took 0.77 s at 50 ms under the default, against 0.69 s.
+    ///
+    /// An application that downloads documents of several megabytes can raise this window and
+    /// lower the stream limits with it. That keeps the derived
+    /// [`receive_window`](Self::receive_window), the stream data a server can make this
+    /// endpoint hold per connection, at the default's 11,428,572 bytes, and costs streams the
+    /// server may have open at once. A server of this crate takes 1 of the unidirectional
+    /// streams for its control stream; one that also opens QPACK streams takes 3. These were
+    /// measured:
+    ///
+    /// | Window | Limits (uni, bidi) | Streams left to the application | One stream at 50, 100, 200 ms |
+    /// |---|---|---|---|
+    /// | 50,000 | 100, 100 | 99 uni and 100 bidi | 0.9, 0.46, 0.24 MB/s |
+    /// | 625,000 | 8, 8 | 7 and 8 | 9.1, 4.8, 2.4 MB/s |
+    /// | 1,250,000 | 4, 4 | 3 and 4 | 14, 7.5, 3.9 MB/s |
+    ///
+    /// A server that wants more streams at once than are left waits for one to close: at
+    /// 50 ms, fifty concurrent streams of 256 KB, sent the other way, took 1.07 s with limits
+    /// of 8 and 1.49 s with limits of 4.
     ///
     /// The default is 50,000 bytes. HTTP/3 expects at least 1,024 bytes (RFC 9114, section
     /// 6.2), so smaller values are raised to 1,024: with a window of `0` the server could not

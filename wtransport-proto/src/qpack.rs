@@ -35,6 +35,9 @@ pub enum DecodingError {
     InvalidString,
 
     /// Encoded data requires dynamic table. It is not supported.
+    ///
+    /// A field section prefix with a non-zero Required Insert Count or Base is refused this
+    /// way too, as is a field line that refers to the dynamic table.
     #[error("dynamic table is not supported")]
     DynamicNotSupported,
 
@@ -69,8 +72,14 @@ impl Decoder {
     {
         let mut buffer_reader = BufferReader::new(data.as_ref());
 
-        Self::decode_integer::<8, _>(&mut buffer_reader)?;
-        Self::decode_integer::<7, _>(&mut buffer_reader)?;
+        // With no dynamic table, its capacity is zero: a non-zero Required Insert Count is an
+        // error (RFC 9204 §4.5.1.1), and a Base other than zero refers to entries that cannot
+        // exist (a negative one is an error by §4.5.1.2).
+        let (_, required_insert_count) = Self::decode_integer::<8, _>(&mut buffer_reader)?;
+        let (sign, delta_base) = Self::decode_integer::<7, _>(&mut buffer_reader)?;
+        if required_insert_count != 0 || sign != 0 || delta_base != 0 {
+            return Err(DecodingError::DynamicNotSupported);
+        }
 
         let mut headers = Vec::new();
 
@@ -598,6 +607,35 @@ mod tests {
             Decoder::decode(indexed_field_line(9, 0x02)),
             Err(DecodingError::IntegerOverflow)
         ));
+    }
+
+    #[test]
+    fn section_prefix_without_dynamic_table() {
+        // `:method: GET`, by static index 17.
+        const FIELD_LINE: u8 = 0xC0 | 17;
+
+        for prefix in [
+            // Required Insert Count 5.
+            [0x05, 0x00],
+            [0x01, 0x00],
+            // Base 1, and Base -1 (sign bit set, Delta Base 0).
+            [0x00, 0x01],
+            [0x00, 0x80],
+            [0x00, 0x7E],
+        ] {
+            assert!(
+                matches!(
+                    Decoder::decode([prefix[0], prefix[1], FIELD_LINE]),
+                    Err(DecodingError::DynamicNotSupported)
+                ),
+                "{prefix:02x?}"
+            );
+        }
+
+        assert_eq!(
+            Decoder::decode([0x00, 0x00, FIELD_LINE]).unwrap(),
+            [(":method".to_string(), "GET".to_string())]
+        );
     }
 
     #[test]

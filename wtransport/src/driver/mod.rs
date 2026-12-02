@@ -269,6 +269,9 @@ mod worker {
         /// they are aborted with it: otherwise a peer that never completes those bytes
         /// leaves a task holding the stream, and so the QUIC connection, open forever.
         stream_tasks: JoinSet<()>,
+        /// Whether the connection's one session request has gone to the driver. Nothing
+        /// would ever answer a later one.
+        session_handed_out: bool,
         published: bool,
     }
 
@@ -296,6 +299,7 @@ mod worker {
                 remote_qpack_dec_stream: RemoteQPackDecStream::empty(),
                 connect_stream: ConnectStream::empty(),
                 stream_tasks: JoinSet::new(),
+                session_handed_out: false,
                 published: false,
             }
         }
@@ -619,6 +623,12 @@ mod worker {
                     return Err(DriverError::Proto(ErrorCode::FrameUnexpected));
                 }
                 FrameKind::Headers => {
+                    if self.session_handed_out {
+                        debug!("Request refused: the connection already has a session request");
+                        refuse_request(&mut stream, ErrorCode::RequestRejected);
+                        return Ok(());
+                    }
+
                     let headers = match Headers::with_frame(&first_frame) {
                         Ok(headers) => headers,
                         // A malformed message is a stream error (RFC 9114 §4.1.2); a field
@@ -651,7 +661,7 @@ mod worker {
                     };
 
                     match self.ready_sessions.try_send(stream_session) {
-                        Ok(()) => {}
+                        Ok(()) => self.session_handed_out = true,
                         Err(TrySendError::Full(mut stream)) => {
                             debug!("Discarding session request: sessions queue is full");
                             let code = ErrorCode::RequestRejected.to_code();
@@ -932,6 +942,26 @@ mod tests {
             () = assert_refused(first_send, first_recv, ErrorCode::RequestRejected) => {}
             () = assert_refused(second_send, second_recv, ErrorCode::RequestRejected) => {}
         }
+    }
+
+    #[tokio::test]
+    async fn session_requests_after_the_first_are_refused() {
+        let (quic_connection, client_connection) =
+            quic_connection_pair(quinn::TransportConfig::default()).await;
+        let driver = Driver::init(quic_connection.clone());
+        let _control = open_client_control_stream(&client_connection).await;
+
+        let (_request, _response) = send_headers(&client_connection, &CONNECT).await;
+        tokio::time::timeout(Duration::from_secs(2), driver.accept_session())
+            .await
+            .unwrap()
+            .unwrap();
+
+        for _ in 0..2 {
+            let (send, recv) = send_headers(&client_connection, &CONNECT).await;
+            assert_refused(send, recv, ErrorCode::RequestRejected).await;
+        }
+        assert_eq!(quic_connection.close_reason(), None);
     }
 
     #[tokio::test]

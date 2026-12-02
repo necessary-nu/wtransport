@@ -190,33 +190,22 @@ pub(crate) async fn session_pair(
 
 mod tests {
     use super::*;
-    use crate::error::ConnectionError;
 
+    /// Checked through a transport parameter the peer sees, so that no clock is involved.
     #[tokio::test]
     async fn session_pair_applies_transport_configs() {
-        let short_idle_timeout = || {
+        let no_datagrams = || {
             let mut transport = quinn::TransportConfig::default();
-            transport.max_idle_timeout(Some(Duration::from_millis(200).try_into().unwrap()));
+            transport.datagram_receive_buffer_size(None);
             transport
         };
 
-        // The builders' default idle timeout is far longer than the test's timeout, so the
-        // session only times out if the given configuration was applied.
-        for (server_transport, client_transport) in [
-            (Some(short_idle_timeout()), None),
-            (None, Some(short_idle_timeout())),
-        ] {
-            let (server_connection, client_connection) =
-                session_pair(server_transport, client_transport).await;
+        let (server_connection, client_connection) = session_pair(Some(no_datagrams()), None).await;
+        assert_eq!(client_connection.max_datagram_size(), None);
+        assert!(server_connection.max_datagram_size().is_some());
 
-            let (server_reason, client_reason) =
-                tokio::time::timeout(Duration::from_secs(2), async {
-                    tokio::join!(server_connection.closed(), client_connection.closed())
-                })
-                .await
-                .unwrap();
-            assert!(matches!(server_reason, ConnectionError::TimedOut));
-            assert!(matches!(client_reason, ConnectionError::TimedOut));
-        }
+        let (server_connection, client_connection) = session_pair(None, Some(no_datagrams())).await;
+        assert_eq!(server_connection.max_datagram_size(), None);
+        assert!(client_connection.max_datagram_size().is_some());
     }
 }

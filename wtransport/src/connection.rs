@@ -183,6 +183,17 @@ impl Connection {
     /// It waits for the next unidirectional stream to be available, then wraps it in a
     /// [`RecvStream`] that can be used to read data from the stream.
     ///
+    /// # Flow control
+    ///
+    /// Data the peer sends on a stream counts against the connection's receive window from the
+    /// moment the stream opens, whether or not it has been accepted. If that window is smaller
+    /// than what all the streams the peer may open can hold (see
+    /// [`ServerConfigBuilder::receive_window`](crate::config::ServerConfigBuilder::receive_window)
+    /// and
+    /// [`ClientConfigBuilder::receive_window`](crate::config::ClientConfigBuilder::receive_window)),
+    /// streams left unaccepted or unread can use it up and stall the one being read: then accept
+    /// and read streams concurrently, or stop the ones that are not wanted.
+    ///
     /// # Cancel safety
     ///
     /// This method is cancel safe.
@@ -206,6 +217,17 @@ impl Connection {
     /// It waits for the next bidirectional stream to be available, then wraps it in a
     /// tuple containing a [`SendStream`] for sending data and a [`RecvStream`] for receiving
     /// data on the stream.
+    ///
+    /// # Flow control
+    ///
+    /// Data the peer sends on a stream counts against the connection's receive window from the
+    /// moment the stream opens, whether or not it has been accepted. If that window is smaller
+    /// than what all the streams the peer may open can hold (see
+    /// [`ServerConfigBuilder::receive_window`](crate::config::ServerConfigBuilder::receive_window)
+    /// and
+    /// [`ClientConfigBuilder::receive_window`](crate::config::ClientConfigBuilder::receive_window)),
+    /// streams left unaccepted or unread can use it up and stall the one being read: then accept
+    /// and read streams concurrently, or stop the ones that are not wanted.
     ///
     /// # Cancel safety
     ///
@@ -236,8 +258,9 @@ impl Connection {
     ///    It is safe to cancel this `await` point if needed.
     ///
     /// 2. The second `await` is internal to the returned [`OpeningUniStream`] object when it is used to initialize
-    ///    the WebTransport stream. Cancelling this latter future before it completes may result in the stream
-    ///    being closed during initialization.
+    ///    the WebTransport stream. Dropping this latter future before it completes resets the stream, as
+    ///    dropping an unfinished [`SendStream`] does, so the peer never takes a partly written stream
+    ///    header for a stream that ended cleanly.
     ///
     /// # Example
     ///
@@ -271,8 +294,15 @@ impl Connection {
     ///    It is safe to cancel this `await` point if needed.
     ///
     /// 2. The second `await` is internal to the returned [`OpeningBiStream`] object when it is used to initialize
-    ///    the WebTransport stream. Cancelling this latter future before it completes may result in the stream
-    ///    being closed during initialization.
+    ///    the WebTransport stream. Dropping this latter future before it completes resets the stream's sending
+    ///    side, as dropping an unfinished [`SendStream`] does, so the peer never takes a partly written
+    ///    stream header for a stream that ended cleanly.
+    ///
+    /// # Flow control
+    ///
+    /// What the peer sends back on the stream counts against this connection's receive window,
+    /// whatever the window: read it, or stop the [`RecvStream`], so that unread replies do not
+    /// use up the window that other streams need.
     ///
     /// # Example
     ///

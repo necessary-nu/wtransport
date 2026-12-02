@@ -41,6 +41,7 @@ use wtransport_proto::stream_header::StreamHeader;
 pub struct SendStream {
     stream: QuicSendStream,
     reset_on_drop: bool,
+    reset: bool,
 }
 
 impl SendStream {
@@ -49,6 +50,7 @@ impl SendStream {
         Self {
             stream,
             reset_on_drop: true,
+            reset: false,
         }
     }
 
@@ -86,7 +88,12 @@ impl SendStream {
     ///
     /// Returns [`StreamWriteError::Stopped`] if the peer stops the stream before acknowledging
     /// all of its data, and [`StreamWriteError::NotConnected`] if the connection is lost first.
+    /// Returns [`StreamWriteError::Closed`] at once if the stream has been [reset](Self::reset):
+    /// the peer reads that reset, never a clean end.
     pub async fn finish(&mut self) -> Result<(), StreamWriteError> {
+        if self.reset {
+            return Err(StreamWriteError::Closed);
+        }
         self.stream.queue_finish();
         self.reset_on_drop = false;
         self.stream.finished().await
@@ -131,20 +138,30 @@ impl SendStream {
     /// the same with error code 0 unless it was finished first; after this method has been called
     /// dropping does nothing more (see [Ending the stream](Self#ending-the-stream)).
     ///
+    /// Once the stream has been reset, [`finish`](Self::finish) and [`stopped`](Self::stopped)
+    /// return [`StreamWriteError::Closed`] at once. They do not know about a reset made directly
+    /// on the QUIC stream reached through `quic_stream_mut`.
+    ///
     /// If called more than once, subsequent calls will result in [`ClosedStream`] error.
-    #[inline(always)]
     pub fn reset(&mut self, error_code: VarInt) -> Result<(), ClosedStream> {
         self.reset_on_drop = false;
-        self.stream.reset(error_code)
+        self.stream.reset(error_code)?;
+        self.reset = true;
+        Ok(())
     }
 
     /// Passively waits for the send stream to be stopped for any reason.
     ///
-    /// Returns [`StreamWriteError::Closed`] if the stream was already `finish`ed or `reset`.
+    /// Returns [`StreamWriteError::Stopped`] with the peer's error code once the peer stops the
+    /// stream, and [`StreamWriteError::NotConnected`] if the connection is lost.
     ///
-    /// Otherwise returns [`StreamWriteError::Stopped`] with an error code from the peer.
-    #[inline(always)]
+    /// Once the stream has been [finished](Self::finish), returns [`StreamWriteError::Closed`]
+    /// when the peer has acknowledged all of its data. Once it has been [reset](Self::reset),
+    /// returns [`StreamWriteError::Closed`] at once.
     pub async fn stopped(&mut self) -> StreamWriteError {
+        if self.reset {
+            return StreamWriteError::Closed;
+        }
         self.stream.stopped().await
     }
 
@@ -613,6 +630,50 @@ mod tests {
 
         let mut stream = within(server.accept_uni()).await.unwrap();
         assert_eq!(read_to_end(&mut stream).await, (MESSAGE.to_vec(), Ok(())));
+    }
+
+    #[tokio::test]
+    async fn finish_and_stopped_after_reset_report_closed_at_once() {
+        let (server, client) = session_pair(None, None).await;
+
+        let mut stream = open_uni(&client).await;
+        stream.write_all(TRUNCATED).await.unwrap();
+
+        let mut received_stream = within(server.accept_uni()).await.unwrap();
+        let mut received = [0; TRUNCATED.len()];
+        within(received_stream.read_exact(&mut received))
+            .await
+            .unwrap();
+
+        let code = VarInt::from_u32(7);
+        stream.reset(code).unwrap();
+        assert_eq!(
+            poll_once(stream.finish()).await,
+            Poll::Ready(Err(StreamWriteError::Closed))
+        );
+        assert_eq!(
+            poll_once(stream.stopped()).await,
+            Poll::Ready(StreamWriteError::Closed)
+        );
+        assert_eq!(
+            read_to_end(&mut received_stream).await,
+            (Vec::new(), Err(StreamReadError::Reset(code)))
+        );
+
+        within(async {
+            while stream.priority().is_ok() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert_eq!(
+            poll_once(stream.finish()).await,
+            Poll::Ready(Err(StreamWriteError::Closed))
+        );
+        assert_eq!(
+            poll_once(stream.stopped()).await,
+            Poll::Ready(StreamWriteError::Closed)
+        );
     }
 
     #[tokio::test]

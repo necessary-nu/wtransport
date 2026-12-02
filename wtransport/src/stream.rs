@@ -103,11 +103,12 @@ impl SendStream {
 
     /// Gets the priority of the send stream.
     ///
-    /// # Panics
-    ///
-    /// If `reset` was called.
+    /// Returns [`ClosedStream`] once the QUIC layer has released the stream. When that happens
+    /// is up to the peer: a [finished](Self::finish) stream is released when the peer has
+    /// acknowledged all of its data, and a [reset](Self::reset) stream when the peer has
+    /// acknowledged the reset.
     #[inline(always)]
-    pub fn priority(&self) -> i32 {
+    pub fn priority(&self) -> Result<i32, ClosedStream> {
         self.stream.priority()
     }
 
@@ -617,6 +618,22 @@ mod tests {
             read_to_end(&mut server_recv).await,
             (Vec::new(), Err(reset_on_drop()))
         );
+    }
+
+    #[tokio::test]
+    async fn priority_of_a_released_stream_is_an_error() {
+        let (server, client) = session_pair(None, None).await;
+
+        let mut stream = open_uni(&client).await;
+        stream.set_priority(7);
+        assert_eq!(stream.priority().unwrap(), 7);
+
+        stream.write_all(MESSAGE).await.unwrap();
+        within(stream.finish()).await.unwrap();
+        assert!(stream.priority().is_err());
+
+        let mut stream = within(server.accept_uni()).await.unwrap();
+        assert_eq!(read_to_end(&mut stream).await, (MESSAGE.to_vec(), Ok(())));
     }
 
     #[cfg(feature = "quinn")]

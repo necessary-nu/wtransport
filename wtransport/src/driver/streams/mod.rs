@@ -71,11 +71,8 @@ impl QuicSendStream {
     }
 
     #[inline(always)]
-    /// # Panics
-    ///
-    /// If `reset` was called.
-    pub fn priority(&self) -> i32 {
-        self.0.priority().expect("Stream has been reset")
+    pub fn priority(&self) -> Result<i32, ClosedStream> {
+        self.0.priority().map_err(|_| ClosedStream)
     }
 
     pub async fn stopped(&mut self) -> StreamWriteError {

@@ -77,7 +77,9 @@ pub enum InvalidHeader {
     /// in ASCII case (RFC 9114 §4.3.1).
     ///
     /// Of this crate's methods, only
-    /// [`SessionRequest::insert`](crate::session::SessionRequest::insert) returns it.
+    /// [`SessionRequest::insert`](crate::session::SessionRequest::insert) returns it. The
+    /// `wtransport` crate's `ConnectRequestBuilder::add_header` returns it for a `host` field
+    /// of any value, as the request it builds takes `:authority` from its URL.
     #[error("'host' field differs from ':authority'")]
     HostMismatch,
 

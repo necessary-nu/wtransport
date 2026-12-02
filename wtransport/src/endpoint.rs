@@ -748,11 +748,9 @@ impl ConnectRequestBuilder {
     /// - [`InvalidHeader::ConnectionSpecific`] if the field is one that HTTP/3 forbids (RFC 9114
     ///   §4.2): `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding` or
     ///   `upgrade`, or `te` with a value other than `trailers`;
-    /// - [`InvalidHeader::HostMismatch`] if the name is `host` and the value differs, other
-    ///   than in ASCII case, from the URL's host and port as the request's `:authority` carries
-    ///   them, without the port when it is 443: a server refuses such a request (RFC 9114
-    ///   §4.3.1). A URL that does not parse is not compared with, as
-    ///   [`Endpoint::connect`] refuses it;
+    /// - [`InvalidHeader::HostMismatch`] if the name is `host`, whatever its value: the
+    ///   request's `:authority` is the URL's host and port, and a server refuses a request
+    ///   whose `host` differs from it (RFC 9114 §4.3.1);
     /// - [`InvalidHeader::SectionTooLarge`] if the additional headers would be larger than
     ///   [`MAX_FIELD_SECTION_SIZE`] bytes as RFC 9114 §4.2.2 counts them.
     ///
@@ -774,12 +772,10 @@ impl ConnectRequestBuilder {
         V: ToString,
     {
         let key = key.to_string();
-        let value = value.to_string();
 
+        // `:authority` comes from the URL, and a server compares `host` with it.
         if key.eq_ignore_ascii_case("host") {
-            if let Ok(mut request) = SessionRequestProto::new(&self.url) {
-                request.insert(&key, &value)?;
-            }
+            return Err(InvalidHeader::HostMismatch);
         }
 
         self.additional_headers.insert(key, value)?;
@@ -2368,39 +2364,23 @@ mod tests {
     }
 
     #[test]
-    fn add_header_takes_a_host_only_as_the_url_authority() {
-        for (url, host) in [
-            ("https://example.com:4433/", "example.com"),
-            ("https://example.com/", "example.com:443"),
-            ("https://example.com/", "other.example"),
-            ("https://example.com/", ""),
-            ("https://127.0.0.1:4433/", "127.0.0.1"),
+    fn add_header_refuses_a_host_field() {
+        for (url, name, host) in [
+            ("https://example.com:4433/", "Host", "example.com"),
+            ("https://example.com/", "host", "example.com:443"),
+            ("https://example.com/", "HOST", "other.example"),
+            ("https://example.com/", "host", ""),
+            ("https://example.com:4433/", "host", "example.com:4433"),
+            ("https://example.com/", "Host", "EXAMPLE.com"),
+            ("https://[::1]:4433/", "host", "[::1]:4433"),
+            ("not a url", "host", "example.com"),
         ] {
             assert_eq!(
-                ConnectOptions::builder(url).add_header("Host", host).err(),
+                ConnectOptions::builder(url).add_header(name, host).err(),
                 Some(InvalidHeader::HostMismatch),
-                "{url} {host:?}"
+                "{url} {name}: {host:?}"
             );
         }
-
-        for (url, host) in [
-            ("https://example.com:4433/", "EXAMPLE.com:4433"),
-            ("https://example.com:443/", "example.com"),
-            ("https://[::1]:4433/", "[::1]:4433"),
-        ] {
-            let options = ConnectOptions::builder(url)
-                .add_header("Host", host)
-                .unwrap()
-                .build();
-            let request =
-                session_request(&Url::parse(url).unwrap(), options.additional_headers()).unwrap();
-            assert_eq!(request.headers().get("host"), Some(host), "{url}");
-        }
-
-        // A URL that does not parse has no authority to compare with: `connect` refuses it.
-        assert!(ConnectOptions::builder("not a url")
-            .add_header("host", "example.com")
-            .is_ok());
     }
 
     /// A client whose server name never resolves, so that a request refused only once the name

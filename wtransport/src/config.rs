@@ -3750,13 +3750,28 @@ mod tests {
         Arc::new(provider)
     }
 
+    /// What refused the configuration `error` is for: the rustls error that is its source, or
+    /// else its message.
+    fn refusal(error: InvalidTlsConfig) -> Result<rustls::Error, String> {
+        match std::error::Error::source(&error) {
+            Some(source) => Ok(source.downcast_ref::<rustls::Error>().unwrap().clone()),
+            None => Err(error.to_string()),
+        }
+    }
+
     #[test]
     fn custom_tls_that_cannot_secure_quic_is_refused() {
         let identity = Identity::self_signed(["localhost"]).unwrap();
+        let hash = identity.certificate_chain().as_slice()[0].hash();
         let server = || ServerConfig::builder().with_bind_address(localhost());
         let client = || ClientConfig::builder().with_bind_address(localhost());
+        let no_initial_suite = Err(String::from(
+            "TLS configuration cannot secure QUIC connections: no TLS13_AES_128_GCM_SHA256 \
+             cipher suite, which protects QUIC initial packets",
+        ));
 
-        // Early data as TLS over TCP takes it, which QUIC cannot carry.
+        // Each configuration is refused by one check alone: the rustls connection made from it,
+        // or quinn's.
         let mut tcp_early_data = server_tls(identity.clone_identity(), &[]);
         tcp_early_data.max_early_data_size = 16_384;
         let no_initial_suite_server =
@@ -3765,31 +3780,57 @@ mod tests {
                 .unwrap()
                 .with_no_client_auth()
                 .with_cert_resolver(tcp_early_data.cert_resolver.clone());
+        let mut bad_fragment_size = client_tls(hash, &[]);
+        bad_fragment_size.max_fragment_size = Some(1);
         let no_initial_suite_client =
             rustls::ClientConfig::builder_with_provider(provider_without_quic_initial_suite())
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .unwrap()
                 .with_root_certificates(rustls::RootCertStore::empty())
                 .with_no_client_auth();
+        assert!(quinn::crypto::rustls::QuicServerConfig::try_from(tcp_early_data.clone()).is_ok());
+        assert!(
+            quinn::crypto::rustls::QuicClientConfig::try_from(bad_fragment_size.clone()).is_ok()
+        );
 
-        for refused in [tcp_early_data, no_initial_suite_server] {
+        let servers = [
+            (
+                tcp_early_data,
+                Ok(rustls::Error::General(
+                    "QUIC sessions must set a max early data of 0 or 2^32-1".into(),
+                )),
+            ),
+            (no_initial_suite_server, no_initial_suite.clone()),
+        ];
+        for (refused, expected) in servers {
             let error = server().with_custom_tls(refused.clone()).err().unwrap();
-            assert!(error
-                .to_string()
-                .starts_with("TLS configuration cannot secure QUIC connections: "));
+            assert_eq!(refusal(error), expected);
             #[cfg(feature = "quinn")]
-            assert!(server()
-                .with_custom_tls_and_transport(refused, QuicTransportConfig::default())
-                .is_err());
+            {
+                let error = server()
+                    .with_custom_tls_and_transport(refused, QuicTransportConfig::default())
+                    .err()
+                    .unwrap();
+                assert_eq!(refusal(error), expected);
+            }
         }
 
-        assert!(client()
-            .with_custom_tls(no_initial_suite_client.clone())
-            .is_err());
-        #[cfg(feature = "quinn")]
-        assert!(client()
-            .with_custom_tls_and_transport(no_initial_suite_client, QuicTransportConfig::default())
-            .is_err());
+        let clients = [
+            (bad_fragment_size, Ok(rustls::Error::BadMaxFragmentSize)),
+            (no_initial_suite_client, no_initial_suite),
+        ];
+        for (refused, expected) in clients {
+            let error = client().with_custom_tls(refused.clone()).err().unwrap();
+            assert_eq!(refusal(error), expected);
+            #[cfg(feature = "quinn")]
+            {
+                let error = client()
+                    .with_custom_tls_and_transport(refused, QuicTransportConfig::default())
+                    .err()
+                    .unwrap();
+                assert_eq!(refusal(error), expected);
+            }
+        }
     }
 
     #[test]

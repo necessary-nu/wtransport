@@ -1,12 +1,22 @@
 use crate::error::ErrorCode;
 use crate::frame::Frame;
 use crate::frame::FrameKind;
+use crate::qpack::field_line_size;
 use crate::qpack::Decoder;
+use crate::qpack::DecodingError;
 use crate::qpack::Encoder;
 use crate::qpack::FieldLine;
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+
+/// The largest field section, in bytes, that [`Headers::with_frame`] accepts.
+///
+/// The size is counted as RFC 9114 §4.2.2 defines it, on the decoded field lines: for each,
+/// the length of its name and of its value, plus 32. It is the value to advertise as
+/// `SETTINGS_MAX_FIELD_SECTION_SIZE` (see
+/// [`SettingsBuilder::max_field_section_size`](crate::settings::SettingsBuilder::max_field_section_size)).
+pub const MAX_FIELD_SECTION_SIZE: usize = 16_384;
 
 /// The pseudo-header fields of HTTP/3 (RFC 9114 §4.3) and of extended CONNECT (RFC 9220).
 const PSEUDO_HEADERS: &[&str] = &[
@@ -41,7 +51,10 @@ impl Headers {
     ///   upper-case letters;
     /// - a pseudo-header field that is unknown, repeated, or after a regular field;
     /// - a field value that contains NUL, CR or LF;
-    /// - a field name or value that is not UTF-8.
+    /// - a field name or value that is not UTF-8;
+    ///
+    /// or if it is larger than [`MAX_FIELD_SECTION_SIZE`]. Decoding stops there, so a
+    /// section that expands past the limit is never held in full.
     ///
     /// # Panics
     ///
@@ -49,9 +62,27 @@ impl Headers {
     pub fn with_frame(frame: &Frame) -> Result<Self, ErrorCode> {
         assert!(matches!(frame.kind(), FrameKind::Headers));
 
-        let field_lines = Decoder::decode(frame.payload()).map_err(|_| ErrorCode::Decompression)?;
+        let field_lines = Decoder::decode(frame.payload(), MAX_FIELD_SECTION_SIZE).map_err(
+            |error| match error {
+                DecodingError::SectionTooLarge => ErrorCode::Message,
+                _ => ErrorCode::Decompression,
+            },
+        )?;
 
         Self::with_field_lines(field_lines).ok_or(ErrorCode::Message)
+    }
+
+    /// The size of these headers as a field section, as RFC 9114 §4.2.2 counts it: for each
+    /// field, the length of its name and of its value, plus 32.
+    ///
+    /// Each field is one field line of the frame that [`generate_frame`](Self::generate_frame)
+    /// makes, so this is what a peer compares with the `SETTINGS_MAX_FIELD_SECTION_SIZE` it
+    /// advertised.
+    pub fn field_section_size(&self) -> usize {
+        self.0
+            .iter()
+            .map(|(name, value)| field_line_size(name.len(), value.len()))
+            .fold(0, usize::saturating_add)
     }
 
     /// Generates a [`Frame`] with these headers.
@@ -124,6 +155,9 @@ impl Headers {
                 regular_seen = true;
 
                 match headers.entry(name) {
+                    // Joining adds at most two bytes of separator and drops a name and 32
+                    // bytes of overhead, so the joined fields are no larger than the field
+                    // lines the decoder has already bounded.
                     Entry::Occupied(mut entry) => {
                         let separator = if entry.key() == "cookie" { "; " } else { ", " };
                         let combined = entry.get_mut();
@@ -215,9 +249,7 @@ mod tests {
     ];
 
     /// The CONNECT request followed by `field_lines`.
-    fn connect_with(
-        field_lines: &[(&'static str, &'static str)],
-    ) -> Vec<(&'static str, &'static str)> {
+    fn connect_with<'a>(field_lines: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
         CONNECT.iter().chain(field_lines).copied().collect()
     }
 
@@ -289,7 +321,7 @@ mod tests {
         );
 
         let frame = headers.generate_frame();
-        for (name, _) in Decoder::decode(frame.payload()).unwrap() {
+        for (name, _) in Decoder::decode(frame.payload(), MAX_FIELD_SECTION_SIZE).unwrap() {
             assert!(
                 !name.iter().any(|byte| byte.is_ascii_uppercase()),
                 "{name:?}"
@@ -423,6 +455,43 @@ mod tests {
         ]));
 
         assert!(matches!(result, Err(ErrorCode::Message)));
+    }
+
+    /// A HEADERS frame of 4096 bytes, the most a stream accepts, that repeats a one-byte
+    /// reference to a 69-byte static field: joined, its value would be over 180 KB.
+    #[test]
+    fn amplified_section_is_refused() {
+        let mut payload = Encoder::encode(CONNECT).into_vec();
+        payload.resize(4096, 0xC0 | 58);
+
+        assert!(matches!(
+            Headers::with_frame(&Frame::new_headers(Cow::Owned(payload))),
+            Err(ErrorCode::Message)
+        ));
+    }
+
+    #[test]
+    fn section_up_to_max_size() {
+        let connect = parse(&CONNECT).unwrap();
+        let padding = MAX_FIELD_SECTION_SIZE - connect.field_section_size() - "x-pad".len() - 32;
+
+        let value = "a".repeat(padding);
+        let headers = parse(&connect_with(&[("x-pad", &value)])).unwrap();
+        assert_eq!(headers.field_section_size(), MAX_FIELD_SECTION_SIZE);
+
+        // As many small field lines as fit, all joined into one field.
+        let lines = (MAX_FIELD_SECTION_SIZE - connect.field_section_size())
+            / field_line_size("x-pad".len(), 1);
+        let field_lines = connect_with(&vec![("x-pad", "a"); lines]);
+        let joined = parse(&field_lines).unwrap();
+        assert!(joined.field_section_size() < MAX_FIELD_SECTION_SIZE);
+
+        for field_lines in [
+            connect_with(&[("x-pad", &format!("{value}a"))]),
+            [field_lines, vec![("x-pad", "a")]].concat(),
+        ] {
+            assert!(matches!(parse(&field_lines), Err(ErrorCode::Message)));
+        }
     }
 
     /// A field section that decodes, but whose names or values are not UTF-8, is malformed

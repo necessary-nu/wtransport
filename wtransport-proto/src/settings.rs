@@ -191,6 +191,15 @@ impl Settings {
         self.0.get(&id).copied()
     }
 
+    /// Returns `SETTINGS_MAX_FIELD_SECTION_SIZE`: the largest field section the sender of
+    /// these settings accepts, counted as
+    /// [`Headers::field_section_size`](crate::headers::Headers::field_section_size) does.
+    ///
+    /// `None` means the sender set no limit (RFC 9114 §4.2.2).
+    pub fn max_field_section_size(&self) -> Option<VarInt> {
+        self.get(SettingId::MaxFieldSectionSize)
+    }
+
     fn new() -> Self {
         Self(HashMap::new())
     }
@@ -203,6 +212,17 @@ impl SettingsBuilder {
     /// Sets the QPACK max dynamic table capacity.
     pub fn qpack_max_table_capacity(mut self, value: VarInt) -> Self {
         self.0 .0.insert(SettingId::QPackMaxTableCapacity, value);
+        self
+    }
+
+    /// Sets `SETTINGS_MAX_FIELD_SECTION_SIZE`: the largest field section this endpoint
+    /// accepts, counted as
+    /// [`Headers::field_section_size`](crate::headers::Headers::field_section_size) does.
+    ///
+    /// [`MAX_FIELD_SECTION_SIZE`](crate::headers::MAX_FIELD_SECTION_SIZE) is what
+    /// [`Headers::with_frame`](crate::headers::Headers::with_frame) accepts.
+    pub fn max_field_section_size(mut self, value: VarInt) -> Self {
+        self.0 .0.insert(SettingId::MaxFieldSectionSize, value);
         self
     }
 
@@ -258,4 +278,27 @@ mod setting_ids {
     pub const SETTINGS_WT_ENABLED: VarInt = VarInt::from_u32(0x2c7c_f000);
     pub const SETTINGS_WEBTRANSPORT_MAX_SESSIONS: VarInt = VarInt::from_u32(0xc671_706a);
     pub const SETTINGS_WT_MAX_SESSIONS: VarInt = VarInt::from_u32(0x14e9_cd29);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::headers::MAX_FIELD_SECTION_SIZE;
+
+    #[test]
+    fn max_field_section_size() {
+        let limit = VarInt::from_u32(MAX_FIELD_SECTION_SIZE as u32);
+        let settings = Settings::builder().max_field_section_size(limit).build();
+        assert_eq!(settings.max_field_section_size(), Some(limit));
+
+        let frame = settings.generate_frame();
+        assert_eq!(frame.payload(), [0x06, 0x80, 0x00, 0x40, 0x00]);
+        let received = Settings::with_frame(&frame).unwrap();
+        assert_eq!(received.max_field_section_size(), Some(limit));
+
+        let unlimited = Settings::builder().enable_webtransport().build();
+        assert_eq!(unlimited.max_field_section_size(), None);
+        let received = Settings::with_frame(&unlimited.generate_frame()).unwrap();
+        assert_eq!(received.max_field_section_size(), None);
+    }
 }

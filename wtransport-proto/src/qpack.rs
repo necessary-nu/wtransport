@@ -44,10 +44,22 @@ pub enum DecodingError {
     /// Index is out-of-bound in the static table.
     #[error("index not found in the static table")]
     IndexNotfound,
+
+    /// The field lines decoded so far are larger than the size the caller allows.
+    ///
+    /// Unlike the other errors, this one says nothing about the encoding.
+    #[error("field section too large")]
+    SectionTooLarge,
 }
 
 /// A decoded field line: the octets of its name and of its value.
 pub type FieldLine = (Vec<u8>, Vec<u8>);
+
+/// The size of a field line as RFC 9114 §4.2.2 counts it: the length of its name and of its
+/// value, plus 32.
+pub(crate) fn field_line_size(name_len: usize, value_len: usize) -> usize {
+    name_len.saturating_add(value_len).saturating_add(32)
+}
 
 enum FieldLineType {
     Indexed,
@@ -70,7 +82,13 @@ impl Decoder {
     /// Result is the field lines, as `(name, value)` pairs of the octets sent, in the order
     /// they were encoded. Repeated names are kept, and names and values are not validated:
     /// QPACK carries octets, which need not be UTF-8.
-    pub fn decode<D>(data: D) -> Result<Vec<FieldLine>, DecodingError>
+    ///
+    /// Decoding stops with [`DecodingError::SectionTooLarge`] as soon as the field lines
+    /// decoded so far are larger than `max_size`, counted as RFC 9114 §4.2.2 does: for each
+    /// field line, the length of its name and of its value, plus 32. The size of `data` does
+    /// not bound the result by itself, as a one-byte reference to the static table decodes to
+    /// a name and value of up to 76 bytes.
+    pub fn decode<D>(data: D, max_size: usize) -> Result<Vec<FieldLine>, DecodingError>
     where
         D: AsRef<[u8]>,
     {
@@ -86,6 +104,15 @@ impl Decoder {
         }
 
         let mut headers = Vec::new();
+        let mut size = 0_usize;
+        let mut account = |name: &[u8], value: &[u8]| {
+            size = size.saturating_add(field_line_size(name.len(), value.len()));
+            if size > max_size {
+                Err(DecodingError::SectionTooLarge)
+            } else {
+                Ok(())
+            }
+        };
 
         while buffer_reader.capacity() > 0 {
             let field = buffer_reader.buffer_remaining()[0];
@@ -100,6 +127,7 @@ impl Decoder {
                     let index = Self::decode_integer::<6, _>(&mut buffer_reader)?.1;
                     let (key, value) =
                         StaticTable::lookup_field(index).ok_or(DecodingError::IndexNotfound)?;
+                    account(key.as_bytes(), value.as_bytes())?;
                     headers.push((key.as_bytes().to_vec(), value.as_bytes().to_vec()));
                 }
                 FieldLineType::IndexedPost => {
@@ -117,6 +145,7 @@ impl Decoder {
                         .0;
                     let value = Self::decode_string::<7, _>(&mut buffer_reader)?;
 
+                    account(key.as_bytes(), &value)?;
                     headers.push((key.as_bytes().to_vec(), value));
                 }
                 FieldLineType::LiteralPostRefName => {
@@ -126,6 +155,7 @@ impl Decoder {
                     let key = Self::decode_string::<3, _>(&mut buffer_reader)?;
                     let value = Self::decode_string::<7, _>(&mut buffer_reader)?;
 
+                    account(&key, &value)?;
                     headers.push((key, value));
                 }
             }
@@ -512,7 +542,7 @@ mod tests {
         ];
 
         let enc_data = Encoder::encode(headers);
-        let headers_dec = Decoder::decode(enc_data).unwrap();
+        let headers_dec = Decoder::decode(enc_data, usize::MAX).unwrap();
         let headers_dec = headers_dec
             .iter()
             .map(|(k, v)| (k.as_slice(), v.as_slice()))
@@ -532,7 +562,7 @@ mod tests {
         data.extend([0x50 | 0x0F, 95 - 0x0F, 0x01, 0xC0]);
 
         assert_eq!(
-            Decoder::decode(data).unwrap(),
+            Decoder::decode(data, usize::MAX).unwrap(),
             [
                 (b"x\xFFa".to_vec(), b"\xE9\x80".to_vec()),
                 (b"user-agent".to_vec(), b"\xC0".to_vec()),
@@ -607,7 +637,7 @@ mod tests {
                 Err(DecodingError::IntegerOverflow)
             ));
             assert!(matches!(
-                Decoder::decode(indexed_field_line(10, last)),
+                Decoder::decode(indexed_field_line(10, last), usize::MAX),
                 Err(DecodingError::IntegerOverflow)
             ));
         }
@@ -625,7 +655,7 @@ mod tests {
             Err(DecodingError::IntegerOverflow)
         ));
         assert!(matches!(
-            Decoder::decode(indexed_field_line(9, 0x02)),
+            Decoder::decode(indexed_field_line(9, 0x02), usize::MAX),
             Err(DecodingError::IntegerOverflow)
         ));
     }
@@ -646,7 +676,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    Decoder::decode([prefix[0], prefix[1], FIELD_LINE]),
+                    Decoder::decode([prefix[0], prefix[1], FIELD_LINE], usize::MAX),
                     Err(DecodingError::DynamicNotSupported)
                 ),
                 "{prefix:02x?}"
@@ -654,9 +684,43 @@ mod tests {
         }
 
         assert_eq!(
-            Decoder::decode([0x00, 0x00, FIELD_LINE]).unwrap(),
+            Decoder::decode([0x00, 0x00, FIELD_LINE], usize::MAX).unwrap(),
             [(b":method".to_vec(), b"GET".to_vec())]
         );
+    }
+
+    #[test]
+    fn decode_stops_past_max_size() {
+        // `strict-transport-security: max-age=31536000; includesubdomains; preload`, by
+        // static index 58: 69 bytes of name and value from one byte.
+        const FIELD_LINE: u8 = 0xC0 | 58;
+        const FIELD_LINE_SIZE: usize = 25 + 44 + 32;
+
+        let mut data = vec![0x00, 0x00];
+        data.extend([FIELD_LINE; 3]);
+
+        assert_eq!(
+            Decoder::decode(&data, 3 * FIELD_LINE_SIZE).unwrap().len(),
+            3
+        );
+        for max_size in [0, FIELD_LINE_SIZE, 3 * FIELD_LINE_SIZE - 1] {
+            assert!(
+                matches!(
+                    Decoder::decode(&data, max_size),
+                    Err(DecodingError::SectionTooLarge)
+                ),
+                "{max_size}"
+            );
+        }
+
+        // A literal name and value count as decoded, not as encoded.
+        let data = Encoder::encode([("x-a", "a".repeat(100))]);
+        assert!(data.len() < 100);
+        assert_eq!(Decoder::decode(&data, 3 + 100 + 32).unwrap().len(), 1);
+        assert!(matches!(
+            Decoder::decode(&data, 3 + 100 + 31),
+            Err(DecodingError::SectionTooLarge)
+        ));
     }
 
     #[test]
@@ -686,8 +750,24 @@ mod tests {
                 data[1] = 0x00;
             }
 
-            let result = std::panic::catch_unwind(|| Decoder::decode(&data));
-            assert!(result.is_ok(), "decoding {data:02x?} panicked");
+            let max_size = if rng.random() {
+                rng.random_range(0..256)
+            } else {
+                usize::MAX
+            };
+
+            let result = std::panic::catch_unwind(|| Decoder::decode(&data, max_size));
+            let Ok(result) = result else {
+                panic!("decoding {data:02x?} panicked");
+            };
+
+            if let Ok(field_lines) = result {
+                let size = field_lines
+                    .iter()
+                    .map(|(name, value)| field_line_size(name.len(), value.len()))
+                    .sum::<usize>();
+                assert!(size <= max_size, "{data:02x?} decoded to {size} bytes");
+            }
         }
     }
 

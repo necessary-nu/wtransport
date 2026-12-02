@@ -248,17 +248,28 @@ impl SessionRequest {
     }
 
     /// Returns the `origin` field of the request if present.
+    ///
+    /// It is as sent, and may hold any Unicode text but control characters other than
+    /// horizontal tab, bidirectional controls included: escape it before it is logged or
+    /// displayed.
     pub fn origin(&self) -> Option<&str> {
         self.0.get("origin")
     }
 
     /// Returns the `user-agent` field of the request if present.
+    ///
+    /// It is as sent, and may hold any Unicode text but control characters other than
+    /// horizontal tab, bidirectional controls included: escape it before it is logged or
+    /// displayed.
     pub fn user_agent(&self) -> Option<&str> {
         self.0.get("user-agent")
     }
 
     /// Gets a field from the request (if present), matching the name regardless of ASCII
     /// case, as [`Headers::get`] does.
+    ///
+    /// The value may hold any Unicode text but control characters other than horizontal tab,
+    /// bidirectional controls included: escape it before it is logged or displayed.
     pub fn get<K>(&self, key: K) -> Option<&str>
     where
         K: AsRef<str>,
@@ -275,8 +286,8 @@ impl SessionRequest {
     ///
     /// The request is left as it was, and [`InvalidHeader::PseudoHeader`] if the key starts
     /// with `:` (the pseudo-header fields are set from the URL), or another [`InvalidHeader`]
-    /// if the key is not a token, the value contains NUL, CR or LF, or the request would be
-    /// larger than [`MAX_FIELD_SECTION_SIZE`].
+    /// if the key is not a token, the value contains a control character other than
+    /// horizontal tab, or the request would be larger than [`MAX_FIELD_SECTION_SIZE`].
     pub fn insert<K, V>(&mut self, key: K, value: V) -> Result<(), InvalidHeader>
     where
         K: ToString,
@@ -547,8 +558,9 @@ impl SessionResponse {
     ///
     /// The response is left as it was, and [`InvalidHeader::PseudoHeader`] if the key starts
     /// with `:`, so that `:status` keeps the status code the response was constructed with;
-    /// or another [`InvalidHeader`] if the key is not a token, the value contains NUL, CR or
-    /// LF, or the response would be larger than [`MAX_FIELD_SECTION_SIZE`].
+    /// or another [`InvalidHeader`] if the key is not a token, the value contains a control
+    /// character other than horizontal tab, or the response would be larger than
+    /// [`MAX_FIELD_SECTION_SIZE`].
     pub fn add<K, V>(&mut self, key: K, value: V) -> Result<(), InvalidHeader>
     where
         K: ToString,
@@ -591,6 +603,7 @@ impl TryFrom<Headers> for SessionResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ErrorCode;
     use crate::frame::Frame;
     use crate::qpack::Encoder;
     use rand::rngs::SmallRng;
@@ -899,19 +912,25 @@ mod tests {
 
     /// A well-formed CONNECT request with `name` set to `value`, or left out if `None`.
     fn request_with(name: &str, value: Option<&str>) -> Headers {
+        received_with(name, value).unwrap_or_else(|error| panic!("{value:?}: {error:?}"))
+    }
+
+    /// The field section of [`request_with`] as [`Headers::with_frame`] parses it.
+    fn received_with(name: &str, value: Option<&str>) -> Result<Headers, ErrorCode> {
         let mut fields = fields_of("https://localhost:4433/");
         fields.retain(|(field, _)| field != name);
 
         if let Some(value) = value {
             fields.push((name.to_string(), value.to_string()));
         }
+        fields.sort_by_key(|(name, _)| !name.starts_with(':'));
 
-        received(
-            &fields
+        let payload = Encoder::encode(
+            fields
                 .iter()
-                .map(|(name, value)| (name.as_str(), value.as_str()))
-                .collect::<Vec<_>>(),
-        )
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        );
+        Headers::with_frame(&Frame::new_headers(Cow::Owned(payload.into_vec())))
     }
 
     #[test]
@@ -990,7 +1009,6 @@ mod tests {
             "example.com?x",
             "example.com#x",
             "example.com\\",
-            "\u{1b}[2J",
             "example.com\t",
             "caf\u{e9}.example",
             "a{b}",
@@ -1038,6 +1056,16 @@ mod tests {
                     SessionRequest::try_from(request_with(":authority", Some(authority))),
                     Err(HeadersParseError::InvalidAuthority)
                 ),
+                "{authority:?}"
+            );
+        }
+
+        // Refused with the field section, before `:authority` is looked at.
+        for authority in ["\u{1b}[2J", "example.com\u{7f}"] {
+            assert!(!is_valid_authority(authority), "{authority:?}");
+            assert_eq!(
+                received_with(":authority", Some(authority)).err(),
+                Some(ErrorCode::Message),
                 "{authority:?}"
             );
         }
@@ -1118,11 +1146,9 @@ mod tests {
             "/a b",
             "/x#frag",
             "/?a#b",
-            "/\u{1b}[2Jx",
             "/\u{202e}txt.exe",
             "/caf\u{e9}",
             "/\t",
-            "/\u{7f}",
             "/a\"b",
             "/a<b>",
             "/100%",
@@ -1134,6 +1160,16 @@ mod tests {
                     SessionRequest::try_from(request_with(":path", Some(path))),
                     Err(HeadersParseError::InvalidPath)
                 ),
+                "{path:?}"
+            );
+        }
+
+        // Refused with the field section, before `:path` is looked at.
+        for path in ["/\u{1b}[2Jx", "/\u{7f}"] {
+            assert!(!is_valid_path(path), "{path:?}");
+            assert_eq!(
+                received_with(":path", Some(path)).err(),
+                Some(ErrorCode::Message),
                 "{path:?}"
             );
         }

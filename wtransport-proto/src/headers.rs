@@ -55,8 +55,9 @@ pub enum InvalidHeader {
     #[error("header name is a pseudo-header field")]
     PseudoHeader,
 
-    /// The value contains NUL, CR or LF (RFC 9110 §5.5).
-    #[error("header value contains NUL, CR or LF")]
+    /// The value contains a control character other than horizontal tab: a byte below 0x20
+    /// other than 0x09, or 0x7F (RFC 9110 §5.5).
+    #[error("header value contains a control character")]
     Value,
 
     /// The field would make the headers larger than [`MAX_FIELD_SECTION_SIZE`], as
@@ -92,8 +93,9 @@ pub enum ReceiveError {
     #[error("field name is not a token")]
     InvalidName,
 
-    /// A field value contains NUL, CR or LF (RFC 9110 §5.5).
-    #[error("field value contains NUL, CR or LF")]
+    /// A field value contains a control character other than horizontal tab: a byte below
+    /// 0x20 other than 0x09, or 0x7F (RFC 9110 §5.5).
+    #[error("field value contains a control character")]
     InvalidValue,
 
     /// A pseudo-header field is not one of HTTP/3 or of extended CONNECT.
@@ -157,6 +159,10 @@ impl ReceiveOptions {
 /// Every field is checked as it is inserted, with the rules [`Headers::with_frame`] applies
 /// on receipt (see [`InvalidHeader`]), and pseudo-header fields cannot be inserted at all: a
 /// [`Frame`] generated from any `Headers` decodes back to the same fields.
+///
+/// A value holds no control character other than horizontal tab, but it may hold any other
+/// Unicode text, bidirectional controls such as U+202E included: escape a received value
+/// before it is logged or displayed.
 ///
 /// [`Debug`](fmt::Debug) shows the names only, never the values, which carry credentials such
 /// as `authorization` and `cookie`.
@@ -255,7 +261,7 @@ impl Headers {
     /// - a field name that is empty, or that is not a token (RFC 9110 §5.6.2) without
     ///   upper-case letters;
     /// - a pseudo-header field that is unknown, repeated, or after a regular field;
-    /// - a field value that contains NUL, CR or LF;
+    /// - a field value that contains a control character other than horizontal tab;
     /// - a field name or value that is not UTF-8;
     ///
     /// or if it is larger than [`MAX_FIELD_SECTION_SIZE`]. Decoding stops there, so a
@@ -333,6 +339,9 @@ impl Headers {
     ///
     /// The key is matched regardless of ASCII case: `get("Authorization")` finds the
     /// `authorization` field.
+    ///
+    /// The value may hold any Unicode text but control characters other than horizontal tab,
+    /// bidirectional controls included: escape it before it is logged or displayed.
     pub fn get<K>(&self, key: K) -> Option<&str>
     where
         K: AsRef<str>,
@@ -350,6 +359,9 @@ impl Headers {
 
     /// An iterator over the fields as `(name, value)` pairs, names in lower case, in no
     /// particular order.
+    ///
+    /// A value may hold any Unicode text but control characters other than horizontal tab,
+    /// bidirectional controls included: escape it before it is logged or displayed.
     pub fn iter(&self) -> Iter<'_> {
         Iter(self.0.iter())
     }
@@ -382,7 +394,8 @@ impl Headers {
     /// The headers are left as they were, and:
     /// - [`InvalidHeader::PseudoHeader`] if the key starts with `:`;
     /// - [`InvalidHeader::Name`] if the key, lower-cased, is empty or is not a token;
-    /// - [`InvalidHeader::Value`] if the value contains NUL, CR or LF;
+    /// - [`InvalidHeader::Value`] if the value contains a control character other than
+    ///   horizontal tab;
     /// - [`InvalidHeader::SectionTooLarge`] if the headers would then be larger than
     ///   [`MAX_FIELD_SECTION_SIZE`].
     pub fn insert<K, V>(&mut self, key: K, value: V) -> Result<(), InvalidHeader>
@@ -532,12 +545,16 @@ fn is_lower_case_token(name: &str) -> bool {
         })
 }
 
-/// A recipient must reject or replace NUL, CR and LF in a field value (RFC 9110 §5.5):
-/// passed on, they let the value forge lines or fields wherever it is written out.
+/// Whether `value` holds no control character other than horizontal tab, as field content
+/// (RFC 9110 §5.5) requires; a message that breaks it is malformed (RFC 9114 §10.3).
+///
+/// Passed on, NUL, CR and LF let the value forge lines or fields wherever it is written out,
+/// and the other controls drive the terminal that displays it. Bytes above 0x7F, obs-text, are
+/// allowed: the value is UTF-8, so they are non-ASCII characters.
 fn is_valid_value(value: &str) -> bool {
     !value
         .bytes()
-        .any(|byte| matches!(byte, b'\0' | b'\r' | b'\n'))
+        .any(|byte| (byte < 0x20 && byte != b'\t') || byte == 0x7F)
 }
 
 #[cfg(test)]
@@ -693,6 +710,47 @@ mod tests {
         assert_eq!(
             headers.as_ref(),
             &HashMap::from([("x-a".to_string(), "1".to_string())])
+        );
+    }
+
+    /// A value may hold horizontal tab but no other ASCII control character (RFC 9110 §5.5),
+    /// on insert and on receipt alike, and any other character, non-ASCII ones included.
+    #[test]
+    fn control_characters_in_values() {
+        let characters = (0..=0x7F)
+            .map(char::from)
+            .chain([
+                '\u{80}', '\u{85}', '\u{9F}', '\u{A0}', '\u{202E}', '\u{2028}',
+            ])
+            .chain(['\u{FEFF}', '\u{1F600}']);
+
+        for character in characters {
+            let value = format!("a{character}b");
+            let allowed = !character.is_ascii_control() || character == '\t';
+
+            let inserted = Headers::new().insert("x-a", &value);
+            let received = refusal(&connect_with(&[("x-a", &value)]));
+            if allowed {
+                assert_eq!(inserted, Ok(()), "{character:?}");
+                assert_eq!(received, None, "{character:?}");
+            } else {
+                assert_eq!(inserted, Err(InvalidHeader::Value), "{character:?}");
+                assert_eq!(received, Some(ReceiveError::InvalidValue), "{character:?}");
+            }
+        }
+
+        let user_agent = "ok\u{1b}[2J\u{1b}]0;pwned\u{7}\u{202e}gpj.exe\u{8}\u{8}";
+        assert_eq!(
+            Headers::new().insert("user-agent", user_agent),
+            Err(InvalidHeader::Value)
+        );
+        assert!(matches!(
+            parse(&connect_with(&[("user-agent", user_agent)])),
+            Err(ErrorCode::Message)
+        ));
+        assert_eq!(
+            refusal(&connect_with(&[(":status", "200\u{7f}")])),
+            Some(ReceiveError::InvalidValue)
         );
     }
 

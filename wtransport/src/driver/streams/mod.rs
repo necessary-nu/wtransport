@@ -28,19 +28,40 @@ pub type ProtoWriteError = wtransport_proto::stream::IoWriteError;
 #[derive(Debug)]
 pub struct AlreadyStop;
 
+/// The error code a send stream is reset with when it is dropped unfinished.
+pub const RESET_ON_DROP_CODE: VarInt = VarInt::from_u32(0);
+
 #[derive(Debug)]
-pub struct QuicSendStream(quinn::SendStream);
+pub struct QuicSendStream {
+    stream: quinn::SendStream,
+    reset_on_drop: bool,
+}
 
 impl QuicSendStream {
+    fn new(stream: quinn::SendStream) -> Self {
+        Self {
+            stream,
+            reset_on_drop: false,
+        }
+    }
+
+    /// Sets whether dropping this handle resets the stream with [`RESET_ON_DROP_CODE`]. If it
+    /// does not, quinn finishes the stream when it is dropped, so a peer cannot tell a writer that
+    /// gave up part way through a message from one that sent all of it.
+    #[inline(always)]
+    pub fn set_reset_on_drop(&mut self, reset_on_drop: bool) {
+        self.reset_on_drop = reset_on_drop;
+    }
+
     #[inline(always)]
     pub async fn write(&mut self, buf: &[u8]) -> Result<usize, StreamWriteError> {
-        let written = self.0.write(buf).await?;
+        let written = self.stream.write(buf).await?;
         Ok(written)
     }
 
     #[inline(always)]
     pub async fn write_all(&mut self, buf: &[u8]) -> Result<(), StreamWriteError> {
-        self.0.write_all(buf).await?;
+        self.stream.write_all(buf).await?;
         Ok(())
     }
 
@@ -53,7 +74,7 @@ impl QuicSendStream {
     /// Ends the stream after the data written so far, without waiting for the peer.
     #[inline(always)]
     pub fn queue_finish(&mut self) {
-        let _ = self.0.finish();
+        let _ = self.stream.finish();
     }
 
     /// Waits until the peer has acknowledged every byte of a finished stream.
@@ -68,16 +89,16 @@ impl QuicSendStream {
 
     #[inline(always)]
     pub fn set_priority(&self, priority: i32) -> Result<(), ClosedStream> {
-        self.0.set_priority(priority).map_err(|_| ClosedStream)
+        self.stream.set_priority(priority).map_err(|_| ClosedStream)
     }
 
     #[inline(always)]
     pub fn priority(&self) -> Result<i32, ClosedStream> {
-        self.0.priority().map_err(|_| ClosedStream)
+        self.stream.priority().map_err(|_| ClosedStream)
     }
 
     pub async fn stopped(&mut self) -> StreamWriteError {
-        match self.0.stopped().await {
+        match self.stream.stopped().await {
             Ok(None) => StreamWriteError::Closed,
             Ok(Some(code)) => StreamWriteError::Stopped(varint_q2w(code)),
             Err(quinn::StoppedError::ConnectionLost(_)) => StreamWriteError::NotConnected,
@@ -87,28 +108,28 @@ impl QuicSendStream {
 
     #[inline(always)]
     pub fn reset(&mut self, error_code: VarInt) -> Result<(), ClosedStream> {
-        self.0
+        self.stream
             .reset(varint_w2q(error_code))
             .map_err(|_| ClosedStream)
     }
 
     #[inline(always)]
     pub fn id(&self) -> StreamId {
-        streamid_q2w(self.0.id())
+        streamid_q2w(self.stream.id())
     }
 
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     #[inline(always)]
     pub fn quic_stream(&self) -> &quinn::SendStream {
-        &self.0
+        &self.stream
     }
 
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     #[inline(always)]
     pub fn quic_stream_mut(&mut self) -> &mut quinn::SendStream {
-        &mut self.0
+        &mut self.stream
     }
 }
 
@@ -119,7 +140,7 @@ impl wtransport_proto::bytes::AsyncWrite for QuicSendStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.0), cx, buf)
+        tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.stream), cx, buf)
     }
 }
 
@@ -130,7 +151,7 @@ impl tokio::io::AsyncWrite for QuicSendStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, std::io::Error>> {
-        tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.0), cx, buf)
+        tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.stream), cx, buf)
     }
 
     #[inline(always)]
@@ -138,7 +159,7 @@ impl tokio::io::AsyncWrite for QuicSendStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), std::io::Error>> {
-        tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.0), cx)
+        tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.stream), cx)
     }
 
     #[inline(always)]
@@ -146,7 +167,7 @@ impl tokio::io::AsyncWrite for QuicSendStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), std::io::Error>> {
-        tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.0), cx)
+        tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.stream), cx)
     }
 
     #[inline(always)]
@@ -155,11 +176,19 @@ impl tokio::io::AsyncWrite for QuicSendStream {
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<Result<usize, std::io::Error>> {
-        tokio::io::AsyncWrite::poll_write_vectored(Pin::new(&mut self.0), cx, bufs)
+        tokio::io::AsyncWrite::poll_write_vectored(Pin::new(&mut self.stream), cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
-        tokio::io::AsyncWrite::is_write_vectored(&self.0)
+        tokio::io::AsyncWrite::is_write_vectored(&self.stream)
+    }
+}
+
+impl Drop for QuicSendStream {
+    fn drop(&mut self) {
+        if self.reset_on_drop {
+            let _ = self.stream.reset(varint_w2q(RESET_ON_DROP_CODE));
+        }
     }
 }
 
@@ -299,7 +328,7 @@ pub mod biremote {
         pub async fn accept_bi(quic_connection: &quinn::Connection) -> Option<Self> {
             let stream = quic_connection.accept_bi().await.ok()?;
             Some(Self {
-                stream: (QuicSendStream(stream.0), QuicRecvStream::new(stream.1)),
+                stream: (QuicSendStream::new(stream.0), QuicRecvStream::new(stream.1)),
                 proto: StreamProto::accept_bi(),
             })
         }
@@ -379,7 +408,7 @@ pub mod bilocal {
         pub async fn open_bi(quic_connection: &quinn::Connection) -> Option<Self> {
             let stream = quic_connection.open_bi().await.ok()?;
             Some(Self {
-                stream: (QuicSendStream(stream.0), QuicRecvStream::new(stream.1)),
+                stream: (QuicSendStream::new(stream.0), QuicRecvStream::new(stream.1)),
                 proto: StreamProto::open_bi(),
             })
         }
@@ -389,6 +418,13 @@ pub mod bilocal {
                 stream: self.stream,
                 proto: self.proto.upgrade(),
             }
+        }
+
+        /// Makes dropping the stream, from now on, reset its sending side (see
+        /// [`QuicSendStream::set_reset_on_drop`]).
+        pub fn reset_on_drop(mut self) -> Self {
+            self.stream.0.set_reset_on_drop(true);
+            self
         }
     }
 
@@ -522,9 +558,16 @@ pub mod unilocal {
         pub async fn open_uni(quic_connection: &quinn::Connection) -> Option<Self> {
             let stream = quic_connection.open_uni().await.ok()?;
             Some(Self {
-                stream: QuicSendStream(stream),
+                stream: QuicSendStream::new(stream),
                 proto: StreamProto::open_uni(),
             })
+        }
+
+        /// Makes dropping the stream, from now on, reset it (see
+        /// [`QuicSendStream::set_reset_on_drop`]).
+        pub fn reset_on_drop(mut self) -> Self {
+            self.stream.set_reset_on_drop(true);
+            self
         }
 
         pub async fn upgrade(

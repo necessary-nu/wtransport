@@ -40,16 +40,15 @@ use wtransport_proto::stream_header::StreamHeader;
 #[derive(Debug)]
 pub struct SendStream {
     stream: QuicSendStream,
-    reset_on_drop: bool,
     reset: bool,
 }
 
 impl SendStream {
     #[inline(always)]
-    pub(crate) fn new(stream: QuicSendStream) -> Self {
+    pub(crate) fn new(mut stream: QuicSendStream) -> Self {
+        stream.set_reset_on_drop(true);
         Self {
             stream,
-            reset_on_drop: true,
             reset: false,
         }
     }
@@ -103,7 +102,7 @@ impl SendStream {
             return Err(StreamWriteError::Closed);
         }
         self.stream.queue_finish();
-        self.reset_on_drop = false;
+        self.stream.set_reset_on_drop(false);
         self.stream.finished().await
     }
 
@@ -155,7 +154,7 @@ impl SendStream {
     ///
     /// If called more than once, subsequent calls will result in [`ClosedStream`] error.
     pub fn reset(&mut self, error_code: VarInt) -> Result<(), ClosedStream> {
-        self.reset_on_drop = false;
+        self.stream.set_reset_on_drop(false);
         self.stream.reset(error_code)?;
         self.reset = true;
         Ok(())
@@ -194,16 +193,8 @@ impl SendStream {
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     #[inline(always)]
     pub fn quic_stream_mut(&mut self) -> &mut quinn::SendStream {
-        self.reset_on_drop = false;
+        self.stream.set_reset_on_drop(false);
         self.stream.quic_stream_mut()
-    }
-}
-
-impl Drop for SendStream {
-    fn drop(&mut self) {
-        if self.reset_on_drop {
-            let _ = self.stream.reset(VarInt::from_u32(0));
-        }
     }
 }
 
@@ -370,7 +361,7 @@ impl tokio::io::AsyncWrite for SendStream {
 
     #[inline(always)]
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.reset_on_drop = false;
+        self.stream.set_reset_on_drop(false);
         tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.stream), cx)
     }
 
@@ -438,11 +429,16 @@ type DynFutureUniStream = dyn Future<Output = Result<SendStream, StreamOpeningEr
 
 /// [`Future`] for an in-progress opening unidirectional stream.
 ///
+/// The QUIC stream is already open when this future is created. Dropping the future before it
+/// completes resets that stream, as dropping an unfinished [`SendStream`] does, so the peer never
+/// reads a cleanly ended stream that the application did not finish.
+///
 /// See [`Connection::open_uni`](crate::Connection::open_uni).
 pub struct OpeningUniStream(Pin<Box<DynFutureUniStream>>);
 
 impl OpeningUniStream {
     pub(crate) fn new(session_id: SessionId, quic_stream: StreamUniLocalQuic) -> Self {
+        let quic_stream = quic_stream.reset_on_drop();
         Self(Box::pin(async move {
             match quic_stream
                 .upgrade(StreamHeader::new_webtransport(session_id))
@@ -469,11 +465,16 @@ type DynFutureBiStream =
 
 /// [`Future`] for an in-progress opening bidirectional stream.
 ///
+/// The QUIC stream is already open when this future is created. Dropping the future before it
+/// completes resets the sending side of that stream, as dropping an unfinished [`SendStream`]
+/// does, and stops its receiving side.
+///
 /// See [`Connection::open_bi`](crate::Connection::open_bi).
 pub struct OpeningBiStream(Pin<Box<DynFutureBiStream>>);
 
 impl OpeningBiStream {
     pub(crate) fn new(session_id: SessionId, quic_stream: StreamBiLocalQuic) -> Self {
+        let quic_stream = quic_stream.reset_on_drop();
         Self(Box::pin(async move {
             match quic_stream.upgrade().upgrade(session_id).await {
                 Ok(stream) => {
@@ -499,6 +500,8 @@ impl Future for OpeningBiStream {
 #[cfg(all(test, feature = "self-signed"))]
 mod tests {
     use super::*;
+    use crate::driver::streams::RESET_ON_DROP_CODE;
+    use crate::test_utils::quic_connection_pair;
     use crate::test_utils::session_pair;
     use crate::Connection;
     use std::time::Duration;
@@ -547,7 +550,7 @@ mod tests {
     }
 
     fn reset_on_drop() -> StreamReadError {
-        StreamReadError::Reset(VarInt::from_u32(0))
+        StreamReadError::Reset(RESET_ON_DROP_CODE)
     }
 
     #[tokio::test]
@@ -891,6 +894,61 @@ mod tests {
             read_to_end(&mut server_recv).await,
             (Vec::new(), Err(reset_on_drop()))
         );
+    }
+
+    #[tokio::test]
+    async fn opening_stream_dropped_before_it_completes_is_reset() {
+        let mut transport = quinn::TransportConfig::default();
+        transport.stream_receive_window(quinn::VarInt::from_u32(0));
+        let (connection, peer) = quic_connection_pair(transport).await;
+
+        let session_id =
+            SessionId::try_from_session_stream(StreamId::new(VarInt::from_u32(0))).unwrap();
+        let reset = Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(
+            quinn::VarInt::from_u64(RESET_ON_DROP_CODE.into_inner()).unwrap(),
+        )));
+
+        let opening = OpeningUniStream::new(
+            session_id,
+            within(StreamUniLocalQuic::open_uni(&connection))
+                .await
+                .unwrap(),
+        );
+        drop(opening);
+        let mut stream = within(peer.accept_uni()).await.unwrap();
+        assert_eq!(within(stream.read_to_end(64)).await, reset);
+
+        let mut opening = OpeningUniStream::new(
+            session_id,
+            within(StreamUniLocalQuic::open_uni(&connection))
+                .await
+                .unwrap(),
+        );
+        assert!(poll_once(&mut opening).await.is_pending());
+        drop(opening);
+        let mut stream = within(peer.accept_uni()).await.unwrap();
+        assert_eq!(within(stream.read_to_end(64)).await, reset);
+
+        let opening = OpeningBiStream::new(
+            session_id,
+            within(StreamBiLocalQuic::open_bi(&connection))
+                .await
+                .unwrap(),
+        );
+        drop(opening);
+        let (_, mut stream) = within(peer.accept_bi()).await.unwrap();
+        assert_eq!(within(stream.read_to_end(64)).await, reset);
+
+        let mut opening = OpeningBiStream::new(
+            session_id,
+            within(StreamBiLocalQuic::open_bi(&connection))
+                .await
+                .unwrap(),
+        );
+        assert!(poll_once(&mut opening).await.is_pending());
+        drop(opening);
+        let (_, mut stream) = within(peer.accept_bi()).await.unwrap();
+        assert_eq!(within(stream.read_to_end(64)).await, reset);
     }
 
     #[tokio::test]

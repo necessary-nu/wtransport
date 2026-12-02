@@ -329,7 +329,7 @@ impl Endpoint<endpoint_side::Client> {
     /// Before it resolves the server name, it returns [`ConnectingError::InvalidUrl`] if the
     /// URL is not an `https` URL, if its host has a character that RFC 3986 does not allow in
     /// a host, such as `{`, or if the URL alone makes the request larger than
-    /// [`MAX_FIELD_SECTION_SIZE`](crate::proto::headers::MAX_FIELD_SECTION_SIZE) bytes; and
+    /// [`MAX_FIELD_SECTION_SIZE`] bytes; and
     /// [`ConnectingError::RequestTooLarge`] if the URL and the additional headers together do,
     /// or if, once encoded, they are larger than
     /// [`Frame::MAX_PARSE_PAYLOAD_ALLOWED`](crate::proto::frame::Frame::MAX_PARSE_PAYLOAD_ALLOWED)
@@ -607,7 +607,7 @@ impl ConnectRequestBuilder {
     /// the name starts with `:` ([`InvalidHeader::PseudoHeader`]; pseudo-header fields are set
     /// from the URL) or is not a token (RFC 9110 §5.6.2), if the value contains NUL, CR or LF,
     /// or if the additional headers would be larger than
-    /// [`MAX_FIELD_SECTION_SIZE`](crate::proto::headers::MAX_FIELD_SECTION_SIZE) bytes as
+    /// [`MAX_FIELD_SECTION_SIZE`] bytes as
     /// RFC 9114 §4.2.2 counts them.
     ///
     /// # Examples
@@ -967,7 +967,7 @@ impl SessionRequest {
     /// [accepts upper-case names](crate::config::ServerConfigBuilder::accept_upper_case_header_names)),
     /// a name or value that is not UTF-8, a value that contains NUL, CR or LF, a pseudo-header
     /// field that is unknown, repeated or after a regular field, a field section larger than
-    /// [`MAX_FIELD_SECTION_SIZE`](crate::proto::headers::MAX_FIELD_SECTION_SIZE) bytes as
+    /// [`MAX_FIELD_SECTION_SIZE`] bytes as
     /// RFC 9114 §4.2.2 counts them, an `:authority` or `:path` of the wrong syntax (see
     /// [`authority`](Self::authority) and [`path`](Self::path)), or a `host` field that differs
     /// from `:authority`.
@@ -1000,7 +1000,7 @@ impl SessionRequest {
     ///
     /// Returns [`AcceptError::ResponseTooLarge`] if the response, `headers` and `:status`
     /// together, is larger than one of these (see [`HeadersTooLarge`]):
-    /// - [`MAX_FIELD_SECTION_SIZE`](crate::proto::headers::MAX_FIELD_SECTION_SIZE) bytes, as
+    /// - [`MAX_FIELD_SECTION_SIZE`] bytes, as
     ///   RFC 9114 §4.2.2 counts them;
     /// - the `SETTINGS_MAX_FIELD_SECTION_SIZE` the client advertised;
     /// - [`Frame::MAX_PARSE_PAYLOAD_ALLOWED`](crate::proto::frame::Frame::MAX_PARSE_PAYLOAD_ALLOWED)

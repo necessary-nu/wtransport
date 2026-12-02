@@ -527,14 +527,15 @@ impl Endpoint<endpoint_side::Client> {
         progress.connected(&quic_connection);
 
         let driver = Driver::init(quic_connection.clone(), self.side.receive_options);
-        let connection_error =
-            |driver_error| ConnectingError::ConnectionError(driver.connection_error(driver_error));
         let protocol_error = |error_code| {
             close_with(&quic_connection, error_code);
             ConnectingError::ConnectionError(ConnectionError::local_h3_error(error_code))
         };
 
-        let settings = driver.accept_settings().await.map_err(connection_error)?;
+        let settings = match driver.accept_settings().await {
+            Ok(settings) => settings,
+            Err(driver_error) => return Err(gone(&driver, driver_error).await),
+        };
         progress.received_settings();
 
         if !server_supports_webtransport(&settings) {
@@ -548,10 +549,10 @@ impl Endpoint<endpoint_side::Client> {
             return Err(ConnectingError::RequestTooLarge(too_large));
         }
 
-        let mut stream_session = driver
-            .open_session(session_request_proto)
-            .await
-            .map_err(connection_error)?;
+        let mut stream_session = match driver.open_session(session_request_proto).await {
+            Ok(stream_session) => stream_session,
+            Err(driver_error) => return Err(gone(&driver, driver_error).await),
+        };
 
         let session_id = stream_session.session_id();
 
@@ -564,7 +565,7 @@ impl Endpoint<endpoint_side::Client> {
                 if stream_session.refusal_code() == Some(ErrorCode::NoError.to_code()) => {}
             Err(ProtoWriteError::Stopped) => return Err(refused(&stream_session)),
             Err(ProtoWriteError::NotConnected) => {
-                return Err(connection_error(DriverError::NotConnected));
+                return Err(gone(&driver, DriverError::NotConnected).await);
             }
         }
 
@@ -592,7 +593,7 @@ impl Endpoint<endpoint_side::Client> {
                 return Err(refused(&stream_session));
             }
             Err(ProtoReadError::IO(IoReadError::NotConnected)) => {
-                return Err(connection_error(DriverError::NotConnected));
+                return Err(gone(&driver, DriverError::NotConnected).await);
             }
         };
 
@@ -602,10 +603,9 @@ impl Endpoint<endpoint_side::Client> {
             )));
         }
 
-        driver
-            .register_session(stream_session)
-            .await
-            .map_err(connection_error)?;
+        if let Err(driver_error) = driver.register_session(stream_session).await {
+            return Err(gone(&driver, driver_error).await);
+        }
 
         Ok(Connection::new(
             quic_connection,
@@ -1045,10 +1045,10 @@ impl IncomingSessionFuture {
 
         let driver = Driver::init(quic_connection.clone(), receive_options);
 
-        let settings = driver
-            .accept_settings()
-            .await
-            .map_err(|driver_error| driver.connection_error(driver_error))?;
+        let settings = match driver.accept_settings().await {
+            Ok(settings) => settings,
+            Err(driver_error) => return Err(driver.wait_connection_error(driver_error).await),
+        };
         progress.received_settings();
 
         // Any session would be malformed, and the connection carries nothing else.
@@ -1056,10 +1056,10 @@ impl IncomingSessionFuture {
             return Err(requirements_not_met(&quic_connection));
         }
 
-        let stream_session = driver
-            .accept_session()
-            .await
-            .map_err(|driver_error| driver.connection_error(driver_error))?;
+        let stream_session = match driver.accept_session().await {
+            Ok(stream_session) => stream_session,
+            Err(driver_error) => return Err(driver.wait_connection_error(driver_error).await),
+        };
 
         Ok(SessionRequest {
             quic_connection,
@@ -1331,10 +1331,9 @@ impl SessionRequest {
 
         let session_id = self.stream_session.session_id();
 
-        self.driver
-            .register_session(self.stream_session)
-            .await
-            .map_err(|driver_error| self.driver.connection_error(driver_error))?;
+        if let Err(driver_error) = self.driver.register_session(self.stream_session).await {
+            return Err(self.driver.wait_connection_error(driver_error).await);
+        }
 
         Ok(Connection::new(
             self.quic_connection,
@@ -1366,9 +1365,10 @@ impl SessionRequest {
 
         match self.stream_session.write_frame(frame).await {
             Ok(()) => Ok(()),
-            Err(ProtoWriteError::NotConnected) => {
-                Err(self.driver.connection_error(DriverError::NotConnected))
-            }
+            Err(ProtoWriteError::NotConnected) => Err(self
+                .driver
+                .wait_connection_error(DriverError::NotConnected)
+                .await),
             // The client cancelled its request (RFC 9114 §4.1.1), which ends the session it
             // asked for: a request stream is not a critical stream.
             Err(ProtoWriteError::Stopped) => {
@@ -1566,6 +1566,12 @@ fn requirements_not_met(quic_connection: &quinn::Connection) -> ConnectionError 
 
 fn close_with(quic_connection: &quinn::Connection, error_code: ErrorCode) {
     quic_connection.close(varint_w2q(error_code.to_code()), b"");
+}
+
+/// The error for a step of a client's handshake on `driver` that failed with `driver_error`:
+/// why the connection is gone, waited for as [`Connection::closed`] waits for it.
+async fn gone(driver: &Driver, driver_error: DriverError) -> ConnectingError {
+    ConnectingError::ConnectionError(driver.wait_connection_error(driver_error).await)
 }
 
 /// The error for a session request the server refused on `stream_session` without answering.

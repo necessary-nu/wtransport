@@ -249,12 +249,12 @@ impl Driver {
 
     /// The error to report for an operation on the connection that failed with
     /// `driver_error`, as [`wait_connection_error`](Self::wait_connection_error) does but
-    /// without waiting.
+    /// without waiting, which that does only while the connection is open.
     ///
     /// The worker publishes why it closed the connection before it does, so that is found;
     /// but a close by the peer can be seen here before the worker has published how the peer
     /// ended the session, and quinn's close is then reported instead.
-    pub fn connection_error(&self, driver_error: DriverError) -> ConnectionError {
+    fn connection_error(&self, driver_error: DriverError) -> ConnectionError {
         let driver_error = match driver_error {
             DriverError::NotConnected => self
                 .driver_result

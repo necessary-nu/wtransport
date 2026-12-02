@@ -1279,7 +1279,10 @@ impl SessionRequest {
     ///
     /// Returns [`AcceptError::InvalidHeader`] with [`InvalidHeader::PseudoHeader`] if
     /// `headers` holds a pseudo-header field. Such a field is never skipped: a forwarded
-    /// `:status` of `404` would otherwise turn into a `200`.
+    /// `:status` of `404` would otherwise turn into a `200`. Returns it with
+    /// [`InvalidHeader::ConnectionSpecific`] if `headers` holds a `te` field, which
+    /// [`Headers::insert`] takes with the value `trailers` but HTTP/3 allows in a request only
+    /// (RFC 9114 §4.2).
     ///
     /// No response is sent in either case: the request is gone, as this method took it, and
     /// the connection is closed with `H3_INTERNAL_ERROR`, which the client sees in place of the
@@ -2944,6 +2947,74 @@ mod tests {
             Some(AcceptError::InvalidHeader(InvalidHeader::PseudoHeader))
         );
         assert_closed_with_internal_error(connected);
+    }
+
+    /// RFC 9114 §4.2 allows `te: trailers` in a request, and `te` in no response.
+    #[tokio::test]
+    async fn te_field_is_sent_in_a_request_but_not_in_a_response() {
+        let (server, certificate_chain) = server_with_handshake_timeout(None);
+        let client = pinning_client(&certificate_chain);
+        let url = format!("https://{}/", server.local_addr().unwrap());
+        let options = ConnectOptions::builder(&url)
+            .add_header("te", "trailers")
+            .unwrap();
+
+        let ((received, accepted), connected) = tokio::time::timeout(HANG_GUARD, async {
+            tokio::join!(
+                async {
+                    let request = server.accept().await.unwrap().await.unwrap();
+                    let received = request.headers().get("te").map(str::to_string);
+                    let headers = Headers::try_from_iter([("te", "trailers")]).unwrap();
+                    (received, request.accept_with_headers(headers).await)
+                },
+                client.connect(options)
+            )
+        })
+        .await
+        .expect("the session request ends");
+
+        assert_eq!(received.as_deref(), Some("trailers"));
+        assert_eq!(
+            accepted.err(),
+            Some(AcceptError::InvalidHeader(
+                InvalidHeader::ConnectionSpecific
+            ))
+        );
+        assert_closed_with_internal_error(connected);
+    }
+
+    /// A response with a `te` field is malformed, as one with another connection-specific
+    /// field is (RFC 9114 §4.2).
+    #[tokio::test]
+    async fn client_refuses_a_response_with_a_te_field() {
+        let (server, certificate_chain) = plain_quic_server();
+        let client = pinning_client(&certificate_chain);
+        let url = format!("https://{}/", server.local_addr().unwrap());
+
+        for field in [("te", "trailers"), ("connection", "close")] {
+            let (connected, (connection, _control, _response)) =
+                tokio::time::timeout(HANG_GUARD, async {
+                    tokio::join!(client.connect(url.as_str()), async {
+                        let (connection, control, mut response, request) =
+                            accept_request_stream(&server).await;
+                        let answer = headers_frame(&[(":status", "200"), field]);
+                        response.write_all(&answer).await.unwrap();
+                        (connection, control, (response, request))
+                    })
+                })
+                .await
+                .expect("the session request ends");
+
+            assert!(
+                matches!(
+                    &connected,
+                    Err(ConnectingError::ConnectionError(error))
+                        if *error == ConnectionError::local_h3_error(ErrorCode::Message)
+                ),
+                "{field:?}: {connected:?}"
+            );
+            assert_closed_with(&connection, ErrorCode::Message).await;
+        }
     }
 
     #[test]

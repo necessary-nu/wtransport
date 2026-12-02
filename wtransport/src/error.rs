@@ -229,8 +229,10 @@ pub enum AcceptError {
 
     /// A header given for the response cannot go in it, for this reason: a pseudo-header
     /// field ([`InvalidHeader::PseudoHeader`]), such as those of [`Headers`] taken from a
-    /// request or a response. No response was sent: the server closed the connection with
-    /// `H3_INTERNAL_ERROR`, as for [`ResponseTooLarge`](Self::ResponseTooLarge).
+    /// request or a response, or a `te` field ([`InvalidHeader::ConnectionSpecific`]), which
+    /// a request may carry but a response may not. No response was sent: the server closed
+    /// the connection with `H3_INTERNAL_ERROR`, as for
+    /// [`ResponseTooLarge`](Self::ResponseTooLarge).
     ///
     /// [`Headers`]: crate::proto::headers::Headers
     #[error("session response header refused: {0}")]

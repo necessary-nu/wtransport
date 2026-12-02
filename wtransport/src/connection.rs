@@ -181,10 +181,10 @@ impl Connection {
     /// `x-session-id` field. A field the server sent more than once is held once, its values
     /// joined in the order received with `", "`, or with `"; "` for `cookie`; for `set-cookie`,
     /// whose values may themselves contain commas, the join cannot be undone. A response whose
-    /// field section is malformed, or that carries a pseudo-header field other than `:status`,
-    /// never gets here: [`Endpoint::connect`](crate::Endpoint::connect) closes the connection
-    /// with `H3_MESSAGE_ERROR` instead. A field name with upper-case letters makes the section
-    /// malformed, unless the client
+    /// field section is malformed, or that carries a pseudo-header field other than `:status`
+    /// or a `te` field, never gets here: [`Endpoint::connect`](crate::Endpoint::connect)
+    /// closes the connection with `H3_MESSAGE_ERROR` instead. A field name with upper-case
+    /// letters makes the section malformed, unless the client
     /// [accepts upper-case names](crate::config::ClientConfigBuilder::accept_upper_case_header_names).
     pub fn response_headers(&self) -> Option<&Headers> {
         self.session_response

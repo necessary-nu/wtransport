@@ -48,6 +48,13 @@ const PSEUDO_HEADERS: &[&str] = &[
 /// ([`HostMismatch`](Self::HostMismatch)). [`Headers`] knows no authority, so
 /// [`Headers::insert`] takes a `host` field of any value, and a request built from such
 /// headers is refused by a peer that checks it, this crate among them.
+///
+/// A response is held to one rule more as well: it carries no `te` field, whatever its value,
+/// as only a request may (RFC 9114 §4.2).
+/// [`SessionResponse::add`](crate::session::SessionResponse::add) applies it
+/// ([`ConnectionSpecific`](Self::ConnectionSpecific)), and `SessionResponse::try_from` on
+/// receipt. [`Headers`] serves requests and responses alike, so [`Headers::insert`] takes
+/// `te: trailers`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum InvalidHeader {
@@ -74,7 +81,9 @@ pub enum InvalidHeader {
 
     /// The field is connection-specific, which HTTP/3 forbids (RFC 9114 §4.2): `connection`,
     /// `keep-alive`, `proxy-connection`, `transfer-encoding` or `upgrade`, or `te` with a
-    /// value other than `trailers`.
+    /// value other than `trailers`; or, added to a response with
+    /// [`SessionResponse::add`](crate::session::SessionResponse::add), `te` with any value, as
+    /// only a request may carry that field.
     #[error("header field is connection-specific")]
     ConnectionSpecific,
 
@@ -134,6 +143,10 @@ pub enum ReceiveError {
     /// A field is connection-specific, which makes the message malformed (RFC 9114 §4.2):
     /// `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding` or `upgrade`, or
     /// `te` with a value other than `trailers`.
+    ///
+    /// A `te: trailers` field is let through, as a request may carry it; in a response, which
+    /// may not, `SessionResponse::try_from` refuses it
+    /// ([`HeadersParseError::TeInResponse`](crate::session::HeadersParseError::TeInResponse)).
     #[error("field is connection-specific")]
     ConnectionSpecificField,
 
@@ -308,7 +321,8 @@ impl Headers {
     ///   to U+001F but U+0009, U+007F, or U+0080 to U+009F);
     /// - a connection-specific field (RFC 9114 §4.2): `connection`, `keep-alive`,
     ///   `proxy-connection`, `transfer-encoding` or `upgrade`, or `te` with a value other
-    ///   than `trailers`;
+    ///   than `trailers` (a `te` field of any value in a response is refused by
+    ///   `SessionResponse::try_from`, as only a request may carry one);
     /// - a field name or value that is not UTF-8;
     ///
     /// or if it is larger than [`MAX_FIELD_SECTION_SIZE`]. Decoding stops there, so a
@@ -449,7 +463,11 @@ impl Headers {
     ///   horizontal tab (U+0000 to U+001F but U+0009, U+007F, or U+0080 to U+009F);
     /// - [`InvalidHeader::ConnectionSpecific`] if the field is connection-specific: the key
     ///   is `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding` or `upgrade`,
-    ///   or it is `te` and the value is not `trailers`;
+    ///   or it is `te` and the value is not `trailers`. A `te: trailers` field is taken, as
+    ///   the headers may be a request's; it is judged when they go into a response, which may
+    ///   not carry `te`:
+    ///   [`SessionResponse::add`](crate::session::SessionResponse::add) refuses it, and so
+    ///   does `SessionResponse::try_from`;
     /// - [`InvalidHeader::SectionTooLarge`] if the headers would then be larger than
     ///   [`MAX_FIELD_SECTION_SIZE`].
     pub fn insert<K, V>(&mut self, key: K, value: V) -> Result<(), InvalidHeader>
@@ -889,7 +907,8 @@ mod tests {
     }
 
     /// Connection-specific fields are refused on insert and on receipt, in a request and in a
-    /// response, upper-case names lower-cased leniently included; `te: trailers` is not.
+    /// response, upper-case names lower-cased leniently included; `te: trailers`, which a
+    /// request may carry, is not.
     #[test]
     fn connection_specific_fields() {
         let lenient = ReceiveOptions::default().lower_case_names(true);

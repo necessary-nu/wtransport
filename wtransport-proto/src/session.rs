@@ -134,6 +134,11 @@ pub enum HeadersParseError {
     /// A response carries a pseudo-header field other than `:status`.
     #[error("pseudo-header field other than ':status' in a response")]
     PseudoHeaderInResponse,
+
+    /// A response carries a `te` field: HTTP/3 allows one in a request only, so in a response
+    /// it is a connection-specific field, whatever its value (RFC 9114 §4.2).
+    #[error("'te' field in a response")]
+    TeInResponse,
 }
 
 /// A CONNECT WebTransport request.
@@ -574,15 +579,22 @@ impl SessionResponse {
     ///
     /// The response is left as it was, and [`InvalidHeader::PseudoHeader`] if the key starts
     /// with `:`, so that `:status` keeps the status code the response was constructed with;
-    /// or another [`InvalidHeader`] if the key is not a token, the value contains a control
-    /// character other than horizontal tab (U+0000 to U+001F but U+0009, U+007F, or U+0080 to
-    /// U+009F), the field is connection-specific (RFC 9114 §4.2), or the response would be
-    /// larger than [`MAX_FIELD_SECTION_SIZE`].
+    /// [`InvalidHeader::ConnectionSpecific`] if the key is `te`, whatever the value, as only a
+    /// request may carry that field (RFC 9114 §4.2); or another [`InvalidHeader`] if the key
+    /// is not a token, the value contains a control character other than horizontal tab
+    /// (U+0000 to U+001F but U+0009, U+007F, or U+0080 to U+009F), the field is otherwise
+    /// connection-specific, or the response would be larger than [`MAX_FIELD_SECTION_SIZE`].
     pub fn add<K, V>(&mut self, key: K, value: V) -> Result<(), InvalidHeader>
     where
         K: ToString,
         V: ToString,
     {
+        let key = key.to_string();
+
+        if key.eq_ignore_ascii_case("te") {
+            return Err(InvalidHeader::ConnectionSpecific);
+        }
+
         self.headers.insert(key, value)
     }
 
@@ -608,6 +620,10 @@ impl TryFrom<Headers> for SessionResponse {
             .any(|name| name.starts_with(':') && name != ":status")
         {
             return Err(HeadersParseError::PseudoHeaderInResponse);
+        }
+
+        if headers.contains("te") {
+            return Err(HeadersParseError::TeInResponse);
         }
 
         Ok(Self {
@@ -958,6 +974,10 @@ mod tests {
             ("x-note", "a\nb", InvalidHeader::Value),
             ("x-note", "a\u{80}b", InvalidHeader::Value),
             ("x-note", "a\u{9f}b", InvalidHeader::Value),
+            ("te", "trailers", InvalidHeader::ConnectionSpecific),
+            ("TE", "trailers", InvalidHeader::ConnectionSpecific),
+            ("te", "gzip", InvalidHeader::ConnectionSpecific),
+            ("connection", "close", InvalidHeader::ConnectionSpecific),
         ] {
             assert_eq!(response.add(key, value), Err(error), "{key:?}: {value:?}");
         }
@@ -972,6 +992,32 @@ mod tests {
         assert_eq!(received.code(), StatusCode::OK);
         assert_eq!(received.headers().get("x-session-id"), Some("example"));
         assert_eq!(received.headers().as_ref(), response.headers().as_ref());
+    }
+
+    /// RFC 9114 §4.2 allows `te`, with the value `trailers`, in a request only: a response that
+    /// carries it, an interim one included, is malformed.
+    #[test]
+    fn te_only_in_a_request() {
+        for status in ["200", "103", "404"] {
+            let headers = received(&[(":status", status), ("x-a", "1"), ("te", "trailers")]);
+
+            assert!(
+                matches!(
+                    SessionResponse::try_from(headers),
+                    Err(HeadersParseError::TeInResponse)
+                ),
+                "{status}"
+            );
+        }
+
+        let request = SessionRequest::try_from(request_with("te", Some("trailers"))).unwrap();
+        assert_eq!(request.get("te"), Some("trailers"));
+
+        let mut request = SessionRequest::new("https://example.com/").unwrap();
+        request.insert("TE", "trailers").unwrap();
+        let frame = request.headers().generate_frame();
+        let received = SessionRequest::try_from(Headers::with_frame(&frame).unwrap()).unwrap();
+        assert_eq!(received.get("te"), Some("trailers"));
     }
 
     /// A well-formed CONNECT request with `name` set to `value`, or left out if `None`.

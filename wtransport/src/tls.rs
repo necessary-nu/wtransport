@@ -2116,6 +2116,22 @@ mod tests {
         use super::*;
         use std::os::unix::fs::PermissionsExt;
 
+        /// The other tests here see the key file only after `replace_file` has set its mode,
+        /// which hides the mode it was created with. A wider creation mode would let another user
+        /// open the empty file before the mode is set and read the key through that handle
+        /// once it is written.
+        #[test]
+        fn temporary_file_is_created_owner_only() {
+            let directory = temp_dir("created");
+
+            let (_path, file) =
+                create_sibling(&directory.0.join("key.pem"), NewFileMode::OwnerOnly).unwrap();
+
+            // The umask can narrow the mode below `0600`, never widen it.
+            let mode = file.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode & 0o077, 0, "mode {mode:o}");
+        }
+
         #[tokio::test]
         async fn new_file_is_owner_only() {
             let path = TempPath::new("new-key.pem");

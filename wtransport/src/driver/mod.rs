@@ -618,6 +618,14 @@ mod worker {
             mut stream: StreamBiRemoteH3,
             first_frame: Frame<'static>,
         ) -> Result<(), DriverError> {
+            // RFC 9114 §6.1: a server may open bidirectional streams only as an extension
+            // allows, and WebTransport allows only streams that start with its signal, which
+            // never get here.
+            if self.quic_connection.side().is_client() {
+                debug!("Server-initiated bidirectional stream is not WebTransport");
+                return Err(DriverError::Proto(ErrorCode::StreamCreation));
+            }
+
             match first_frame.kind() {
                 FrameKind::Data => {
                     return Err(DriverError::Proto(ErrorCode::FrameUnexpected));
@@ -962,6 +970,34 @@ mod tests {
             assert_refused(send, recv, ErrorCode::RequestRejected).await;
         }
         assert_eq!(quic_connection.close_reason(), None);
+    }
+
+    #[tokio::test]
+    async fn server_initiated_request_stream_closes_the_client_connection() {
+        let (server_connection, client_connection) =
+            quic_connection_pair(quinn::TransportConfig::default()).await;
+        let driver = Driver::init(client_connection);
+
+        let mut buffer = Vec::new();
+        Frame::new_webtransport(session_id(0))
+            .write(&mut buffer)
+            .unwrap();
+        let (mut send, _recv) = server_connection.open_bi().await.unwrap();
+        send.write_all(&buffer).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), driver.accept_bi(session_id(0)))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (_request, _response) = send_headers(&server_connection, &CONNECT).await;
+        let reason = tokio::time::timeout(Duration::from_secs(2), server_connection.closed())
+            .await
+            .unwrap();
+        assert!(matches!(
+            reason,
+            quinn::ConnectionError::ApplicationClosed(close)
+                if close.error_code == varint_w2q(ErrorCode::StreamCreation.to_code())
+        ));
     }
 
     #[tokio::test]

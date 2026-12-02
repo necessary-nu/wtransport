@@ -1042,9 +1042,11 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// The deadline starts when an [`IncomingSession`](crate::endpoint::IncomingSession) is
     /// awaited and ends when it yields the [`SessionRequest`](crate::endpoint::SessionRequest):
     /// within it the client has to complete the QUIC handshake, then send its HTTP/3 SETTINGS and
-    /// its session request. Once it passes, the server closes the connection, with
-    /// `H3_MISSING_SETTINGS` if the SETTINGS never came and `H3_NO_ERROR` if they did, and the
-    /// future resolves to [`ConnectionError::TimedOut`](crate::error::ConnectionError::TimedOut).
+    /// its session request. Once it passes, the future resolves to
+    /// [`ConnectionError::TimedOut`](crate::error::ConnectionError::TimedOut) and the server
+    /// closes the connection: if the QUIC handshake has completed, with `H3_MISSING_SETTINGS` if
+    /// the SETTINGS never came and `H3_NO_ERROR` if they did; if not, quinn abandons the
+    /// connection, which the client sees closed with no HTTP/3 error code.
     /// The [`max_idle_timeout`](Self::max_idle_timeout) does not bound this phase: any packet from
     /// the client, a keep-alive included, restarts it.
     ///

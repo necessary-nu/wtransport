@@ -2826,16 +2826,18 @@ mod tests {
             assert!(stdout.contains(PROBE_DONE), "{stdout}\n{stderr}");
         }
 
-        /// Stores certificates and keys over files of various modes, under the umask the
-        /// parent test started this process with, and checks the modes they end up with.
+        /// Sets the umask the parent test gives, then stores certificates and keys over files
+        /// of various modes and checks the modes they end up with.
         #[tokio::test]
         #[ignore = "run in a child process by the other tests of this module"]
         async fn probe() {
             let Some(umask) = std::env::var_os(PROBE_UMASK) else {
                 return;
             };
-            let umask = u32::from_str_radix(umask.to_str().unwrap(), 8).unwrap();
-            let mode_mask = libc::mode_t::try_from(umask).unwrap();
+            let umask = umask.to_str().unwrap();
+            // `mode_t` is narrower than `u32` on some targets, so it is parsed on its own.
+            let mode_mask = libc::mode_t::from_str_radix(umask, 8).unwrap();
+            let umask = u32::from_str_radix(umask, 8).unwrap();
             // SAFETY: `umask` only swaps the process's file mode creation mask, and this
             // process runs this test alone.
             unsafe { libc::umask(mode_mask) };

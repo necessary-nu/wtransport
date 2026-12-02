@@ -21,6 +21,14 @@ pub enum ConnectionError {
     #[error("connection closed by peer: {0}")]
     ApplicationClosed(ApplicationClose),
 
+    /// The peer aborted the WebTransport session: it reset its CONNECT stream with this HTTP/3
+    /// error code, which draft-ietf-webtrans-http3 lets either side do to end a session, rather
+    /// than closing the session with a code and reason of its own
+    /// ([`ApplicationClosed`](Self::ApplicationClosed)). This side then closed the connection
+    /// with `H3_NO_ERROR`.
+    #[error("session reset by peer with HTTP/3 error code {:#x}", .0.into_inner())]
+    SessionReset(VarInt),
+
     /// The connection was closed by this side, and not because of anything the peer did: by
     /// the application, with [`Connection::close`](crate::Connection::close) or
     /// [`Endpoint::close`](crate::Endpoint::close), or because the task that serves it ended.
@@ -55,6 +63,7 @@ impl ConnectionError {
         match driver_error {
             DriverError::Proto(error_code) => Self::local_h3_error(error_code),
             DriverError::ApplicationClosed(close) => Self::ApplicationClosed(close),
+            DriverError::SessionReset(code) => Self::SessionReset(code),
             DriverError::NotConnected => Self::no_connect(quic_connection),
             DriverError::Abandoned => Self::LocallyClosed,
         }

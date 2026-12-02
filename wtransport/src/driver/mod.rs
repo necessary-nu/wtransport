@@ -36,6 +36,8 @@ use wtransport_proto::settings::Settings;
 pub enum DriverError {
     Proto(ErrorCode),
     ApplicationClosed(ApplicationClose),
+    /// The peer reset its CONNECT stream with this code.
+    SessionReset(VarInt),
     NotConnected,
     /// Every [`Driver`] handle is gone, so nothing takes the session's streams or datagrams any
     /// more. Nothing can read this either: it only tells the worker to close the connection.
@@ -260,9 +262,11 @@ impl Driver {
         let quic_error = self.quic_connection.closed().await;
 
         match self.driver_result.peek() {
-            Some(driver_error @ (DriverError::Proto(_) | DriverError::ApplicationClosed(_))) => {
-                ConnectionError::with_driver_error(driver_error, &self.quic_connection)
-            }
+            Some(
+                driver_error @ (DriverError::Proto(_)
+                | DriverError::ApplicationClosed(_)
+                | DriverError::SessionReset(_)),
+            ) => ConnectionError::with_driver_error(driver_error, &self.quic_connection),
             Some(DriverError::NotConnected | DriverError::Abandoned) | None => quic_error.into(),
         }
     }
@@ -376,7 +380,9 @@ mod worker {
             debug!("Ended with error: {:?}", error);
 
             let close_code = match &error {
-                DriverError::ApplicationClosed(_) => Some(ErrorCode::NoError.to_code()),
+                DriverError::ApplicationClosed(_) | DriverError::SessionReset(_) => {
+                    Some(ErrorCode::NoError.to_code())
+                }
                 DriverError::Proto(error_code) => Some(error_code.to_code()),
                 // Code 0, as quinn closes a connection nothing holds. Here a stream the
                 // application kept may still hold it, which would keep it open with nothing

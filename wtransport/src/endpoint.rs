@@ -1,6 +1,7 @@
 use crate::config::ClientConfig;
 use crate::config::DnsResolver;
 use crate::config::ServerConfig;
+use crate::config::DEFAULT_HANDSHAKE_TIMEOUT;
 use crate::connection::Connection;
 use crate::driver::streams::session::StreamSession;
 use crate::driver::streams::ProtoReadError;
@@ -14,14 +15,17 @@ use quinn::TokioRuntime;
 use std::collections::HashMap;
 use std::future::Future;
 use std::future::IntoFuture;
-use std::marker::PhantomData;
 use std::net::SocketAddr;
 use std::net::SocketAddrV4;
 use std::net::SocketAddrV6;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::task::Context;
 use std::task::Poll;
+use std::time::Duration;
+use tokio::time::error::Elapsed;
 use tracing::debug;
 use url::Host;
 use url::Url;
@@ -42,7 +46,7 @@ pub mod endpoint_side {
     ///
     /// Use [`Endpoint::server`] to create and server-endpoint.
     pub struct Server {
-        pub(super) _marker: PhantomData<()>,
+        pub(super) handshake_timeout: Mutex<Option<Duration>>,
     }
 
     /// Type of endpoint opening a WebTransport connection.
@@ -50,6 +54,7 @@ pub mod endpoint_side {
     /// Use [`Endpoint::client`] to create and client-endpoint.
     pub struct Client {
         pub(super) dns_resolver: Arc<dyn DnsResolver + Send + Sync>,
+        pub(super) handshake_timeout: Option<Duration>,
     }
 }
 
@@ -138,12 +143,15 @@ impl Endpoint<endpoint_side::Server> {
         Ok(Self {
             endpoint,
             side: endpoint_side::Server {
-                _marker: PhantomData,
+                handshake_timeout: Mutex::new(server_config.handshake_timeout),
             },
         })
     }
 
     /// Get the next incoming connection attempt from a client.
+    ///
+    /// The [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) starts
+    /// once the returned [`IncomingSession`] is awaited.
     pub async fn accept(&self) -> IncomingSession {
         let quic_incoming = self
             .endpoint
@@ -153,12 +161,16 @@ impl Endpoint<endpoint_side::Server> {
 
         debug!("New incoming QUIC connection");
 
-        IncomingSession(quic_incoming)
+        IncomingSession(quic_incoming, self.handshake_timeout())
     }
 
     /// Reloads the server configuration.
     ///
     /// Useful for e.g. refreshing TLS certificates without disrupting existing connections.
+    ///
+    /// The [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) of
+    /// `server_config` applies to the incoming sessions [`accept`](Self::accept) returns from
+    /// then on.
     ///
     /// # Arguments
     ///
@@ -175,7 +187,21 @@ impl Endpoint<endpoint_side::Server> {
         let quic_config = server_config.quic_config;
         self.endpoint.set_server_config(Some(quic_config));
 
+        *self
+            .side
+            .handshake_timeout
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = server_config.handshake_timeout;
+
         Ok(())
+    }
+
+    fn handshake_timeout(&self) -> Option<Duration> {
+        *self
+            .side
+            .handshake_timeout
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -195,6 +221,7 @@ impl Endpoint<endpoint_side::Client> {
             endpoint,
             side: endpoint_side::Client {
                 dns_resolver: client_config.dns_resolver,
+                handshake_timeout: client_config.handshake_timeout,
             },
         })
     }
@@ -254,6 +281,12 @@ impl Endpoint<endpoint_side::Client> {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConnectingError::ConnectionError`] with [`ConnectionError::TimedOut`] if the
+    /// connection is not established within the
+    /// [`handshake_timeout`](crate::config::ClientConfigBuilder::handshake_timeout).
     pub async fn connect<O>(&self, options: O) -> Result<Connection, ConnectingError>
     where
         O: IntoConnectOptions,
@@ -269,6 +302,24 @@ impl Endpoint<endpoint_side::Client> {
             ));
         }
 
+        let mut progress = HandshakeProgress::default();
+        let connecting = self.connect_url(url, options.additional_headers, &mut progress);
+
+        match within(self.side.handshake_timeout, connecting).await {
+            Ok(result) => result,
+            Err(Elapsed { .. }) => {
+                progress.expire();
+                Err(ConnectingError::ConnectionError(ConnectionError::TimedOut))
+            }
+        }
+    }
+
+    async fn connect_url(
+        &self,
+        url: Url,
+        additional_headers: HashMap<String, String>,
+        progress: &mut HandshakeProgress,
+    ) -> Result<Connection, ConnectingError> {
         let host = url.host().expect("https scheme must have an host");
         let port = url.port().unwrap_or(443);
 
@@ -302,6 +353,7 @@ impl Endpoint<endpoint_side::Client> {
             .map_err(|connection_error| {
                 ConnectingError::ConnectionError(connection_error.into())
             })?;
+        progress.quic_connection = Some(quic_connection.clone());
 
         let driver = Driver::init(quic_connection.clone());
 
@@ -311,6 +363,7 @@ impl Endpoint<endpoint_side::Client> {
                 &quic_connection,
             ))
         })?;
+        progress.settings_received = true;
 
         if !server_supports_webtransport(&settings) {
             return Err(ConnectingError::ConnectionError(requirements_not_met(
@@ -321,7 +374,7 @@ impl Endpoint<endpoint_side::Client> {
         let mut session_request_proto =
             SessionRequestProto::new(url.as_ref()).expect("Url has been already validate");
 
-        for (k, v) in options.additional_headers {
+        for (k, v) in additional_headers {
             session_request_proto
                 .insert(k.clone(), v)
                 .map_err(|ReservedHeader| ConnectingError::ReservedHeader(k))?;
@@ -544,8 +597,11 @@ type DynFutureIncomingSession =
 
 /// [`IntoFuture`] for an in-progress incoming connection attempt.
 ///
-/// Created by [`Endpoint::accept`].
-pub struct IncomingSession(pub(crate) quinn::Incoming);
+/// Created by [`Endpoint::accept`]. The future it gives resolves to
+/// [`ConnectionError::TimedOut`] if the client has not requested its session within the
+/// endpoint's [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout),
+/// counted from when the future is first polled.
+pub struct IncomingSession(pub(crate) quinn::Incoming, Option<Duration>);
 
 impl IncomingSession {
     /// The peer's UDP address.
@@ -586,7 +642,7 @@ impl IntoFuture for IncomingSession {
     type Output = Result<SessionRequest, ConnectionError>;
 
     fn into_future(self) -> Self::IntoFuture {
-        IncomingSessionFuture::new(self.0)
+        IncomingSessionFuture::handshake(self.0, self.1)
     }
 }
 
@@ -600,10 +656,14 @@ impl IncomingSessionFuture {
     ///
     /// The returned future resolves to a [`SessionRequest`] once the QUIC connection
     /// is established and the WebTransport session has been accepted.
+    ///
+    /// With no endpoint configuration to take it from, it applies the default
+    /// [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) of 10
+    /// seconds.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_quic_incoming(quic_incoming: quinn::Incoming) -> Self {
-        Self::new(quic_incoming)
+        Self::handshake(quic_incoming, Some(DEFAULT_HANDSHAKE_TIMEOUT))
     }
 
     /// Creates a future from [`quinn::Connecting`].
@@ -613,28 +673,56 @@ impl IncomingSessionFuture {
     ///
     /// The returned future resolves to a [`SessionRequest`] once the QUIC connection
     /// is established and the WebTransport session has been accepted.
+    ///
+    /// With no endpoint configuration to take it from, it applies the default
+    /// [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) of 10
+    /// seconds.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_quic_connecting(quic_connecting: quinn::Connecting) -> Self {
+        Self::handshake(quic_connecting, Some(DEFAULT_HANDSHAKE_TIMEOUT))
+    }
+
+    /// Completes the QUIC handshake of `connecting`, then waits for the client's SETTINGS and
+    /// session request, all within `handshake_timeout` of the future's first poll.
+    fn handshake<C>(connecting: C, handshake_timeout: Option<Duration>) -> Self
+    where
+        C: IntoFuture<Output = Result<quinn::Connection, quinn::ConnectionError>>
+            + Send
+            + Sync
+            + 'static,
+        C::IntoFuture: Send + Sync,
+    {
         Self(Box::pin(async move {
-            let quic_connection = quic_connecting.await?;
-            Self::accept(quic_connection).await
+            let mut progress = HandshakeProgress::default();
+            let accepting = Self::accept(connecting, &mut progress);
+
+            match within(handshake_timeout, accepting).await {
+                Ok(result) => result,
+                Err(Elapsed { .. }) => {
+                    progress.expire();
+                    Err(ConnectionError::TimedOut)
+                }
+            }
         }))
     }
 
-    fn new(quic_incoming: quinn::Incoming) -> Self {
-        Self(Box::pin(async move {
-            let quic_connection = quic_incoming.await?;
-            Self::accept(quic_connection).await
-        }))
-    }
+    async fn accept<C>(
+        connecting: C,
+        progress: &mut HandshakeProgress,
+    ) -> Result<SessionRequest, ConnectionError>
+    where
+        C: IntoFuture<Output = Result<quinn::Connection, quinn::ConnectionError>>,
+    {
+        let quic_connection = connecting.await?;
+        progress.quic_connection = Some(quic_connection.clone());
 
-    async fn accept(quic_connection: quinn::Connection) -> Result<SessionRequest, ConnectionError> {
         let driver = Driver::init(quic_connection.clone());
 
         let settings = driver.accept_settings().await.map_err(|driver_error| {
             ConnectionError::with_driver_error(driver_error, &quic_connection)
         })?;
+        progress.settings_received = true;
 
         // Any session would be malformed, and the connection carries nothing else.
         if !client_supports_webtransport(&settings) {
@@ -842,16 +930,290 @@ fn requirements_not_met(quic_connection: &quinn::Connection) -> ConnectionError 
     ConnectionError::local_h3_error(ErrorCode::RequirementsNotMet)
 }
 
+fn close_with(quic_connection: &quinn::Connection, error_code: ErrorCode) {
+    quic_connection.close(varint_w2q(error_code.to_code()), b"");
+}
+
+/// Runs `future` to completion, or until `timeout` has passed since the first poll.
+async fn within<F>(timeout: Option<Duration>, future: F) -> Result<F::Output, Elapsed>
+where
+    F: Future,
+{
+    match timeout {
+        Some(timeout) => tokio::time::timeout(timeout, future).await,
+        None => Ok(future.await),
+    }
+}
+
+/// How far a handshake has got, kept apart from the handshake's future so that it outlives the
+/// future when the deadline drops it.
+#[derive(Default)]
+struct HandshakeProgress {
+    quic_connection: Option<quinn::Connection>,
+    settings_received: bool,
+}
+
+impl HandshakeProgress {
+    /// Closes the connection of a handshake whose deadline has passed.
+    ///
+    /// A connection still in its QUIC handshake has no handle here: quinn closes it once the
+    /// deadline has dropped its last handle.
+    fn expire(self) {
+        let Some(quic_connection) = self.quic_connection else {
+            return;
+        };
+
+        let error_code = if self.settings_received {
+            ErrorCode::NoError
+        } else {
+            ErrorCode::MissingSettings
+        };
+        close_with(&quic_connection, error_code);
+    }
+}
+
 #[cfg(all(test, feature = "self-signed"))]
 mod tests {
     use super::*;
+    use crate::config::DnsLookupFuture;
     use crate::test_utils::open_client_control_stream;
+    use crate::test_utils::plain_quic_client;
     use crate::test_utils::quic_connection_pair;
+    use crate::tls::CertificateChain;
     use crate::tls::Identity;
     use std::time::Duration;
+    use std::time::Instant;
+    use tokio::task::JoinHandle;
     use wtransport_proto::bytes::BytesWriter;
     use wtransport_proto::frame::Frame;
     use wtransport_proto::stream_header::StreamHeader;
+
+    /// Handshake timeout of the tests that let it pass.
+    const DEADLINE: Duration = Duration::from_millis(400);
+
+    fn loopback() -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], 0))
+    }
+
+    /// The server's handshake for a QUIC connection that is already established, with no
+    /// deadline.
+    fn accept_established(quic_connection: quinn::Connection) -> IncomingSessionFuture {
+        IncomingSessionFuture::handshake(std::future::ready(Ok(quic_connection)), None)
+    }
+
+    /// A server endpoint with `handshake_timeout`, and the certificate chain its clients are to
+    /// trust.
+    fn server_with_handshake_timeout(
+        handshake_timeout: Option<Duration>,
+    ) -> (Endpoint<endpoint_side::Server>, CertificateChain) {
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+        let certificate_chain = identity.certificate_chain().clone();
+        let server = Endpoint::server(
+            ServerConfig::builder()
+                .with_bind_address(loopback())
+                .with_identity(identity)
+                .unwrap()
+                .handshake_timeout(handshake_timeout)
+                .build(),
+        )
+        .unwrap();
+        (server, certificate_chain)
+    }
+
+    /// A transport configuration that keeps a connection alive however long the peer is silent.
+    fn keep_alive() -> quinn::TransportConfig {
+        let mut transport_config = quinn::TransportConfig::default();
+        transport_config.keep_alive_interval(Some(Duration::from_millis(100)));
+        transport_config
+    }
+
+    async fn assert_closed_with(connection: &quinn::Connection, error_code: ErrorCode) {
+        let reason = tokio::time::timeout(Duration::from_secs(1), connection.closed())
+            .await
+            .expect("the peer closes the connection");
+        assert!(
+            matches!(
+                &reason,
+                quinn::ConnectionError::ApplicationClosed(close)
+                    if close.error_code == varint_w2q(error_code.to_code())
+            ),
+            "{reason:?}"
+        );
+    }
+
+    /// A plain QUIC client connected to a server endpoint, and the server's side of the
+    /// handshake, awaited in a task of its own.
+    struct PlainHandshake {
+        _client: quinn::Endpoint,
+        connection: quinn::Connection,
+        server_side: JoinHandle<Result<SessionRequest, ConnectionError>>,
+        started: Instant,
+    }
+
+    impl PlainHandshake {
+        async fn start(
+            server: &Endpoint<endpoint_side::Server>,
+            certificate_chain: &CertificateChain,
+            transport_config: quinn::TransportConfig,
+        ) -> Self {
+            let client = plain_quic_client(certificate_chain, transport_config);
+            let connecting = client
+                .connect(server.local_addr().unwrap(), "localhost")
+                .unwrap();
+
+            let incoming = server.accept().await;
+            let started = Instant::now();
+            let server_side = tokio::spawn(incoming.into_future());
+            let connection = connecting.await.unwrap();
+
+            Self {
+                _client: client,
+                connection,
+                server_side,
+                started,
+            }
+        }
+
+        /// Waits for the server's side of the handshake, returning its result and how long it
+        /// took at least.
+        async fn server_result(&mut self) -> (Result<SessionRequest, ConnectionError>, Duration) {
+            let result = tokio::time::timeout(Duration::from_secs(2), &mut self.server_side)
+                .await
+                .expect("the server's handshake ends")
+                .unwrap();
+            (result, self.started.elapsed())
+        }
+    }
+
+    #[tokio::test]
+    async fn server_handshake_times_out_without_settings() {
+        let (server, certificate_chain) = server_with_handshake_timeout(Some(DEADLINE));
+        let mut handshake = PlainHandshake::start(&server, &certificate_chain, keep_alive()).await;
+
+        let (result, elapsed) = handshake.server_result().await;
+
+        assert!(matches!(result, Err(ConnectionError::TimedOut)));
+        assert!(elapsed >= DEADLINE, "{elapsed:?}");
+        assert_closed_with(&handshake.connection, ErrorCode::MissingSettings).await;
+    }
+
+    #[tokio::test]
+    async fn server_handshake_times_out_without_session_request() {
+        let (server, certificate_chain) = server_with_handshake_timeout(Some(DEADLINE));
+        let mut handshake = PlainHandshake::start(&server, &certificate_chain, keep_alive()).await;
+        let _control = open_client_control_stream(&handshake.connection).await;
+
+        let (result, elapsed) = handshake.server_result().await;
+
+        assert!(matches!(result, Err(ConnectionError::TimedOut)));
+        assert!(elapsed >= DEADLINE, "{elapsed:?}");
+        assert_closed_with(&handshake.connection, ErrorCode::NoError).await;
+    }
+
+    #[tokio::test]
+    async fn server_handshake_without_timeout_waits_for_the_client() {
+        let (server, certificate_chain) = server_with_handshake_timeout(None);
+        let mut handshake = PlainHandshake::start(&server, &certificate_chain, keep_alive()).await;
+
+        let waited = tokio::time::timeout(3 * DEADLINE, &mut handshake.server_side).await;
+
+        assert!(waited.is_err());
+        assert_eq!(handshake.connection.close_reason(), None);
+    }
+
+    #[tokio::test]
+    async fn reloaded_handshake_timeout_applies_to_later_accepts() {
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+        let certificate_chain = identity.certificate_chain().clone();
+        let config = |handshake_timeout| {
+            ServerConfig::builder()
+                .with_bind_address(loopback())
+                .with_identity(identity.clone_identity())
+                .unwrap()
+                .handshake_timeout(handshake_timeout)
+                .build()
+        };
+        let server = Endpoint::server(config(None)).unwrap();
+        server.reload_config(config(Some(DEADLINE)), false).unwrap();
+
+        let mut handshake = PlainHandshake::start(&server, &certificate_chain, keep_alive()).await;
+        let (result, _) = handshake.server_result().await;
+
+        assert!(matches!(result, Err(ConnectionError::TimedOut)));
+    }
+
+    #[tokio::test]
+    async fn client_handshake_times_out_without_settings() {
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+        let hash = identity.certificate_chain().as_slice()[0].hash();
+        // A plain QUIC server: it completes the handshake, with the HTTP/3 ALPN, then stays
+        // silent.
+        let quic_config = ServerConfig::builder()
+            .with_bind_address(loopback())
+            .with_identity(identity)
+            .unwrap()
+            .build()
+            .quic_config;
+        let server = quinn::Endpoint::server(quic_config, loopback()).unwrap();
+        let url = format!("https://{}/", server.local_addr().unwrap());
+
+        let client = Endpoint::client(
+            ClientConfig::builder()
+                .with_bind_address(loopback())
+                .with_server_certificate_hashes([hash])
+                .handshake_timeout(Some(DEADLINE))
+                .build(),
+        )
+        .unwrap();
+
+        let started = Instant::now();
+        let (connected, server_connection) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(client.connect(url), async {
+                server.accept().await.unwrap().await.unwrap()
+            })
+        })
+        .await
+        .expect("connect ends");
+
+        assert!(matches!(
+            connected,
+            Err(ConnectingError::ConnectionError(ConnectionError::TimedOut))
+        ));
+        assert!(started.elapsed() >= DEADLINE);
+        assert_closed_with(&server_connection, ErrorCode::MissingSettings).await;
+    }
+
+    #[derive(Debug)]
+    struct UnresponsiveResolver;
+
+    impl DnsResolver for UnresponsiveResolver {
+        fn resolve(&self, _host: &str) -> Pin<Box<dyn DnsLookupFuture>> {
+            Box::pin(std::future::pending::<std::io::Result<Option<SocketAddr>>>())
+        }
+    }
+
+    #[tokio::test]
+    async fn client_handshake_times_out_resolving_the_server_name() {
+        let client = Endpoint::client(
+            ClientConfig::builder()
+                .with_bind_address(loopback())
+                .with_server_certificate_hashes([])
+                .handshake_timeout(Some(DEADLINE))
+                .dns_resolver(UnresponsiveResolver)
+                .build(),
+        )
+        .unwrap();
+
+        let connected =
+            tokio::time::timeout(Duration::from_secs(2), client.connect("https://localhost/"))
+                .await
+                .expect("connect ends");
+
+        assert!(matches!(
+            connected,
+            Err(ConnectingError::ConnectionError(ConnectionError::TimedOut))
+        ));
+    }
 
     #[tokio::test]
     async fn client_can_read_connect_response_headers() {
@@ -960,7 +1322,7 @@ mod tests {
         let (quic_connection, client_connection) =
             quic_connection_pair(quinn::TransportConfig::default()).await;
 
-        let server = tokio::spawn(IncomingSessionFuture::accept(quic_connection));
+        let server = tokio::spawn(accept_established(quic_connection));
 
         // SETTINGS without SETTINGS_H3_DATAGRAM, then a CONNECT request.
         let mut control = client_connection.open_uni().await.unwrap();
@@ -1012,13 +1374,11 @@ mod tests {
             .unwrap();
         request.write_all(&buffer).await.unwrap();
 
-        let session_request = tokio::time::timeout(
-            Duration::from_secs(5),
-            IncomingSessionFuture::accept(quic_connection),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let session_request =
+            tokio::time::timeout(Duration::from_secs(5), accept_established(quic_connection))
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(session_request.path(), "/session");
     }
 

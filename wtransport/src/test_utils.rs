@@ -1,6 +1,7 @@
 use crate::config::ClientConfig;
 use crate::config::ServerConfig;
 use crate::tls::client::build_default_tls_config;
+use crate::tls::CertificateChain;
 use crate::tls::Identity;
 use crate::Connection;
 use crate::Endpoint;
@@ -12,19 +13,40 @@ use std::time::Duration;
 use wtransport_proto::settings::Settings;
 use wtransport_proto::stream_header::StreamHeader;
 
+/// Creates a plain QUIC client endpoint, bound to the loopback address, that trusts the
+/// certificates of `certificate_chain` and connects with `transport_config`.
+///
+/// The endpoint runs on the Tokio runtime it is created on, and each connection on the one
+/// that `connect` is called on.
+pub(crate) fn plain_quic_client(
+    certificate_chain: &CertificateChain,
+    transport_config: quinn::TransportConfig,
+) -> quinn::Endpoint {
+    let mut root_store = RootCertStore::empty();
+    for certificate in certificate_chain.as_slice() {
+        root_store
+            .add(CertificateDer::from(certificate.der().to_vec()))
+            .unwrap();
+    }
+
+    let tls_config = build_default_tls_config(Arc::new(root_store), None);
+    let mut client_config = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(tls_config).unwrap(),
+    ));
+    client_config.transport_config(Arc::new(transport_config));
+
+    let mut client = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    client.set_default_client_config(client_config);
+    client
+}
+
 /// Connects a plain QUIC client to a server [`Endpoint`], returning the server's and
 /// the client's side of the connection.
 pub(crate) async fn quic_connection_pair(
     transport_config: quinn::TransportConfig,
 ) -> (quinn::Connection, quinn::Connection) {
     let identity = Identity::self_signed(["localhost"]).unwrap();
-
-    let mut root_store = RootCertStore::empty();
-    for certificate in identity.certificate_chain().as_slice() {
-        root_store
-            .add(CertificateDer::from(certificate.der().to_vec()))
-            .unwrap();
-    }
+    let client = plain_quic_client(identity.certificate_chain(), transport_config);
 
     let server = Endpoint::server(
         ServerConfig::builder()
@@ -35,15 +57,6 @@ pub(crate) async fn quic_connection_pair(
     )
     .unwrap();
     let server_address = server.local_addr().unwrap();
-
-    let tls_config = build_default_tls_config(Arc::new(root_store), None);
-    let mut client_config = quinn::ClientConfig::new(Arc::new(
-        quinn::crypto::rustls::QuicClientConfig::try_from(tls_config).unwrap(),
-    ));
-    client_config.transport_config(Arc::new(transport_config));
-
-    let mut client = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
-    client.set_default_client_config(client_config);
 
     let connecting = client.connect(server_address, "localhost").unwrap();
     let quic_connection = server.accept().await.0.await.unwrap();

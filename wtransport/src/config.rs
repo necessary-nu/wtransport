@@ -142,6 +142,9 @@ pub enum Ipv6DualStackConfig {
 /// Invalid idle timeout.
 pub struct InvalidIdleTimeout;
 
+/// Handshake timeout of every configuration whose builder was not given one.
+pub(crate) const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Connection receive window of the transport configuration the builders create: eight of
 /// quinn's default 1.25 MB stream receive windows, the same ratio quinn uses for its send
 /// window.
@@ -249,6 +252,7 @@ fn default_alpn(alpn_protocols: &mut Vec<Vec<u8>>) {
 ///
 /// - [`max_idle_timeout`](ServerConfigBuilder::max_idle_timeout)
 /// - [`keep_alive_interval`](ServerConfigBuilder::keep_alive_interval)
+/// - [`handshake_timeout`](ServerConfigBuilder::handshake_timeout)
 /// - [`allow_migration`](ServerConfigBuilder::allow_migration)
 /// - [`receive_window`](ServerConfigBuilder::receive_window)
 /// - [`stream_receive_window`](ServerConfigBuilder::stream_receive_window)
@@ -275,6 +279,7 @@ pub struct ServerConfig {
     pub(crate) bind_address_config: BindAddressConfig,
     pub(crate) endpoint_config: quinn::EndpointConfig,
     pub(crate) quic_config: quinn::ServerConfig,
+    pub(crate) handshake_timeout: Option<Duration>,
 }
 
 impl ServerConfig {
@@ -283,6 +288,22 @@ impl ServerConfig {
     /// For more information, see the [`ServerConfigBuilder`] documentation.
     pub fn builder() -> ServerConfigBuilder<states::WantsBindAddress> {
         ServerConfigBuilder::default()
+    }
+
+    /// Returns the handshake timeout.
+    ///
+    /// See [`ServerConfigBuilder::handshake_timeout`].
+    pub fn handshake_timeout(&self) -> Option<Duration> {
+        self.handshake_timeout
+    }
+
+    /// Sets the handshake timeout, `None` removing it.
+    ///
+    /// See [`ServerConfigBuilder::handshake_timeout`]. A configuration from
+    /// [`build_with_quic_config`](ServerConfigBuilder::build_with_quic_config) starts with the
+    /// default of 10 seconds.
+    pub fn set_handshake_timeout(&mut self, timeout: Option<Duration>) {
+        self.handshake_timeout = timeout;
     }
 
     /// Returns a reference to the inner QUIC endpoint configuration.
@@ -607,6 +628,12 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     /// endpoint buffer a full stream receive window on every stream it may open (about 250 MB
     /// per connection with quinn's defaults) before the application reads anything. Bound it
     /// with [`QuicTransportConfig::receive_window`].
+    ///
+    /// # Handshake timeout
+    ///
+    /// The configuration gets the default
+    /// [`handshake_timeout`](ServerConfigBuilder::handshake_timeout) of 10 seconds. Change it with
+    /// [`ServerConfig::set_handshake_timeout`].
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn build_with_quic_config(self, quic_config: QuicServerConfig) -> ServerConfig {
@@ -614,6 +641,7 @@ impl ServerConfigBuilder<states::WantsIdentity> {
             bind_address_config: self.0.bind_address_config,
             endpoint_config: quinn::EndpointConfig::default(),
             quic_config,
+            handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
         }
     }
 
@@ -629,6 +657,7 @@ impl ServerConfigBuilder<states::WantsIdentity> {
             endpoint_config,
             transport_config,
             migration: true,
+            handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
         })
     }
 }
@@ -655,6 +684,7 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
             bind_address_config: self.0.bind_address_config,
             endpoint_config: self.0.endpoint_config,
             quic_config,
+            handshake_timeout: self.0.handshake_timeout,
         }
     }
 
@@ -688,6 +718,24 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// [`max_idle_timeout`](Self::max_idle_timeout) of both peers to be effective.
     pub fn keep_alive_interval(mut self, interval: Option<Duration>) -> Self {
         self.0.transport_config.keep_alive_interval(interval);
+        self
+    }
+
+    /// Maximum time a client has to request its WebTransport session.
+    ///
+    /// The deadline starts when an [`IncomingSession`](crate::endpoint::IncomingSession) is
+    /// awaited and ends when it yields the [`SessionRequest`](crate::endpoint::SessionRequest):
+    /// within it the client has to complete the QUIC handshake, then send its HTTP/3 SETTINGS and
+    /// its session request. Once it passes, the server closes the connection, with
+    /// `H3_MISSING_SETTINGS` if the SETTINGS never came and `H3_NO_ERROR` if they did, and the
+    /// future resolves to [`ConnectionError::TimedOut`](crate::error::ConnectionError::TimedOut).
+    /// The [`max_idle_timeout`](Self::max_idle_timeout) does not bound this phase: any packet from
+    /// the client, a keep-alive included, restarts it.
+    ///
+    /// The default is 10 seconds. `None` removes the deadline: a client can then hold a
+    /// connection, and the task awaiting it, for as long as it keeps the connection alive.
+    pub fn handshake_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.0.handshake_timeout = timeout;
         self
     }
 
@@ -858,6 +906,7 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
 ///
 /// - [`max_idle_timeout`](ClientConfigBuilder::max_idle_timeout)
 /// - [`keep_alive_interval`](ClientConfigBuilder::keep_alive_interval)
+/// - [`handshake_timeout`](ClientConfigBuilder::handshake_timeout)
 /// - [`receive_window`](ClientConfigBuilder::receive_window)
 /// - [`stream_receive_window`](ClientConfigBuilder::stream_receive_window)
 /// - [`max_concurrent_bidi_streams`](ClientConfigBuilder::max_concurrent_bidi_streams)
@@ -883,6 +932,7 @@ pub struct ClientConfig {
     pub(crate) endpoint_config: quinn::EndpointConfig,
     pub(crate) quic_config: quinn::ClientConfig,
     pub(crate) dns_resolver: Arc<dyn DnsResolver + Send + Sync>,
+    pub(crate) handshake_timeout: Option<Duration>,
 }
 
 impl ClientConfig {
@@ -901,6 +951,22 @@ impl ClientConfig {
         R: DnsResolver + Send + Sync + 'static,
     {
         self.dns_resolver = Arc::new(dns_resolver);
+    }
+
+    /// Returns the handshake timeout.
+    ///
+    /// See [`ClientConfigBuilder::handshake_timeout`].
+    pub fn handshake_timeout(&self) -> Option<Duration> {
+        self.handshake_timeout
+    }
+
+    /// Sets the handshake timeout, `None` removing it.
+    ///
+    /// See [`ClientConfigBuilder::handshake_timeout`]. A configuration from
+    /// [`build_with_quic_config`](ClientConfigBuilder::build_with_quic_config) starts with the
+    /// default of 10 seconds.
+    pub fn set_handshake_timeout(&mut self, timeout: Option<Duration>) {
+        self.handshake_timeout = timeout;
     }
 
     /// Returns a reference to the inner QUIC endpoint configuration.
@@ -1247,6 +1313,12 @@ impl ClientConfigBuilder<states::WantsRootStore> {
     /// this endpoint buffer a full stream receive window on every stream it may open (about
     /// 250 MB per connection with quinn's defaults) before the application reads anything.
     /// Bound it with [`QuicTransportConfig::receive_window`].
+    ///
+    /// # Handshake timeout
+    ///
+    /// The configuration gets the default
+    /// [`handshake_timeout`](ClientConfigBuilder::handshake_timeout) of 10 seconds. Change it with
+    /// [`ClientConfig::set_handshake_timeout`].
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn build_with_quic_config(self, quic_config: QuicClientConfig) -> ClientConfig {
@@ -1255,6 +1327,7 @@ impl ClientConfigBuilder<states::WantsRootStore> {
             endpoint_config: quinn::EndpointConfig::default(),
             quic_config,
             dns_resolver: Arc::<TokioDnsResolver>::default(),
+            handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
         }
     }
 
@@ -1270,6 +1343,7 @@ impl ClientConfigBuilder<states::WantsRootStore> {
             endpoint_config,
             transport_config,
             dns_resolver: Arc::<TokioDnsResolver>::default(),
+            handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
         })
     }
 }
@@ -1293,6 +1367,7 @@ impl ClientConfigBuilder<states::WantsTransportConfigClient> {
             endpoint_config: self.0.endpoint_config,
             quic_config,
             dns_resolver: self.0.dns_resolver,
+            handshake_timeout: self.0.handshake_timeout,
         }
     }
 
@@ -1326,6 +1401,25 @@ impl ClientConfigBuilder<states::WantsTransportConfigClient> {
     /// [`max_idle_timeout`](Self::max_idle_timeout) of both peers to be effective.
     pub fn keep_alive_interval(mut self, interval: Option<Duration>) -> Self {
         self.0.transport_config.keep_alive_interval(interval);
+        self
+    }
+
+    /// Maximum time [`Endpoint::connect`](crate::Endpoint::connect) may take once it has parsed
+    /// the URL.
+    ///
+    /// The deadline covers resolving the server's name, the QUIC handshake, the server's HTTP/3
+    /// SETTINGS and its answer to the session request. Once it passes, the client closes the
+    /// connection if there is one, with `H3_MISSING_SETTINGS` if the SETTINGS never came and
+    /// `H3_NO_ERROR` if they did, and `connect` returns
+    /// [`ConnectingError::ConnectionError`](crate::error::ConnectingError::ConnectionError) with
+    /// [`ConnectionError::TimedOut`](crate::error::ConnectionError::TimedOut). The
+    /// [`max_idle_timeout`](Self::max_idle_timeout) does not bound this phase: any packet from
+    /// the server, a keep-alive included, restarts it.
+    ///
+    /// The default is 10 seconds. `None` removes the deadline: a server can then hold `connect`
+    /// for as long as it keeps the connection alive.
+    pub fn handshake_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.0.handshake_timeout = timeout;
         self
     }
 
@@ -1495,6 +1589,7 @@ pub mod states {
         pub(super) endpoint_config: quinn::EndpointConfig,
         pub(super) transport_config: quinn::TransportConfig,
         pub(super) migration: bool,
+        pub(super) handshake_timeout: Option<Duration>,
     }
 
     /// Config builder state where transport properties can be set.
@@ -1504,6 +1599,7 @@ pub mod states {
         pub(super) endpoint_config: quinn::EndpointConfig,
         pub(super) transport_config: quinn::TransportConfig,
         pub(super) dns_resolver: Arc<dyn DnsResolver + Send + Sync>,
+        pub(super) handshake_timeout: Option<Duration>,
     }
 }
 

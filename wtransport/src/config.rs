@@ -145,17 +145,37 @@ pub struct InvalidIdleTimeout;
 /// A TLS configuration that cannot secure QUIC connections.
 ///
 /// Returned by the configuration builders' `with_custom_tls` and
-/// `with_custom_tls_and_transport` methods. Its message says what rustls or quinn refused.
-#[derive(Debug, thiserror::Error)]
-#[error("TLS configuration cannot secure QUIC connections: {0}")]
+/// `with_custom_tls_and_transport` methods. Its message says why. When rustls refused the
+/// configuration, the [`rustls::Error`] is its [`source`](std::error::Error::source), which
+/// the message does not repeat: print the error chain, as `anyhow`'s `{:#}` does, to see it.
+#[derive(Debug)]
 pub struct InvalidTlsConfig(TlsConfigRefusal);
 
 #[derive(Debug, thiserror::Error)]
 enum TlsConfigRefusal {
-    #[error("{0}")]
+    #[error("rustls refuses it for QUIC")]
     Rustls(rustls::Error),
     #[error("no TLS13_AES_128_GCM_SHA256 cipher suite, which protects QUIC initial packets")]
     NoInitialCipherSuite,
+}
+
+impl Display for InvalidTlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "TLS configuration cannot secure QUIC connections: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for InvalidTlsConfig {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.0 {
+            TlsConfigRefusal::Rustls(error) => Some(error),
+            TlsConfigRefusal::NoInitialCipherSuite => None,
+        }
+    }
 }
 
 /// Server name of the QUIC connection a client TLS configuration is checked with. The `.invalid`
@@ -3770,6 +3790,33 @@ mod tests {
         assert!(client()
             .with_custom_tls_and_transport(no_initial_suite_client, QuicTransportConfig::default())
             .is_err());
+    }
+
+    #[test]
+    fn rustls_refusal_is_the_source_of_invalid_tls_config_and_not_in_its_message() {
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+        let mut tcp_early_data = server_tls(identity, &[]);
+        tcp_early_data.max_early_data_size = 16_384;
+
+        let error = ServerConfig::builder()
+            .with_bind_address(localhost())
+            .with_custom_tls(tcp_early_data)
+            .err()
+            .unwrap();
+
+        let source = std::error::Error::source(&error)
+            .and_then(|source| source.downcast_ref::<rustls::Error>());
+        let Some(rustls::Error::General(reason)) = source else {
+            panic!("{error:?}");
+        };
+        assert_eq!(
+            reason,
+            "QUIC sessions must set a max early data of 0 or 2^32-1"
+        );
+        assert_eq!(
+            error.to_string(),
+            "TLS configuration cannot secure QUIC connections: rustls refuses it for QUIC"
+        );
     }
 
     #[tokio::test]

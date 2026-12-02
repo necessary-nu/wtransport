@@ -170,37 +170,35 @@ impl PrivateKey {
 
     /// Stores the private key in PEM format into a file asynchronously.
     ///
-    /// If the file does not exist, it will be created. If the file exists,
-    /// its contents will be truncated before writing.
+    /// If the file does not exist, it will be created. If the file exists, it is replaced.
     ///
-    /// On Unix the file is readable and writable by its owner only (mode `0600`):
-    /// a new file is created with that mode, and an existing file is narrowed to it
-    /// before it is truncated and the key is written. If the permissions of an existing
-    /// file cannot be changed (for instance, it belongs to another user), an error is
-    /// returned and the file is left untouched.
+    /// On Unix the key is never in a file that others can read, and `filepath` names either
+    /// its previous file or the complete key, even if the process or the system stops
+    /// midway. The key is written to a new file in the same directory, created with mode
+    /// `0600` (readable and writable by its owner only) and synced to disk, which is then
+    /// renamed over `filepath`. Therefore:
+    ///
+    /// - the directory has to be writable, and the new file belongs to the calling user
+    ///   whatever the owner and permissions of the file it replaces;
+    /// - a handle already open on the previous file, and any hard link to it, keep the
+    ///   previous contents;
+    /// - if `filepath` is a symbolic link, the link itself is replaced and the file it
+    ///   points to is not written.
+    ///
+    /// If any step fails, the new file is removed and `filepath` is left as it was. The steps
+    /// run on a blocking thread that dropping the returned future does not stop, so a
+    /// cancelled call still either completes the replacement or leaves `filepath` as it was.
+    ///
+    /// On other platforms the file is truncated and written in place.
     pub async fn store_secret_pemfile(&self, filepath: impl AsRef<Path>) -> std::io::Result<()> {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            use tokio::io::AsyncWriteExt;
+            let filepath = filepath.as_ref().to_path_buf();
+            let pem = self.to_secret_pem();
 
-            const OWNER_ONLY: u32 = 0o600;
-
-            let mut file = tokio::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(OWNER_ONLY)
-                .open(filepath)
-                .await?;
-
-            // `mode` above only applies when the file is created, and the umask may
-            // have narrowed it further; this sets the exact mode in both cases.
-            file.set_permissions(std::fs::Permissions::from_mode(OWNER_ONLY))
-                .await?;
-            file.set_len(0).await?;
-            file.write_all(self.to_secret_pem().as_bytes()).await?;
-            file.flush().await
+            tokio::task::spawn_blocking(move || replace_owner_only(&filepath, pem.as_bytes()))
+                .await
+                .map_err(std::io::Error::other)?
         }
 
         #[cfg(not(unix))]
@@ -240,6 +238,95 @@ impl PrivateKey {
     /// Implementing `Clone` directly could potentially lead to unintended cloning of sensitive data.
     pub fn clone_key(&self) -> Self {
         Self(self.0.clone_key())
+    }
+}
+
+/// Replaces the file at `filepath` with a new file holding `contents` that only its owner
+/// can read and write, as described in [`PrivateKey::store_secret_pemfile`].
+#[cfg(unix)]
+fn replace_owner_only(filepath: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    const OWNER_ONLY: u32 = 0o600;
+
+    let (path, mut file) = create_sibling(filepath, OWNER_ONLY)?;
+    let mut pending = PendingFile { path, kept: false };
+
+    // The umask may have narrowed the creation mode further.
+    file.set_permissions(std::fs::Permissions::from_mode(OWNER_ONLY))?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    drop(file);
+
+    std::fs::rename(&pending.path, filepath)?;
+    pending.kept = true;
+
+    Ok(())
+}
+
+/// A file being written that is removed when this is dropped unless `kept` is set, so that
+/// an error or a panic does not leave a partial copy of the contents behind.
+#[cfg(unix)]
+struct PendingFile {
+    path: std::path::PathBuf,
+    kept: bool,
+}
+
+#[cfg(unix)]
+impl Drop for PendingFile {
+    fn drop(&mut self) {
+        if !self.kept {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Creates a new file with `mode` in the directory of `filepath`, under a name that no
+/// existing file has, and returns its path and a handle open for writing.
+///
+/// The file is created exclusively, so neither an existing file nor a symbolic link
+/// planted under the chosen name is opened.
+#[cfg(unix)]
+fn create_sibling(
+    filepath: &Path,
+    mode: u32,
+) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
+    use std::hash::BuildHasher;
+    use std::io::ErrorKind;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const ATTEMPTS: usize = 16;
+
+    let file_name = filepath.file_name().ok_or_else(|| {
+        std::io::Error::new(ErrorKind::InvalidInput, "the path does not name a file")
+    })?;
+    let directory = filepath.parent().unwrap_or(Path::new(""));
+
+    let mut attempt = 1;
+    loop {
+        // `RandomState` keys are seeded from the operating system's random source and differ
+        // for each instance, so concurrent writers, in this process or another, pick
+        // different names.
+        let suffix = std::collections::hash_map::RandomState::new().hash_one(attempt);
+        let mut temp_name = std::ffi::OsString::from(".");
+        temp_name.push(file_name);
+        temp_name.push(format!(".{suffix:016x}.tmp"));
+        let temp_path = directory.join(temp_name);
+
+        let created = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&temp_path);
+
+        match created {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists && attempt < ATTEMPTS => {
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -1580,7 +1667,14 @@ mod tests {
 
     impl Drop for TempPath {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+            match std::fs::symlink_metadata(&self.0) {
+                Ok(metadata) if metadata.is_dir() => {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+                _ => {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
         }
     }
 
@@ -1788,6 +1882,85 @@ mod tests {
             assert_eq!(
                 std::fs::read_to_string(&path.0).unwrap(),
                 key.to_secret_pem()
+            );
+        }
+
+        /// Creates a directory of its own under the system temporary directory.
+        fn temp_dir(name: &str) -> TempPath {
+            let directory = TempPath::new(name);
+            std::fs::create_dir(&directory.0).unwrap();
+            directory
+        }
+
+        fn entries(directory: &Path) -> Vec<String> {
+            let mut names = std::fs::read_dir(directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        }
+
+        #[tokio::test]
+        async fn handle_on_existing_file_keeps_previous_contents() {
+            use std::io::Read;
+
+            let directory = temp_dir("replaced");
+            let path = directory.0.join("key.pem");
+            let previous = "x".repeat(4096);
+            std::fs::write(&path, &previous).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let mut previous_handle = std::fs::File::open(&path).unwrap();
+
+            let key = PrivateKey::from_der_pkcs8(b"not-a-real-key".to_vec());
+            key.store_secret_pemfile(&path).await.unwrap();
+
+            let mut through_previous_handle = String::new();
+            previous_handle
+                .read_to_string(&mut through_previous_handle)
+                .unwrap();
+            assert_eq!(through_previous_handle, previous);
+
+            let mode = file_mode(&path);
+            assert_eq!(mode, 0o600, "mode {mode:o}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), key.to_secret_pem());
+            assert_eq!(entries(&directory.0), ["key.pem"]);
+        }
+
+        #[tokio::test]
+        async fn symbolic_link_is_replaced_not_written_through() {
+            let directory = temp_dir("symlink");
+            let target = directory.0.join("target.pem");
+            std::fs::write(&target, "previous").unwrap();
+            let link = directory.0.join("key.pem");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+
+            let key = PrivateKey::from_der_pkcs8(b"not-a-real-key".to_vec());
+            key.store_secret_pemfile(&link).await.unwrap();
+
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "previous");
+            assert!(std::fs::symlink_metadata(&link).unwrap().is_file());
+            let mode = file_mode(&link);
+            assert_eq!(mode, 0o600, "mode {mode:o}");
+            assert_eq!(std::fs::read_to_string(&link).unwrap(), key.to_secret_pem());
+            assert_eq!(entries(&directory.0), ["key.pem", "target.pem"]);
+        }
+
+        #[tokio::test]
+        async fn failed_replace_removes_the_new_file() {
+            let directory = temp_dir("failed");
+            // A file cannot be renamed over a directory.
+            let path = directory.0.join("key.pem");
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("inside"), "kept").unwrap();
+
+            let key = PrivateKey::from_der_pkcs8(b"not-a-real-key".to_vec());
+            assert!(key.store_secret_pemfile(&path).await.is_err());
+
+            assert_eq!(entries(&directory.0), ["key.pem"]);
+            assert_eq!(
+                std::fs::read_to_string(path.join("inside")).unwrap(),
+                "kept"
             );
         }
     }

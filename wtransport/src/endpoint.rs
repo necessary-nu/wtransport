@@ -709,12 +709,30 @@ impl IncomingSessionFuture {
     ///
     /// With no endpoint configuration to take it from, it applies the default
     /// [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) of 10
-    /// seconds, to the future and to the returned [`SessionRequest`]. The connection has the
-    /// receive window of the quinn configuration it was accepted with from the start.
+    /// seconds, to the future and to the returned [`SessionRequest`];
+    /// [`with_quic_incoming_and_timeout`](Self::with_quic_incoming_and_timeout) takes another.
+    /// The connection has the receive window of the quinn configuration it was accepted with
+    /// from the start.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_quic_incoming(quic_incoming: quinn::Incoming) -> Self {
-        Self::handshake(quic_incoming, Some(DEFAULT_HANDSHAKE_TIMEOUT), None)
+        Self::with_quic_incoming_and_timeout(quic_incoming, Some(DEFAULT_HANDSHAKE_TIMEOUT))
+    }
+
+    /// Creates a future from [`quinn::Incoming`], as
+    /// [`with_quic_incoming`](Self::with_quic_incoming) does, that applies `handshake_timeout`
+    /// to the future and to the returned [`SessionRequest`] as the server's
+    /// [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) would.
+    ///
+    /// `None` removes the deadline: a client can then hold the connection, and the task
+    /// awaiting it, for as long as it keeps the connection alive.
+    #[cfg(feature = "quinn")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
+    pub fn with_quic_incoming_and_timeout(
+        quic_incoming: quinn::Incoming,
+        handshake_timeout: Option<Duration>,
+    ) -> Self {
+        Self::handshake(quic_incoming, handshake_timeout, None)
     }
 
     /// Creates a future from [`quinn::Connecting`].
@@ -727,12 +745,30 @@ impl IncomingSessionFuture {
     ///
     /// With no endpoint configuration to take it from, it applies the default
     /// [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) of 10
-    /// seconds, to the future and to the returned [`SessionRequest`]. The connection has the
-    /// receive window of the quinn configuration it was accepted with from the start.
+    /// seconds, to the future and to the returned [`SessionRequest`];
+    /// [`with_quic_connecting_and_timeout`](Self::with_quic_connecting_and_timeout) takes
+    /// another. The connection has the receive window of the quinn configuration it was
+    /// accepted with from the start.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_quic_connecting(quic_connecting: quinn::Connecting) -> Self {
-        Self::handshake(quic_connecting, Some(DEFAULT_HANDSHAKE_TIMEOUT), None)
+        Self::with_quic_connecting_and_timeout(quic_connecting, Some(DEFAULT_HANDSHAKE_TIMEOUT))
+    }
+
+    /// Creates a future from [`quinn::Connecting`], as
+    /// [`with_quic_connecting`](Self::with_quic_connecting) does, that applies
+    /// `handshake_timeout` to the future and to the returned [`SessionRequest`] as the server's
+    /// [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) would.
+    ///
+    /// `None` removes the deadline: a client can then hold the connection, and the task
+    /// awaiting it, for as long as it keeps the connection alive.
+    #[cfg(feature = "quinn")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
+    pub fn with_quic_connecting_and_timeout(
+        quic_connecting: quinn::Connecting,
+        handshake_timeout: Option<Duration>,
+    ) -> Self {
+        Self::handshake(quic_connecting, handshake_timeout, None)
     }
 
     /// Completes the QUIC handshake of `connecting`, then waits for the client's SETTINGS and
@@ -1262,6 +1298,91 @@ mod tests {
 
         assert!(waited.is_err());
         assert_eq!(handshake.connection.close_reason(), None);
+    }
+
+    /// A plain QUIC server endpoint with the QUIC configuration of a server configuration with
+    /// the default options, and the certificate chain its clients are to trust.
+    #[cfg(feature = "quinn")]
+    fn plain_quic_server() -> (quinn::Endpoint, CertificateChain) {
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+        let certificate_chain = identity.certificate_chain().clone();
+        let quic_config = ServerConfig::builder()
+            .with_bind_address(loopback())
+            .with_identity(identity)
+            .unwrap()
+            .build()
+            .quic_config;
+        let server = quinn::Endpoint::server(quic_config, loopback()).unwrap();
+        (server, certificate_chain)
+    }
+
+    /// Has a client that never sends its SETTINGS connect to a plain QUIC server, and awaits
+    /// the server's handshake of the connection made by `handshake`, returning its result if it
+    /// ends within `wait`, and how long it took.
+    #[cfg(feature = "quinn")]
+    async fn quic_handshake_of_silent_client(
+        handshake: impl FnOnce(quinn::Incoming) -> IncomingSessionFuture,
+        wait: Duration,
+    ) -> Option<(Result<SessionRequest, ConnectionError>, Duration)> {
+        let (server, certificate_chain) = plain_quic_server();
+        let client = plain_quic_client(&certificate_chain, keep_alive());
+        let connecting = client
+            .connect(server.local_addr().unwrap(), "localhost")
+            .unwrap();
+
+        let started = Instant::now();
+        let server_side = tokio::spawn(handshake(server.accept().await.unwrap()));
+        let _connection = connecting.await.unwrap();
+
+        let result = tokio::time::timeout(wait, server_side).await.ok()?.unwrap();
+        Some((result, started.elapsed()))
+    }
+
+    #[cfg(feature = "quinn")]
+    #[tokio::test]
+    async fn quic_constructors_apply_the_handshake_timeout_given() {
+        let handshakes: [fn(quinn::Incoming) -> IncomingSessionFuture; 2] = [
+            |incoming| {
+                IncomingSessionFuture::with_quic_incoming_and_timeout(incoming, Some(DEADLINE))
+            },
+            |incoming| {
+                IncomingSessionFuture::with_quic_connecting_and_timeout(
+                    incoming.accept().unwrap(),
+                    Some(DEADLINE),
+                )
+            },
+        ];
+
+        let [incoming, connecting] =
+            handshakes.map(|handshake| quic_handshake_of_silent_client(handshake, 4 * DEADLINE));
+        let ended = tokio::join!(incoming, connecting);
+
+        for ended in [ended.0, ended.1] {
+            let (result, elapsed) = ended.expect("the server's handshake ends");
+            assert!(matches!(result, Err(ConnectionError::TimedOut)));
+            assert!(elapsed >= DEADLINE, "{elapsed:?}");
+        }
+    }
+
+    #[cfg(feature = "quinn")]
+    #[tokio::test]
+    async fn quic_constructors_without_handshake_timeout_wait_for_the_client() {
+        let handshakes: [fn(quinn::Incoming) -> IncomingSessionFuture; 2] = [
+            |incoming| IncomingSessionFuture::with_quic_incoming_and_timeout(incoming, None),
+            |incoming| {
+                IncomingSessionFuture::with_quic_connecting_and_timeout(
+                    incoming.accept().unwrap(),
+                    None,
+                )
+            },
+        ];
+
+        let [incoming, connecting] =
+            handshakes.map(|handshake| quic_handshake_of_silent_client(handshake, 3 * DEADLINE));
+        let ended = tokio::join!(incoming, connecting);
+
+        assert!(ended.0.is_none());
+        assert!(ended.1.is_none());
     }
 
     #[tokio::test]

@@ -169,6 +169,11 @@ impl Endpoint<endpoint_side::Server> {
     /// [`close`](Endpoint::close), or once the task driving its socket has stopped, as it does on
     /// a socket error it cannot recover from. Every later call returns `None` as well.
     ///
+    /// Attempts that arrived before [`close`](Endpoint::close) and that no call has returned yet
+    /// are still returned after it, one per call, before the first `None`. Awaiting one of them,
+    /// or an [`IncomingSession`] returned before the close, fails at once with
+    /// [`ConnectionError::LocallyClosed`], so a loop that awaits each attempt still ends.
+    ///
     /// The [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) starts
     /// once the returned [`IncomingSession`] is awaited.
     pub async fn accept(&self) -> Option<IncomingSession> {
@@ -1713,6 +1718,28 @@ mod tests {
             .await
             .expect("accept ends");
         assert!(accepted.is_none());
+        assert!(server.accept().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn attempt_awaited_after_close_is_locally_closed() {
+        let (server, certificate_chain) = server_with_handshake_timeout(None);
+        let client = plain_quic_client(&certificate_chain, quinn::TransportConfig::default());
+        let _connecting = client
+            .connect(server.local_addr().unwrap(), "localhost")
+            .unwrap();
+        let incoming = server.accept().await.unwrap();
+
+        server.close(VarInt::from_u32(0), b"shutdown");
+
+        let result = tokio::time::timeout(Duration::from_secs(1), incoming.into_future())
+            .await
+            .expect("awaiting the attempt ends at once");
+        assert!(
+            matches!(result, Err(ConnectionError::LocallyClosed)),
+            "{:?}",
+            result.map(|_| ())
+        );
         assert!(server.accept().await.is_none());
     }
 

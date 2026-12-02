@@ -16,6 +16,7 @@ use crate::error::SendDatagramError;
 use crate::stream::OpeningBiStream;
 use crate::stream::OpeningUniStream;
 use crate::SessionId;
+use crate::VarInt;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
@@ -36,6 +37,9 @@ pub enum DriverError {
     Proto(ErrorCode),
     ApplicationClosed(ApplicationClose),
     NotConnected,
+    /// Every [`Driver`] handle is gone, so nothing takes the session's streams or datagrams any
+    /// more. Nothing can read this either: it only tells the worker to close the connection.
+    Abandoned,
 }
 
 pub(crate) const H3_INTERNAL_ERROR: quinn::VarInt = quinn::VarInt::from_u32(0x0102);
@@ -259,7 +263,7 @@ impl Driver {
             Some(driver_error @ (DriverError::Proto(_) | DriverError::ApplicationClosed(_))) => {
                 ConnectionError::with_driver_error(driver_error, &self.quic_connection)
             }
-            Some(DriverError::NotConnected) | None => quic_error.into(),
+            Some(DriverError::NotConnected | DriverError::Abandoned) | None => quic_error.into(),
         }
     }
 
@@ -372,9 +376,13 @@ mod worker {
             debug!("Ended with error: {:?}", error);
 
             let close_code = match &error {
-                // TODO Reset send sides of all streams with SessionGone error
-                DriverError::ApplicationClosed(_) => Some(ErrorCode::NoError),
-                DriverError::Proto(error_code) => Some(*error_code),
+                DriverError::ApplicationClosed(_) => Some(ErrorCode::NoError.to_code()),
+                DriverError::Proto(error_code) => Some(error_code.to_code()),
+                // Code 0, as quinn closes a connection nothing holds. Here a stream the
+                // application kept may still hold it, which would keep it open with nothing
+                // reading its datagrams or its CONNECT stream. Closed before this worker's own
+                // streams are dropped, so the peer never sees its control stream end.
+                DriverError::Abandoned => Some(VarInt::from_u32(0)),
                 DriverError::NotConnected => None,
             };
 
@@ -384,8 +392,27 @@ mod worker {
             self.published = true;
 
             if let Some(close_code) = close_code {
-                self.quic_connection
-                    .close(varint_w2q(close_code.to_code()), b"");
+                self.quic_connection.close(varint_w2q(close_code), b"");
+            }
+
+            self.take_remaining_datagrams();
+        }
+
+        /// Takes the datagrams quinn still holds out of a closed connection. Each keeps its whole
+        /// received packet allocated, and would for as long as anything holds the connection,
+        /// such as a stream the application kept.
+        fn take_remaining_datagrams(&self) {
+            // Only once the connection is closed, from when quinn takes in no more datagrams:
+            // the loop then ends.
+            if self.quic_connection.close_reason().is_none() {
+                return;
+            }
+
+            let mut context = Context::from_waker(Waker::noop());
+            while let Poll::Ready(Ok(quic_dgram)) =
+                pin!(self.quic_connection.read_datagram()).poll(&mut context)
+            {
+                let _ = Self::handle_datagram(&self.datagrams, Ok(quic_dgram));
             }
         }
 
@@ -416,7 +443,7 @@ mod worker {
                                                    quic_dgram)?;
                         }
 
-                        () = driver_result.closed() => return Err(DriverError::NotConnected),
+                        () = driver_result.closed() => return Err(DriverError::Abandoned),
                     }
                 }
             }
@@ -466,7 +493,7 @@ mod worker {
                                     self.connect_stream.set_stream(stream_session);
                                 }
                             }
-                            None => return Err(DriverError::NotConnected),
+                            None => return Err(DriverError::Abandoned),
                         };
                     }
 
@@ -479,7 +506,7 @@ mod worker {
                     }
 
                     () = self.driver_result.closed() => {
-                        return Err(DriverError::NotConnected);
+                        return Err(DriverError::Abandoned);
                     }
                 }
             }
@@ -524,7 +551,7 @@ mod worker {
 
             let wt_slot = match ready_uni_wt_streams.clone().reserve_owned().await {
                 Ok(wt_slot) => wt_slot,
-                Err(mpsc::error::SendError(_)) => return Err(DriverError::NotConnected),
+                Err(mpsc::error::SendError(_)) => return Err(DriverError::Abandoned),
             };
 
             let stream_quic = Stream::accept_uni(quic_connection)
@@ -581,7 +608,7 @@ mod worker {
 
             let wt_slot = match ready_bi_wt_streams.clone().reserve_owned().await {
                 Ok(wt_slot) => wt_slot,
-                Err(mpsc::error::SendError(_)) => return Err(DriverError::NotConnected),
+                Err(mpsc::error::SendError(_)) => return Err(DriverError::Abandoned),
             };
 
             let stream_quic = Stream::accept_bi(quic_connection)
@@ -777,7 +804,7 @@ mod worker {
                             let _ = stream.stop(code);
                             stream.reset(code);
                         }
-                        Err(TrySendError::Closed(_)) => return Err(DriverError::NotConnected),
+                        Err(TrySendError::Closed(_)) => return Err(DriverError::Abandoned),
                     }
                 }
                 FrameKind::Settings => {
@@ -811,7 +838,7 @@ mod worker {
 
             match self.ready_settings.try_send(settings) {
                 Ok(()) => Ok(()),
-                Err(mpsc::error::TrySendError::Closed(_)) => Err(DriverError::NotConnected),
+                Err(mpsc::error::TrySendError::Closed(_)) => Err(DriverError::Abandoned),
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     unreachable!("No more than 1 setting frame can be processed")
                 }
@@ -1010,7 +1037,7 @@ mod tests {
     }
 
     fn session_id(session_stream_id: u32) -> SessionId {
-        SessionId::try_from_session_stream(crate::StreamId::new(crate::VarInt::from_u32(
+        SessionId::try_from_session_stream(crate::StreamId::new(VarInt::from_u32(
             session_stream_id,
         )))
         .unwrap()

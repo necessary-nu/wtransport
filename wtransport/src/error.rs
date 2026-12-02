@@ -56,6 +56,7 @@ impl ConnectionError {
             DriverError::Proto(error_code) => Self::local_h3_error(error_code),
             DriverError::ApplicationClosed(close) => Self::ApplicationClosed(close),
             DriverError::NotConnected => Self::no_connect(quic_connection),
+            DriverError::Abandoned => Self::LocallyClosed,
         }
     }
 

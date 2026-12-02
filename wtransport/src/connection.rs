@@ -23,6 +23,9 @@
 //! stream: one dropped before that is reset, so a message cut short is never mistaken for a
 //! complete one (see [Ending the stream](SendStream#ending-the-stream)).
 //!
+//! Streams belong to their session, which ends when the last [`Connection`] handle is dropped
+//! (see [Dropping the last handle](Connection#dropping-the-last-handle)).
+//!
 //! ### Examples
 //! #### Open a stream
 //! ```no_run
@@ -126,6 +129,15 @@ use wtransport_proto::session::SessionResponse;
 /// For more details, see the [module documentation](crate::connection).
 ///
 /// May be cloned to obtain another handle to the same connection.
+///
+/// # Dropping the last handle
+///
+/// The session lasts as long as a handle to it does. Dropping the last clone of a `Connection`
+/// ends the session and closes the connection, with QUIC application error code 0 and no
+/// reason, as an ordinary end, and so ends every stream taken from it: a [`SendStream`] or
+/// [`RecvStream`] kept after that fails, and what was written on one but not yet received by
+/// the peer is lost. Keep a handle until the session's streams are done with: until each
+/// [`finish`](SendStream::finish) has returned, for the peer to have all of a reply.
 #[derive(Clone)]
 pub struct Connection {
     quic_connection: quinn::Connection,
@@ -530,6 +542,7 @@ mod tests {
     use crate::config::ServerConfig;
     use crate::endpoint::endpoint_side::Server;
     use crate::error::ApplicationClose;
+    use crate::error::StreamReadError;
     use crate::test_utils::close_session_frame;
     use crate::test_utils::open_client_control_stream;
     use crate::test_utils::plain_quic_client;
@@ -537,7 +550,13 @@ mod tests {
     use crate::test_utils::session_pair;
     use crate::tls::Identity;
     use crate::Endpoint;
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::task::Waker;
     use wtransport_proto::error::ErrorCode;
+    use wtransport_proto::frame::Frame;
 
     /// A session that a server endpoint accepted from a plain QUIC client.
     struct PlainClientSession {
@@ -683,6 +702,136 @@ mod tests {
                 if close.error_code == quinn::VarInt::from_u32(7)),
             "{reason:?}"
         );
+    }
+
+    /// Opens a WebTransport bidirectional stream of `session_id` on `connection`, and writes
+    /// `request` on it.
+    async fn send_webtransport_request(
+        connection: &quinn::Connection,
+        session_id: SessionId,
+        request: &[u8],
+    ) -> (quinn::SendStream, quinn::RecvStream) {
+        let mut buffer = Vec::new();
+        Frame::new_webtransport(session_id)
+            .write(&mut buffer)
+            .unwrap();
+        buffer.extend_from_slice(request);
+
+        let (mut send, recv) = connection.open_bi().await.unwrap();
+        send.write_all(&buffer).await.unwrap();
+        (send, recv)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_last_handle_closes_a_connection_a_kept_stream_holds() {
+        let plain = session_with_plain_client().await;
+        let session_id = plain.session.session_id();
+        let server_connection = plain.session.quic_connection.clone();
+
+        // A stream the server application keeps, and a request it never accepts.
+        let (_kept_request, _kept_reply) =
+            send_webtransport_request(&plain.connection, session_id, b"GET BALANCE").await;
+        let (_kept_send, mut kept_recv) =
+            tokio::time::timeout(Duration::from_secs(2), plain.session.accept_bi())
+                .await
+                .unwrap()
+                .unwrap();
+        let (mut unread_request, mut unread_reply) =
+            send_webtransport_request(&plain.connection, session_id, b"POST DEBIT 100.00").await;
+        unread_request.finish().unwrap();
+
+        let flood = tokio::spawn({
+            let connection = plain.connection.clone();
+            let datagram = Datagram::encode(session_id, &[0xAA]);
+            async move {
+                loop {
+                    if let Err(error) = connection.send_datagram_wait(datagram.clone()).await {
+                        return error;
+                    }
+                }
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while server_connection.stats().frame_rx.datagram < 1000 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the flood is under way");
+
+        drop(plain.session);
+
+        let flood_end = tokio::time::timeout(Duration::from_secs(2), flood)
+            .await
+            .expect("the connection is closed")
+            .unwrap();
+        assert!(
+            matches!(
+                &flood_end,
+                quinn::SendDatagramError::ConnectionLost(
+                    quinn::ConnectionError::ApplicationClosed(close)
+                ) if close.error_code == quinn::VarInt::from_u32(0) && close.reason.is_empty()
+            ),
+            "{flood_end:?}"
+        );
+        assert_eq!(
+            server_connection.close_reason(),
+            Some(quinn::ConnectionError::LocallyClosed)
+        );
+
+        // Nothing quinn received keeps its packet allocated for as long as the stream is kept.
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            pin!(server_connection.read_datagram()).poll(&mut context),
+            Poll::Ready(Err(quinn::ConnectionError::LocallyClosed))
+        ));
+
+        let mut buffer = [0; 64];
+        let kept_end = loop {
+            match kept_recv.read(&mut buffer).await {
+                Ok(Some(_)) => {}
+                end => break end,
+            }
+        };
+        assert_eq!(kept_end, Err(StreamReadError::NotConnected));
+
+        let unread_reply = unread_reply.read_to_end(usize::MAX).await;
+        assert!(unread_reply.is_err(), "{unread_reply:?}");
+    }
+
+    /// When one side drops its last handle while keeping a stream, the other is told of an
+    /// ordinary end of the session, never that a control stream ended.
+    #[tokio::test]
+    async fn dropping_the_last_handle_is_an_ordinary_close_for_the_peer() {
+        let ordinary = ConnectionError::ApplicationClosed(ApplicationClose::new(
+            VarInt::from_u32(0),
+            Box::new([]),
+        ));
+
+        for client_drops in [true, false].repeat(10) {
+            let (server, client) = session_pair(None, None).await;
+            let (dropping, peer) = if client_drops {
+                (client, server)
+            } else {
+                (server, client)
+            };
+
+            let (_kept_send, _kept_recv, _peer_streams) =
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    let (mut send, recv) = dropping.open_bi().await.unwrap().await.unwrap();
+                    send.write_all(b"GET BALANCE").await.unwrap();
+                    (send, recv, peer.accept_bi().await.unwrap())
+                })
+                .await
+                .unwrap();
+
+            drop(dropping);
+
+            let closed = tokio::time::timeout(Duration::from_secs(2), peer.closed())
+                .await
+                .unwrap();
+            assert_eq!(closed, ordinary, "client drops: {client_drops}");
+        }
     }
 
     #[tokio::test]

@@ -162,6 +162,14 @@ impl Connection {
     /// Returns the CONNECT response headers received by a client connection.
     ///
     /// The headers include `:status`. Server-side connections return `None`.
+    ///
+    /// The map is keyed by lower-case field names, as HTTP/3 sends them (RFC 9114 §4.2). A
+    /// field the server sent more than once is held once, its values joined in the order
+    /// received with `", "`, or with `"; "` for `cookie`; for `set-cookie`, whose values may
+    /// themselves contain commas, the join cannot be undone. A response whose field section is
+    /// malformed, or that carries a pseudo-header field other than `:status`, never gets here:
+    /// [`Endpoint::connect`](crate::Endpoint::connect) closes the connection with
+    /// `H3_MESSAGE_ERROR` instead.
     pub fn response_headers(&self) -> Option<&HashMap<String, String>> {
         self.session_response
             .as_deref()

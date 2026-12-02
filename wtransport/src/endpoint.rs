@@ -519,7 +519,10 @@ impl ConnectOptions {
         &self.url
     }
 
-    /// Gets the additional headers that will be passed when connecting.
+    /// Gets the additional headers that will be passed when connecting, keyed by lower-case
+    /// name.
+    ///
+    /// See [`ConnectRequestBuilder::add_header`].
     pub fn additional_headers(&self) -> &HashMap<String, String> {
         &self.additional_headers
     }
@@ -542,6 +545,17 @@ pub struct ConnectRequestBuilder {
 impl ConnectRequestBuilder {
     /// Adds a header to the connection options.
     ///
+    /// The name is lower-cased, as HTTP/3 requires (RFC 9114 §4.2): `Authorization` is sent,
+    /// and kept in [`ConnectOptions::additional_headers`], as `authorization`. Adding a name
+    /// again, in any case, replaces the value added before.
+    ///
+    /// A name that starts with `:` makes [`Endpoint::connect`] fail with
+    /// [`ConnectingError::ReservedHeader`], as pseudo-header fields are set from the URL.
+    ///
+    /// Nothing else is checked here. The name has to be a token (RFC 9110 §5.6.2) and the value
+    /// must not contain NUL, CR or LF: a server that validates field sections, a wtransport
+    /// server among them, refuses the request otherwise, and [`Endpoint::connect`] fails.
+    ///
     /// # Examples
     ///
     /// ```rust
@@ -556,8 +570,9 @@ impl ConnectRequestBuilder {
         K: ToString,
         V: ToString,
     {
-        self.additional_headers
-            .insert(key.to_string(), value.to_string());
+        let mut key = key.to_string();
+        key.make_ascii_lowercase();
+        self.additional_headers.insert(key, value.to_string());
         self
     }
 
@@ -806,12 +821,29 @@ impl SessionRequest {
         self.stream_session.request().user_agent()
     }
 
-    /// Returns all header fields associated with the request.
+    /// Returns all header fields associated with the request, its pseudo-header fields
+    /// (`:method`, `:scheme`, `:protocol`, `:authority` and `:path`) included.
+    ///
+    /// The map is keyed by lower-case field names, as HTTP/3 sends them (RFC 9114 §4.2): look
+    /// up `authorization`, not `Authorization`. A field the client sent more than once is held
+    /// once, its values joined in the order received with `", "`, or with `"; "` for `cookie`.
+    ///
+    /// A request whose field section is malformed never gets here: a name that is empty, not a
+    /// token or not lower case, a value that contains NUL, CR or LF, or a pseudo-header field
+    /// that is unknown, repeated or after a regular field makes the server stop the request
+    /// stream with `H3_MESSAGE_ERROR`.
     pub fn headers(&self) -> &HashMap<String, String> {
         self.stream_session.request().headers().as_ref()
     }
 
     /// Accepts the client request with headers.
+    ///
+    /// Header names are lower-cased, as HTTP/3 requires (RFC 9114 §4.2). Of names that are
+    /// then the same, the last one given is sent. Names must not start with `:`: `:status`
+    /// would replace the response's status code, and any other pseudo-header field makes a
+    /// client that validates responses, a wtransport client among them, refuse the response.
+    /// As in [`ConnectRequestBuilder::add_header`], a name has to be a token and a value must
+    /// not contain NUL, CR or LF.
     ///
     /// # Errors
     ///
@@ -846,7 +878,7 @@ impl SessionRequest {
     /// [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) of this
     /// call.
     pub async fn accept(self) -> Result<Connection, ConnectionError> {
-        self.accept_impl(HashMap::new()).await
+        self.accept_impl(Vec::new()).await
     }
 
     /// Rejects the client request by replying with `403` status code.
@@ -876,7 +908,7 @@ impl SessionRequest {
 
     async fn accept_impl(
         self,
-        headers: HashMap<String, String>,
+        headers: Vec<(String, String)>,
     ) -> Result<Connection, ConnectionError> {
         let quic_connection = self.quic_connection.clone();
 
@@ -891,7 +923,7 @@ impl SessionRequest {
 
     async fn respond_ok(
         mut self,
-        headers: HashMap<String, String>,
+        headers: Vec<(String, String)>,
     ) -> Result<Connection, ConnectionError> {
         let mut response = SessionResponseProto::ok();
 
@@ -1335,6 +1367,95 @@ mod tests {
             assert_eq!(headers.get(":status").map(String::as_str), Some("200"));
             assert_eq!(headers.get("x-session-id").map(String::as_str), expected);
         }
+    }
+
+    fn pinning_client(certificate_chain: &CertificateChain) -> Endpoint<endpoint_side::Client> {
+        Endpoint::client(
+            ClientConfig::builder()
+                .with_bind_address(loopback())
+                .with_server_certificate_hashes([certificate_chain.as_slice()[0].hash()])
+                .build(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn add_header_keeps_the_last_value_of_a_name_in_any_case() {
+        let options = ConnectOptions::builder("https://localhost/")
+            .add_header("X-Token", "first")
+            .add_header("x-TOKEN", "second")
+            .build();
+
+        assert_eq!(
+            options.additional_headers(),
+            &HashMap::from([("x-token".to_string(), "second".to_string())])
+        );
+    }
+
+    #[tokio::test]
+    async fn header_names_reach_the_peer_in_lower_case() {
+        let (server, certificate_chain) = server_with_handshake_timeout(None);
+        let client = pinning_client(&certificate_chain);
+        let options = ConnectOptions::builder(format!("https://{}/", server.local_addr().unwrap()))
+            .add_header("Authorization", "token")
+            .build();
+        // The same name in eight cases, so that the last one is sent by more than chance.
+        let answer = ["X-ANSWER", "X-Answer", "x-Answer", "x-ANSWER"]
+            .into_iter()
+            .chain(["X-aNSWER", "x-aNswer", "X-AnSwEr", "x-answer"])
+            .enumerate()
+            .map(|(index, name)| (name, index.to_string()));
+
+        let ((request_headers, server_connection), client_connection) =
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(
+                    async {
+                        let request = server.accept().await.unwrap().await.unwrap();
+                        let request_headers = request.headers().clone();
+                        (request_headers, request.accept_with_headers(answer).await)
+                    },
+                    client.connect(options)
+                )
+            })
+            .await
+            .expect("the session is established");
+        server_connection.unwrap();
+        let client_connection = client_connection.unwrap();
+
+        assert_eq!(
+            request_headers.get("authorization").map(String::as_str),
+            Some("token")
+        );
+        assert!(!request_headers.contains_key("Authorization"));
+        let response_headers = client_connection.response_headers().unwrap();
+        assert_eq!(
+            response_headers.get("x-answer").map(String::as_str),
+            Some("7")
+        );
+        assert!(response_headers
+            .keys()
+            .all(|name| !name.bytes().any(|byte| byte.is_ascii_uppercase())));
+    }
+
+    #[tokio::test]
+    async fn header_value_with_line_break_is_refused() {
+        let (server, certificate_chain) = server_with_handshake_timeout(None);
+        let client = pinning_client(&certificate_chain);
+        let options = ConnectOptions::builder(format!("https://{}/", server.local_addr().unwrap()))
+            .add_header("x-note", "paid\r\nx-approved: yes")
+            .build();
+
+        let (requested, connected) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                async { server.accept().await.unwrap().await },
+                client.connect(options)
+            )
+        })
+        .await
+        .expect("the session request ends");
+
+        assert!(connected.is_err());
+        assert!(requested.is_err());
     }
 
     #[tokio::test]

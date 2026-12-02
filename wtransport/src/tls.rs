@@ -947,19 +947,30 @@ impl FromStr for Sha256Digest {
 /// empty string. The store is then empty, and a client configured with it refuses every
 /// server certificate.
 ///
-/// `SSL_CERT_FILE` is read only if it names a regular file, directly or through symbolic
-/// links: a FIFO, a device or a directory is not opened for reading, so it cannot block the
-/// call. At most the first 16 MiB of the file are read, and certificates past that point are
-/// not loaded.
+/// Each directory in `SSL_CERT_DIR` is listed, without descending into its subdirectories,
+/// and its entries are read in the order of their names. An entry that is a directory, or a
+/// symbolic link that leads nowhere, is passed over; every other entry is taken as a PEM
+/// file, under the rules below. On Unix, a file met more than once, through symbolic links
+/// or as both `SSL_CERT_FILE` and an entry, is read once. A certificate found more than once
+/// is kept once.
+///
+/// `SSL_CERT_FILE`, and each entry of a `SSL_CERT_DIR` directory, is read only if it is a
+/// regular file, directly or through symbolic links. Anything else, such as a FIFO or a
+/// device, or a directory named by `SSL_CERT_FILE`, is refused without being read, and
+/// opening it does not wait for a writer, so it cannot block the call. At most the first 16
+/// MiB of each file are read, and certificates past that point are not loaded.
 ///
 /// This function reads these variables and never changes the environment.
 ///
 /// # Logging
 ///
-/// Each error met while loading certificates is logged as a warning, naming the file or the
-/// `SSL_CERT_DIR` directory it was met in where it can, and so is a `SSL_CERT_FILE` that is
-/// not a regular file or is longer than 16 MiB. An error met more than once is logged once,
-/// with the number of times it was met.
+/// Each of these is logged as a warning naming the file it concerns, which for an entry of a
+/// `SSL_CERT_DIR` directory holds the directory's path: a file that cannot be opened or read,
+/// one refused for not being a regular file, one longer than 16 MiB, and each PEM section of
+/// a file that cannot be decoded. A `SSL_CERT_DIR` directory that cannot be listed, or not
+/// to its end, is logged as a warning naming it. A directory or a dangling symbolic link in
+/// a `SSL_CERT_DIR` directory is passed over without a warning. A warning met more than once
+/// is logged once, with the number of times it was met.
 ///
 /// An empty store is logged as a warning, naming the environment variables in effect, if
 /// any, and the number of certificates found that cannot be parsed. Certificates from
@@ -1024,7 +1035,8 @@ pub fn build_native_cert_store() -> RootCertStore {
     root_store
 }
 
-/// The most bytes read from the file `SSL_CERT_FILE` names.
+/// The most bytes read from the file `SSL_CERT_FILE` names, and from each file of a
+/// directory `SSL_CERT_DIR` names.
 const CERT_FILE_MAX_LEN: u64 = 16 * 1024 * 1024;
 
 /// The settings of `SSL_CERT_FILE` and `SSL_CERT_DIR` that make
@@ -1069,72 +1081,147 @@ impl NativeCertOverrides {
 
     /// Loads the certificates of the file and of every directory, adding each error met to
     /// `warnings`.
+    ///
+    /// The entries taken from a directory are those `rustls_native_certs` takes, but each is
+    /// read through [`read_cert_file`], as the file is.
     fn load(&self, warnings: &mut Warnings) -> Vec<CertificateDer<'static>> {
-        let mut certs = Vec::new();
+        let mut loader = CertFileLoader {
+            warnings,
+            seen: SeenFiles::default(),
+            certs: Vec::new(),
+        };
 
         if let Some(file) = &self.file {
-            certs.extend(load_cert_file(Path::new(file), warnings));
+            loader.load_file(Path::new(file), format!("SSL_CERT_FILE={file:?}"));
         }
 
-        // Each directory is loaded on its own so that an error can be told to come from it:
-        // `rustls_native_certs` names no file in a PEM error.
         let dirs = self.dirs.iter().flat_map(std::env::split_paths);
         for dir in dirs.filter(|dir| !dir.as_os_str().is_empty()) {
-            let rustls_native_certs::CertificateResult {
-                certs: loaded,
-                errors,
-                ..
-            } = rustls_native_certs::load_certs_from_paths(None, Some(&dir));
-            for error in errors {
-                warnings.add(format!(
-                    "cannot load root certificates from the directory {dir:?} in \
-                     SSL_CERT_DIR: {error}"
-                ));
-            }
-            certs.extend(loaded);
+            loader.load_dir(&dir);
         }
 
         // As `rustls_native_certs` does for the paths it reads, a certificate found in more
         // than one of them is kept once.
+        let mut certs = loader.certs;
         certs.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
         certs.dedup();
         certs
     }
 }
 
-/// Loads the certificates of the PEM file at `path`, which `SSL_CERT_FILE` names, adding
-/// each error met to `warnings`.
-fn load_cert_file(path: &Path, warnings: &mut Warnings) -> Vec<CertificateDer<'static>> {
-    let name = format!("SSL_CERT_FILE={:?}", path.as_os_str());
+/// Loads root certificates from the PEM files `SSL_CERT_FILE` and `SSL_CERT_DIR` name.
+struct CertFileLoader<'a> {
+    warnings: &'a mut Warnings,
+    seen: SeenFiles,
+    certs: Vec<CertificateDer<'static>>,
+}
 
-    let (contents, whole) = match read_cert_file(path) {
-        Ok(read) => read,
-        Err(error) => {
-            warnings.add(format!(
-                "cannot load root certificates from {name}: {error}"
-            ));
-            return Vec::new();
+impl CertFileLoader<'_> {
+    /// Loads the certificates of each entry of `dir`, in the order of their names.
+    ///
+    /// Subdirectories and dangling symbolic links are passed over without a warning.
+    fn load_dir(&mut self, dir: &Path) {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.warnings.add(format!(
+                    "cannot list the directory {dir:?} in SSL_CERT_DIR, so the root \
+                     certificates in it are not loaded: {error}"
+                ));
+                return;
+            }
+        };
+
+        let mut paths = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(entry) => paths.push(entry.path()),
+                // Stops there: an error that lasts could otherwise be met without end.
+                Err(error) => {
+                    self.warnings.add(format!(
+                        "cannot list every entry of the directory {dir:?} in SSL_CERT_DIR, \
+                         so root certificates may be missing: {error}"
+                    ));
+                    break;
+                }
+            }
         }
-    };
+        paths.sort_unstable();
 
-    if !whole {
-        warnings.add(format!(
-            "{name} is longer than {} MiB, the most read from it, so the root certificates \
-             past that point are not loaded",
-            CERT_FILE_MAX_LEN >> 20
-        ));
+        for path in paths {
+            let name = format!("{path:?} in SSL_CERT_DIR");
+            // Symbolic links are followed, as `openssl rehash` makes one for each certificate.
+            // The entry can be replaced after this check, so `read_cert_file` judges it again
+            // on the handle it opens.
+            match std::fs::metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => self.load_file(&path, name),
+                Err(error) => self.warnings.add(format!(
+                    "cannot load root certificates from {name}: {error}"
+                )),
+            }
+        }
     }
 
-    CertificateDer::pem_slice_iter(&contents)
-        .filter_map(|item| {
-            item.map_err(|error| {
-                warnings.add(format!(
-                    "cannot load a root certificate from {name}: {error}"
+    /// Loads the certificates of the PEM file at `path`, which `name` describes in a warning,
+    /// unless it was read already.
+    fn load_file(&mut self, path: &Path, name: String) {
+        let (contents, whole) = match read_cert_file(path, &mut self.seen) {
+            Ok(Some(read)) => read,
+            Ok(None) => return,
+            Err(error) => {
+                self.warnings.add(format!(
+                    "cannot load root certificates from {name}: {error}"
                 ));
-            })
-            .ok()
-        })
-        .collect()
+                return;
+            }
+        };
+
+        if !whole {
+            self.warnings.add(format!(
+                "{name} is longer than {} MiB, the most read from it, so the root certificates \
+                 past that point are not loaded",
+                CERT_FILE_MAX_LEN >> 20
+            ));
+        }
+
+        for item in CertificateDer::pem_slice_iter(&contents) {
+            match item {
+                Ok(cert) => self.certs.push(cert),
+                Err(error) => self.warnings.add(format!(
+                    "cannot load a root certificate from {name}: {error}"
+                )),
+            }
+        }
+    }
+}
+
+/// The files read already, by identity, so that one met again through another name, such
+/// as the symbolic links `openssl rehash` makes, is not read again.
+#[derive(Default)]
+struct SeenFiles {
+    /// `(device, inode)` of each file read.
+    #[cfg(unix)]
+    ids: std::collections::HashSet<(u64, u64)>,
+}
+
+impl SeenFiles {
+    /// Records the file and tells whether it was not seen before. Always `true` where the
+    /// standard library exposes no stable identity of a file.
+    fn first_visit(&mut self, metadata: &std::fs::Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            self.ids.insert((metadata.dev(), metadata.ino()))
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = metadata;
+            true
+        }
+    }
 }
 
 /// Warnings logged once each, however many times they are added.
@@ -1172,11 +1259,12 @@ impl Warnings {
 }
 
 /// Reads the first [`CERT_FILE_MAX_LEN`] bytes of the regular file at `path`, and tells
-/// whether they are the whole file.
+/// whether they are the whole file. Gives `None`, without reading, if `seen` holds the
+/// file already, and records it otherwise.
 ///
 /// Anything else at `path` is refused without reading from it: a FIFO would block the
 /// caller, and a device such as `/dev/zero` would never end.
-fn read_cert_file(path: &Path) -> std::io::Result<(Vec<u8>, bool)> {
+fn read_cert_file(path: &Path, seen: &mut SeenFiles) -> std::io::Result<Option<(Vec<u8>, bool)>> {
     use std::io::Read;
 
     let mut options = std::fs::OpenOptions::new();
@@ -1199,6 +1287,9 @@ fn read_cert_file(path: &Path) -> std::io::Result<(Vec<u8>, bool)> {
             "it is not a regular file, so it is not read",
         ));
     }
+    if !seen.first_visit(&metadata) {
+        return Ok(None);
+    }
 
     let mut contents = Vec::with_capacity(metadata.len().min(CERT_FILE_MAX_LEN) as usize + 1);
     file.take(CERT_FILE_MAX_LEN + 1)
@@ -1206,7 +1297,7 @@ fn read_cert_file(path: &Path) -> std::io::Result<(Vec<u8>, bool)> {
     let whole = contents.len() as u64 <= CERT_FILE_MAX_LEN;
     contents.truncate(CERT_FILE_MAX_LEN as usize);
 
-    Ok((contents, whole))
+    Ok(Some((contents, whole)))
 }
 
 fn default_crypto_provider() -> CryptoProvider {
@@ -2704,13 +2795,12 @@ mod tests {
         #[test]
         fn identical_errors_are_reported_once_with_their_count() {
             let directory = temp_dir("native-repeated-errors");
-            for index in 0..5 {
-                std::fs::write(
-                    directory.0.join(format!("{index:08x}.0")),
-                    "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n",
-                )
-                .unwrap();
-            }
+            let file = directory.0.join("01234567.0");
+            std::fs::write(
+                &file,
+                "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n".repeat(5),
+            )
+            .unwrap();
 
             let report = run_probe(None, Some(directory.0.as_os_str()));
 
@@ -2722,10 +2812,73 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(errors.len(), 1, "{report:?}");
             assert!(errors[0].contains("(5 times)"), "{report:?}");
+            assert!(errors[0].contains("SSL_CERT_DIR"), "{report:?}");
             assert!(
-                errors[0].contains(&directory.0.display().to_string()),
+                errors[0].contains(&file.display().to_string()),
                 "{report:?}"
             );
+        }
+
+        #[test]
+        fn certificate_directory_entries_are_read_as_the_file_is() {
+            let directory = temp_dir("native-dir-entries");
+            write_certificate(&directory.0.join("a.pem"));
+            write_certificate(&directory.0.join("b.pem"));
+            // Not searched: its certificate would be a third.
+            let subdirectory = directory.0.join("c");
+            std::fs::create_dir(&subdirectory).unwrap();
+            write_certificate(&subdirectory.join("d.pem"));
+            // Sparse, so that the test stays fast. A certificate past the limit would be a
+            // third too.
+            let long = directory.0.join("e.pem");
+            {
+                use std::io::Seek;
+                use std::io::Write;
+
+                let identity = Identity::self_signed(["localhost"]).unwrap();
+                let mut file = std::fs::File::create(&long).unwrap();
+                file.set_len(CERT_FILE_MAX_LEN).unwrap();
+                file.seek(std::io::SeekFrom::End(0)).unwrap();
+                file.write_all(
+                    format!("\n{}", identity.certificate_chain().as_slice()[0].to_pem()).as_bytes(),
+                )
+                .unwrap();
+            }
+
+            let mut expected = vec![(long.display().to_string(), "16 MiB")];
+
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(directory.0.join("a.pem"), directory.0.join("f.pem"))
+                    .unwrap();
+                std::os::unix::fs::symlink(
+                    directory.0.join("missing.pem"),
+                    directory.0.join("g.pem"),
+                )
+                .unwrap();
+                // Nothing ever opens it for writing, so opening it to read would block.
+                let fifo = directory.0.join("h.pem");
+                let status = std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+                expected.push((fifo.display().to_string(), "not a regular file"));
+                // Read once, under the name met first, so it is warned about once.
+                std::os::unix::fs::symlink(&long, directory.0.join("i.pem")).unwrap();
+            }
+
+            let report = run_probe(None, Some(directory.0.as_os_str()));
+
+            assert_eq!(report.roots, 2, "{report:?}");
+            assert!(!report.environment_changed, "{report:?}");
+            for (path, reason) in &expected {
+                assert!(
+                    report.warns(&["SSL_CERT_DIR", path, reason]),
+                    "{path}: {report:?}"
+                );
+            }
+            assert_eq!(report.warnings.len(), expected.len(), "{report:?}");
         }
     }
 

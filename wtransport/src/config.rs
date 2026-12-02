@@ -1367,7 +1367,7 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// reading. Neither side can then make progress, until the connection's idle timeout ends
     /// it, or for ever with keep-alive on. With a smaller window, every stream has to be read
     /// concurrently or stopped. [`VarInt::MAX`] removes the bound, as quinn's own default
-    /// does, which this crate used to keep.
+    /// does.
     ///
     /// Values below 1,024 bytes are raised to 1,024: with a window of `0` the client could not
     /// send even its SETTINGS, and every connection would end in the
@@ -1398,10 +1398,10 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// memory: 1,250,000 bytes with 4 streams of each kind still makes 11,428,572 bytes per
     /// connection.
     ///
-    /// The default is 50,000 bytes; this crate used to keep quinn's default of 1,250,000
-    /// bytes. HTTP/3 expects at least 1,024 bytes (RFC 9114, section 6.2), so smaller values
-    /// are raised to 1,024: with a window of `0` the client could not send even its SETTINGS,
-    /// and every connection would end in the [`handshake_timeout`](Self::handshake_timeout).
+    /// The default is 50,000 bytes. HTTP/3 expects at least 1,024 bytes (RFC 9114, section
+    /// 6.2), so smaller values are raised to 1,024: with a window of `0` the client could not
+    /// send even its SETTINGS, and every connection would end in the
+    /// [`handshake_timeout`](Self::handshake_timeout).
     pub fn stream_receive_window(mut self, value: VarInt) -> Self {
         self.0
             .transport
@@ -2260,7 +2260,7 @@ impl ClientConfigBuilder<states::WantsTransportConfigClient> {
     /// reading. Neither side can then make progress, until the connection's idle timeout ends
     /// it, or for ever with keep-alive on. With a smaller window, every stream has to be read
     /// concurrently or stopped. [`VarInt::MAX`] removes the bound, as quinn's own default
-    /// does, which this crate used to keep.
+    /// does.
     ///
     /// Values below 1,024 bytes are raised to 1,024: with a window of `0` the server could not
     /// send even its SETTINGS, and every connection would end in the
@@ -2291,10 +2291,10 @@ impl ClientConfigBuilder<states::WantsTransportConfigClient> {
     /// memory: 1,250,000 bytes with 4 streams of each kind still makes 11,428,572 bytes per
     /// connection.
     ///
-    /// The default is 50,000 bytes; this crate used to keep quinn's default of 1,250,000
-    /// bytes. HTTP/3 expects at least 1,024 bytes (RFC 9114, section 6.2), so smaller values
-    /// are raised to 1,024: with a window of `0` the server could not send even its SETTINGS,
-    /// and every connection would end in the [`handshake_timeout`](Self::handshake_timeout).
+    /// The default is 50,000 bytes. HTTP/3 expects at least 1,024 bytes (RFC 9114, section
+    /// 6.2), so smaller values are raised to 1,024: with a window of `0` the server could not
+    /// send even its SETTINGS, and every connection would end in the
+    /// [`handshake_timeout`](Self::handshake_timeout).
     pub fn stream_receive_window(mut self, value: VarInt) -> Self {
         self.0
             .transport

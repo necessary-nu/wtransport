@@ -150,6 +150,14 @@ pub(crate) const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// window.
 const DEFAULT_RECEIVE_WINDOW: u32 = 10_000_000;
 
+/// The fewest unidirectional streams HTTP/3 lets an endpoint allow its peer: the peer's control
+/// stream and its two QPACK streams (RFC 9114, section 6.2).
+const MIN_UNI_STREAMS: u16 = 3;
+
+/// The fewest bidirectional streams a server can allow a client and still take its session
+/// request.
+const MIN_SERVER_BIDI_STREAMS: u16 = 1;
+
 /// Transport configuration of every builder path that does not take one from the caller.
 ///
 /// quinn's own default leaves the connection receive window unlimited, so a peer could make
@@ -787,32 +795,40 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     ///
     /// A stream counts from the moment the client opens it until it is closed, whether or not
     /// the application has accepted it. Every WebTransport session takes one for its request,
-    /// so `0` refuses all sessions. Together with
+    /// so a value of `0` is raised to `1`. Together with
     /// [`stream_receive_window`](Self::stream_receive_window) this bounds the data a client can
     /// make this endpoint buffer, within the [`receive_window`](Self::receive_window).
     ///
+    /// Every connection allocates state for each stream this allows when it is created, before
+    /// its handshake and whatever the client does next, so each connection attempt, even an
+    /// unauthenticated one, costs memory and time in proportion to this value.
+    ///
     /// The default is 100.
-    pub fn max_concurrent_bidi_streams(mut self, value: u32) -> Self {
+    pub fn max_concurrent_bidi_streams(mut self, value: u16) -> Self {
         self.0
             .transport_config
-            .max_concurrent_bidi_streams(quinn::VarInt::from_u32(value));
+            .max_concurrent_bidi_streams(value.max(MIN_SERVER_BIDI_STREAMS).into());
         self
     }
 
     /// Maximum number of unidirectional streams a client may have open at once.
     ///
     /// A stream counts from the moment the client opens it until it is closed, whether or not
-    /// the application has accepted it. The client's HTTP/3 control stream takes one for the
-    /// whole connection, and HTTP/3 requires allowing at least 3 (RFC 9114, section 6.2).
-    /// Together with [`stream_receive_window`](Self::stream_receive_window) this bounds the
-    /// data a client can make this endpoint buffer, within the
-    /// [`receive_window`](Self::receive_window).
+    /// the application has accepted it. The client's HTTP/3 control and QPACK streams take
+    /// three for the whole connection, so HTTP/3 requires allowing at least 3 (RFC 9114,
+    /// section 6.2) and smaller values are raised to 3. Together with
+    /// [`stream_receive_window`](Self::stream_receive_window) this bounds the data a client can
+    /// make this endpoint buffer, within the [`receive_window`](Self::receive_window).
+    ///
+    /// Every connection allocates state for each stream this allows when it is created, before
+    /// its handshake and whatever the client does next, so each connection attempt, even an
+    /// unauthenticated one, costs memory and time in proportion to this value.
     ///
     /// The default is 100.
-    pub fn max_concurrent_uni_streams(mut self, value: u32) -> Self {
+    pub fn max_concurrent_uni_streams(mut self, value: u16) -> Self {
         self.0
             .transport_config
-            .max_concurrent_uni_streams(quinn::VarInt::from_u32(value));
+            .max_concurrent_uni_streams(value.max(MIN_UNI_STREAMS).into());
         self
     }
 
@@ -1474,32 +1490,39 @@ impl ClientConfigBuilder<states::WantsTransportConfigClient> {
     ///
     /// A stream counts from the moment the server opens it until it is closed, whether or not
     /// the application has accepted it. Streams this endpoint opens, including the request
-    /// stream of each session, do not count. Together with
+    /// stream of each session, do not count, and HTTP/3 does not need the server to open any,
+    /// so `0` refuses every bidirectional stream the server opens. Together with
     /// [`stream_receive_window`](Self::stream_receive_window) this bounds the data a server can
     /// make this endpoint buffer, within the [`receive_window`](Self::receive_window).
     ///
+    /// Every connection allocates state for each stream this allows when it is created, before
+    /// its handshake, so each connection costs memory and time in proportion to this value.
+    ///
     /// The default is 100.
-    pub fn max_concurrent_bidi_streams(mut self, value: u32) -> Self {
+    pub fn max_concurrent_bidi_streams(mut self, value: u16) -> Self {
         self.0
             .transport_config
-            .max_concurrent_bidi_streams(quinn::VarInt::from_u32(value));
+            .max_concurrent_bidi_streams(value.into());
         self
     }
 
     /// Maximum number of unidirectional streams a server may have open at once.
     ///
     /// A stream counts from the moment the server opens it until it is closed, whether or not
-    /// the application has accepted it. The server's HTTP/3 control stream takes one for the
-    /// whole connection, and HTTP/3 requires allowing at least 3 (RFC 9114, section 6.2).
-    /// Together with [`stream_receive_window`](Self::stream_receive_window) this bounds the
-    /// data a server can make this endpoint buffer, within the
-    /// [`receive_window`](Self::receive_window).
+    /// the application has accepted it. The server's HTTP/3 control and QPACK streams take
+    /// three for the whole connection, so HTTP/3 requires allowing at least 3 (RFC 9114,
+    /// section 6.2) and smaller values are raised to 3. Together with
+    /// [`stream_receive_window`](Self::stream_receive_window) this bounds the data a server can
+    /// make this endpoint buffer, within the [`receive_window`](Self::receive_window).
+    ///
+    /// Every connection allocates state for each stream this allows when it is created, before
+    /// its handshake, so each connection costs memory and time in proportion to this value.
     ///
     /// The default is 100.
-    pub fn max_concurrent_uni_streams(mut self, value: u32) -> Self {
+    pub fn max_concurrent_uni_streams(mut self, value: u16) -> Self {
         self.0
             .transport_config
-            .max_concurrent_uni_streams(quinn::VarInt::from_u32(value));
+            .max_concurrent_uni_streams(value.max(MIN_UNI_STREAMS).into());
         self
     }
 
@@ -1973,6 +1996,54 @@ mod tests {
             assert!(is_pending(connection.open_uni()).await);
             assert!(is_pending(connection.open_bi()).await);
         }
+    }
+
+    /// Opens unidirectional or bidirectional streams on `connection` for as long as the peer's
+    /// limit lets one open at once, up to `most`, returning how many opened.
+    async fn streams_open_at_once(
+        connection: &quinn::Connection,
+        bidi: bool,
+        most: usize,
+    ) -> usize {
+        let mut open = Vec::new();
+        for _ in 0..most {
+            let opened = if bidi {
+                poll_once(connection.open_bi())
+                    .await
+                    .map(|stream| stream.unwrap().0)
+            } else {
+                poll_once(connection.open_uni()).await.map(Result::unwrap)
+            };
+            match opened {
+                Poll::Ready(stream) => open.push(stream),
+                Poll::Pending => break,
+            }
+        }
+        open.len()
+    }
+
+    async fn poll_once<F: Future>(future: F) -> Poll<F::Output> {
+        let mut future = std::pin::pin!(future);
+        std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
+    }
+
+    #[tokio::test]
+    async fn stream_count_options_keep_what_http3_needs() {
+        let (server_builder, hash) = self_signed_server();
+        let server_config = server_builder
+            .max_concurrent_bidi_streams(0)
+            .max_concurrent_uni_streams(0)
+            .build();
+        let client_config = client_pinning(hash)
+            .max_concurrent_bidi_streams(0)
+            .max_concurrent_uni_streams(0)
+            .build();
+        let (server_connection, client_connection) = quic_pair(server_config, client_config).await;
+
+        assert_eq!(streams_open_at_once(&client_connection, false, 10).await, 3);
+        assert_eq!(streams_open_at_once(&client_connection, true, 10).await, 1);
+        assert_eq!(streams_open_at_once(&server_connection, false, 10).await, 3);
+        assert_eq!(streams_open_at_once(&server_connection, true, 10).await, 0);
     }
 
     #[test]

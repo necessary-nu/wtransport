@@ -25,9 +25,13 @@ use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::net::SocketAddrV4;
 use std::net::SocketAddrV6;
+use std::pin::pin;
 use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::PoisonError;
 use std::task::Context;
 use std::task::Poll;
@@ -454,15 +458,15 @@ impl Endpoint<endpoint_side::Client> {
 
         let session_request = session_request(&url, &options.additional_headers)?;
 
-        let mut progress = HandshakeProgress::default();
-        let connecting = self.connect_url(url, session_request, &mut progress);
+        let progress = HandshakeProgress::default();
+        let connecting = self.connect_url(url, session_request, &progress);
 
-        match within(self.side.handshake_timeout, connecting).await {
+        match progress
+            .within(self.side.handshake_timeout, connecting)
+            .await
+        {
             Ok(result) => result,
-            Err(Elapsed { .. }) => {
-                progress.expire();
-                Err(ConnectingError::ConnectionError(ConnectionError::TimedOut))
-            }
+            Err(Elapsed { .. }) => Err(ConnectingError::ConnectionError(ConnectionError::TimedOut)),
         }
     }
 
@@ -470,7 +474,7 @@ impl Endpoint<endpoint_side::Client> {
         &self,
         url: Url,
         session_request_proto: SessionRequestProto,
-        progress: &mut HandshakeProgress,
+        progress: &HandshakeProgress,
     ) -> Result<Connection, ConnectingError> {
         let host = url.host().expect("https scheme must have an host");
         let port = url.port().unwrap_or(443);
@@ -509,7 +513,7 @@ impl Endpoint<endpoint_side::Client> {
             .map_err(|connection_error| {
                 ConnectingError::ConnectionError(connection_error.into())
             })?;
-        progress.quic_connection = Some(quic_connection.clone());
+        progress.connected(&quic_connection);
 
         let driver = Driver::init(quic_connection.clone(), self.side.receive_options);
         let connection_error =
@@ -520,7 +524,7 @@ impl Endpoint<endpoint_side::Client> {
         };
 
         let settings = driver.accept_settings().await.map_err(connection_error)?;
-        progress.settings_received = true;
+        progress.received_settings();
 
         if !server_supports_webtransport(&settings) {
             return Err(ConnectingError::ConnectionError(requirements_not_met(
@@ -965,21 +969,18 @@ impl IncomingSessionFuture {
         C::IntoFuture: Send + Sync,
     {
         Self(Box::pin(async move {
-            let mut progress = HandshakeProgress::default();
+            let progress = HandshakeProgress::default();
             let accepting = Self::accept(
                 connecting,
                 handshake_timeout,
                 session_limits,
                 receive_options,
-                &mut progress,
+                &progress,
             );
 
-            match within(handshake_timeout, accepting).await {
+            match progress.within(handshake_timeout, accepting).await {
                 Ok(result) => result,
-                Err(Elapsed { .. }) => {
-                    progress.expire();
-                    Err(ConnectionError::TimedOut)
-                }
+                Err(Elapsed { .. }) => Err(ConnectionError::TimedOut),
             }
         }))
     }
@@ -989,13 +990,13 @@ impl IncomingSessionFuture {
         handshake_timeout: Option<Duration>,
         session_limits: Option<SessionLimits>,
         receive_options: ReceiveOptions,
-        progress: &mut HandshakeProgress,
+        progress: &HandshakeProgress,
     ) -> Result<SessionRequest, ConnectionError>
     where
         C: IntoFuture<Output = Result<quinn::Connection, quinn::ConnectionError>>,
     {
         let quic_connection = connecting.await?;
-        progress.quic_connection = Some(quic_connection.clone());
+        progress.connected(&quic_connection);
 
         let driver = Driver::init(quic_connection.clone(), receive_options);
 
@@ -1003,7 +1004,7 @@ impl IncomingSessionFuture {
             .accept_settings()
             .await
             .map_err(|driver_error| driver.connection_error(driver_error))?;
-        progress.settings_received = true;
+        progress.received_settings();
 
         // Any session would be malformed, and the connection carries nothing else.
         if !client_supports_webtransport(&settings) {
@@ -1234,7 +1235,12 @@ impl SessionRequest {
             session_limits.raise(&quic_connection);
         }
 
-        match within(self.handshake_timeout, self.respond_ok(response)).await {
+        let handshake_timeout = self.handshake_timeout;
+        // Dropped only once the connection is closed: it holds the driver, which closes the
+        // connection with code 0 as it goes.
+        let mut responding = pin!(self.respond_ok(response));
+
+        match within(handshake_timeout, responding.as_mut()).await {
             Ok(result) => Ok(result?),
             Err(Elapsed { .. }) => {
                 close_with(&quic_connection, ErrorCode::NoError);
@@ -1264,17 +1270,16 @@ impl SessionRequest {
         ))
     }
 
-    async fn reject(self, response: SessionResponseProto) {
-        let quic_connection = self.quic_connection.clone();
-
+    async fn reject(mut self, response: SessionResponseProto) {
         let _ = within(self.handshake_timeout, self.respond_and_finish(response)).await;
 
-        // The connection carries no session but this one.
-        close_with(&quic_connection, ErrorCode::NoError);
+        // The connection carries no session but this one. Closed before the driver is dropped,
+        // which would close it with code 0.
+        close_with(&self.quic_connection, ErrorCode::NoError);
     }
 
     /// Sends `response` and waits for the client to acknowledge it.
-    async fn respond_and_finish(mut self, response: SessionResponseProto) {
+    async fn respond_and_finish(&mut self, response: SessionResponseProto) {
         let _ = self.send_response(response).await;
         self.stream_session.finish().await;
     }
@@ -1538,30 +1543,57 @@ impl Reach {
     }
 }
 
-/// How far a handshake has got, kept apart from the handshake's future so that it outlives the
-/// future when the deadline drops it.
+/// How far a handshake has got, kept apart from the handshake's future, which reports to it,
+/// so that the connection can be closed with the code that fits when the deadline passes.
 #[derive(Default)]
 struct HandshakeProgress {
-    quic_connection: Option<quinn::Connection>,
-    settings_received: bool,
+    quic_connection: OnceLock<quinn::Connection>,
+    settings_received: AtomicBool,
 }
 
 impl HandshakeProgress {
+    /// Notes that the QUIC handshake is done.
+    fn connected(&self, quic_connection: &quinn::Connection) {
+        let _ = self.quic_connection.set(quic_connection.clone());
+    }
+
+    /// Notes that the peer's SETTINGS have arrived.
+    fn received_settings(&self) {
+        self.settings_received.store(true, Ordering::Relaxed);
+    }
+
+    /// Runs `handshake` until it ends, or until `timeout` has passed since the first poll; in
+    /// that case it [expires](Self::expire) the handshake before it drops `handshake`, which
+    /// may hold the driver, and the driver closes the connection with code 0 as it goes.
+    async fn within<F>(&self, timeout: Option<Duration>, handshake: F) -> Result<F::Output, Elapsed>
+    where
+        F: Future,
+    {
+        let mut handshake = pin!(handshake);
+        let result = within(timeout, handshake.as_mut()).await;
+
+        if result.is_err() {
+            self.expire();
+        }
+
+        result
+    }
+
     /// Closes the connection of a handshake whose deadline has passed.
     ///
     /// A connection still in its QUIC handshake has no handle here: quinn closes it once the
     /// deadline has dropped its last handle.
-    fn expire(self) {
-        let Some(quic_connection) = self.quic_connection else {
+    fn expire(&self) {
+        let Some(quic_connection) = self.quic_connection.get() else {
             return;
         };
 
-        let error_code = if self.settings_received {
+        let error_code = if self.settings_received.load(Ordering::Relaxed) {
             ErrorCode::NoError
         } else {
             ErrorCode::MissingSettings
         };
-        close_with(&quic_connection, error_code);
+        close_with(quic_connection, error_code);
     }
 }
 
@@ -3668,5 +3700,20 @@ mod tests {
             quic_connection.close_reason(),
             Some(quinn::ConnectionError::LocallyClosed)
         );
+    }
+
+    #[tokio::test]
+    async fn rejection_closes_the_connection_with_no_error() {
+        let (server, certificate_chain) = server_with_handshake_timeout(Some(DEADLINE));
+        let mut handshake = PlainHandshake::start(&server, &certificate_chain, keep_alive()).await;
+        let _control = open_client_control_stream(&handshake.connection).await;
+        let _request = send_session_request(&handshake.connection, "https://localhost/").await;
+        let request = handshake.server_result().await.0.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), request.not_found())
+            .await
+            .expect("the rejection ends");
+
+        assert_closed_with(&handshake.connection, ErrorCode::NoError).await;
     }
 }

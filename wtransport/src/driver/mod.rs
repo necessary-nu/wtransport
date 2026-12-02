@@ -40,7 +40,8 @@ pub enum DriverError {
     SessionReset(VarInt),
     NotConnected,
     /// Every [`Driver`] handle is gone, so nothing takes the session's streams or datagrams any
-    /// more. Nothing can read this either: it only tells the worker to close the connection.
+    /// more, and the last one closed the connection as it went. Nothing can read this either:
+    /// it only ends the worker.
     Abandoned,
 }
 
@@ -308,6 +309,20 @@ impl Driver {
     }
 }
 
+impl Drop for Driver {
+    /// Closes the connection with code 0 and no reason, as quinn closes a connection nothing
+    /// holds, if it is still open.
+    ///
+    /// A stream the application kept may still hold it, which would keep it open with nothing
+    /// reading its datagrams or its CONNECT stream. It is closed here, before the worker learns
+    /// that the driver is gone, so the peer never sees the worker's control stream end; and a
+    /// caller that closes the connection with a code of its own before it drops the driver
+    /// knows that its code is the one sent, whichever thread the worker runs on.
+    fn drop(&mut self) {
+        self.quic_connection.close(quinn::VarInt::from_u32(0), b"");
+    }
+}
+
 mod worker {
     use super::*;
     use crate::driver::streams::qpack::RemoteQPackDecStream;
@@ -419,12 +434,8 @@ mod worker {
                     Some(ErrorCode::NoError.to_code())
                 }
                 DriverError::Proto(error_code) => Some(error_code.to_code()),
-                // Code 0, as quinn closes a connection nothing holds. Here a stream the
-                // application kept may still hold it, which would keep it open with nothing
-                // reading its datagrams or its CONNECT stream. Closed before this worker's own
-                // streams are dropped, so the peer never sees its control stream end.
-                DriverError::Abandoned => Some(VarInt::from_u32(0)),
-                DriverError::NotConnected => None,
+                // The last driver closed the connection as it was dropped.
+                DriverError::Abandoned | DriverError::NotConnected => None,
             };
 
             // Published before the connection is closed, so that a caller the close wakes

@@ -26,7 +26,9 @@ async fn main() -> Result<()> {
     info!("Server ready!");
 
     for id in 0..i32::MAX {
-        let incoming_session = server.accept().await;
+        let Some(incoming_session) = server.accept().await else {
+            break;
+        };
         tokio::spawn(handle_connection(incoming_session).instrument(info_span!("Connection", id)));
     }
 

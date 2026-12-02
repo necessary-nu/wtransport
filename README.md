@@ -53,6 +53,7 @@ async fn main() -> Result<()> {
     let connection = Endpoint::server(config)?
         .accept()
         .await     // Awaits connection
+        .context("endpoint closed")?
         .await?    // Awaits session request
         .accept()  // Accepts request
         .await?;   // Awaits ready session

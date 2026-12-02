@@ -79,8 +79,7 @@ pub mod endpoint_side {
 /// #       .with_identity(Identity::self_signed(["doc"]).unwrap())?
 /// #       .build();
 /// let server = Endpoint::server(config)?;
-/// loop {
-///     let incoming_session = server.accept().await;
+/// while let Some(incoming_session) = server.accept().await {
 ///     // Spawn task that handles client incoming session...
 /// }
 /// # Ok(())
@@ -150,18 +149,18 @@ impl Endpoint<endpoint_side::Server> {
 
     /// Get the next incoming connection attempt from a client.
     ///
+    /// Returns `None` once the endpoint accepts no more connections: after
+    /// [`close`](Endpoint::close), or once the task driving its socket has stopped, as it does on
+    /// a socket error it cannot recover from. Every later call returns `None` as well.
+    ///
     /// The [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) starts
     /// once the returned [`IncomingSession`] is awaited.
-    pub async fn accept(&self) -> IncomingSession {
-        let quic_incoming = self
-            .endpoint
-            .accept()
-            .await
-            .expect("Endpoint cannot be closed");
+    pub async fn accept(&self) -> Option<IncomingSession> {
+        let quic_incoming = self.endpoint.accept().await?;
 
         debug!("New incoming QUIC connection");
 
-        IncomingSession(quic_incoming, self.handshake_timeout())
+        Some(IncomingSession(quic_incoming, self.handshake_timeout()))
     }
 
     /// Reloads the server configuration.
@@ -1120,7 +1119,7 @@ mod tests {
                 .connect(server.local_addr().unwrap(), "localhost")
                 .unwrap();
 
-            let incoming = server.accept().await;
+            let incoming = server.accept().await.unwrap();
             let started = Instant::now();
             let server_side = tokio::spawn(incoming.into_future());
             let connection = connecting.await.unwrap();
@@ -1199,6 +1198,25 @@ mod tests {
         let (result, _) = handshake.server_result().await;
 
         assert!(matches!(result, Err(ConnectionError::TimedOut)));
+    }
+
+    #[tokio::test]
+    async fn accept_ends_once_the_endpoint_is_closed() {
+        let (server, _) = server_with_handshake_timeout(None);
+
+        let accepting = server.accept();
+        tokio::pin!(accepting);
+        let waiting =
+            std::future::poll_fn(|cx| Poll::Ready(accepting.as_mut().poll(cx).is_pending())).await;
+        assert!(waiting);
+
+        server.close(VarInt::from_u32(0), b"shutdown");
+
+        let accepted = tokio::time::timeout(Duration::from_secs(1), accepting)
+            .await
+            .expect("accept ends");
+        assert!(accepted.is_none());
+        assert!(server.accept().await.is_none());
     }
 
     #[tokio::test]
@@ -1298,7 +1316,7 @@ mod tests {
 
         for expected in [Some("example"), None] {
             let accept = async {
-                let request = server.accept().await.await.unwrap();
+                let request = server.accept().await.unwrap().await.unwrap();
                 match expected {
                     Some(value) => request.accept_with_headers([("x-session-id", value)]).await,
                     None => request.accept().await,
@@ -1465,7 +1483,7 @@ mod tests {
         .unwrap();
 
         let (connection, request) = tokio::join!(client.connect(url), async {
-            server.accept().await.await.unwrap().accept().await
+            server.accept().await.unwrap().await.unwrap().accept().await
         });
         connection.unwrap();
         request.unwrap();
@@ -1609,7 +1627,7 @@ mod tests {
         });
 
         let request = tokio::time::timeout(Duration::from_secs(2), async {
-            server.accept().await.await
+            server.accept().await.unwrap().await
         })
         .await
         .expect("the server's handshake ends")
@@ -1681,7 +1699,7 @@ mod tests {
 
         let (connected, quic_connection) = tokio::time::timeout(Duration::from_secs(2), async {
             tokio::join!(client.connect(url), async {
-                let request = server.accept().await.await.unwrap();
+                let request = server.accept().await.unwrap().await.unwrap();
                 let quic_connection = request.quic_connection.clone();
                 request.forbidden().await;
                 quic_connection

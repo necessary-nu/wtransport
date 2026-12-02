@@ -60,7 +60,7 @@ pub(crate) async fn quic_connection_pair(
     let server_address = server.local_addr().unwrap();
 
     let connecting = client.connect(server_address, "localhost").unwrap();
-    let quic_connection = server.accept().await.0.await.unwrap();
+    let quic_connection = server.accept().await.unwrap().0.await.unwrap();
     let client_connection = connecting.await.unwrap();
 
     (quic_connection, client_connection)
@@ -147,7 +147,7 @@ pub(crate) async fn session_pair(
     let (server_connection, client_connection) =
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(
-                async { server.accept().await.await.unwrap().accept().await },
+                async { server.accept().await.unwrap().await.unwrap().accept().await },
                 client.connect(url)
             )
         })

@@ -70,7 +70,9 @@ mod webtransport {
             info!("Server running on port {}", self.local_port());
 
             for id in 0..i32::MAX {
-                let incoming_session = self.endpoint.accept().await;
+                let Some(incoming_session) = self.endpoint.accept().await else {
+                    break;
+                };
 
                 tokio::spawn(
                     Self::handle_incoming_session(incoming_session)

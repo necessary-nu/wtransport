@@ -57,12 +57,13 @@
 //!
 //!     let server = Endpoint::server(config)?;
 //!
-//!     loop {
-//!         let incoming_session = server.accept().await;
+//!     while let Some(incoming_session) = server.accept().await {
 //!         let incoming_request = incoming_session.await?;
 //!         let connection = incoming_request.accept().await?;
 //!         // ...
 //!     }
+//!
+//!     Ok(())
 //! }
 //! ```
 //! See [repository server example](https://github.com/BiagioFesta/wtransport/blob/master/wtransport/examples/server.rs)

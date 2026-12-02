@@ -113,8 +113,10 @@ await transport.ready;
 // Create a bidirectional stream
 let stream = await transport.createBidirectionalStream();
 
-// Send data from the client to the server
-await stream.writable.getWriter().write(new TextEncoder().encode("hello"));
+// Send data from the client to the server, then end the stream
+const writer = stream.writable.getWriter();
+await writer.write(new TextEncoder().encode("hello"));
+await writer.close();
 
 // Read data reply from the server
 let data = await stream.readable.getReader().read();

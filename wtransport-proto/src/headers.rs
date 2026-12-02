@@ -7,8 +7,10 @@ use crate::qpack::DecodingError;
 use crate::qpack::Encoder;
 use crate::qpack::FieldLine;
 use std::borrow::Cow;
+use std::collections::hash_map;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::iter::FusedIterator;
 
 /// The largest field section, in bytes, that [`Headers::with_frame`] accepts.
 ///
@@ -83,16 +85,52 @@ impl ReceiveOptions {
     }
 }
 
-/// HTTP3 headers from the request or response.
+/// HTTP3 headers from the request or response: a map from field name to value.
 ///
-/// Field names are held in lower case, as HTTP/3 requires on the wire (RFC 9114 §4.2):
-/// names are lower-cased when they are inserted, and looked up regardless of case.
+/// Field names are stored in lower case, as HTTP/3 requires on the wire (RFC 9114 §4.2):
+/// names are lower-cased when they are inserted, [`get`](Self::get) and
+/// [`contains`](Self::contains) match a name regardless of ASCII case, and
+/// [`iter`](Self::iter) and [`as_ref`](AsRef::as_ref) give names in lower case. A field
+/// received more than once is held once, its values joined (see [`with_frame`](Self::with_frame)).
 ///
 /// Every field is checked as it is inserted, with the rules [`Headers::with_frame`] applies
 /// on receipt (see [`InvalidHeader`]), and pseudo-header fields cannot be inserted at all: a
 /// [`Frame`] generated from any `Headers` decodes back to the same fields.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Headers(HashMap<String, String>);
+
+/// An iterator over the fields of [`Headers`], as `(name, value)` pairs.
+///
+/// Made by [`Headers::iter`].
+#[derive(Clone, Debug)]
+pub struct Iter<'a>(hash_map::Iter<'a, String, String>);
+
+impl<'a> Iterator for Iter<'a> {
+    type Item = (&'a str, &'a str);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0
+            .next()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl ExactSizeIterator for Iter<'_> {}
+
+impl FusedIterator for Iter<'_> {}
+
+impl<'a> IntoIterator for &'a Headers {
+    type Item = (&'a str, &'a str);
+    type IntoIter = Iter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
 
 impl Headers {
     /// Constructs empty headers.
@@ -197,20 +235,45 @@ impl Headers {
 
     /// Returns a reference to the value associated with the key.
     ///
-    /// The key is matched regardless of case.
+    /// The key is matched regardless of ASCII case: `get("Authorization")` finds the
+    /// `authorization` field.
     pub fn get<K>(&self, key: K) -> Option<&str>
     where
         K: AsRef<str>,
     {
-        let key = key.as_ref();
+        self.lookup(key.as_ref()).map(String::as_str)
+    }
 
-        let value = if key.bytes().any(|byte| byte.is_ascii_uppercase()) {
+    /// Whether the headers hold a field with this name, matched regardless of ASCII case.
+    pub fn contains<K>(&self, key: K) -> bool
+    where
+        K: AsRef<str>,
+    {
+        self.lookup(key.as_ref()).is_some()
+    }
+
+    /// An iterator over the fields as `(name, value)` pairs, names in lower case, in no
+    /// particular order.
+    pub fn iter(&self) -> Iter<'_> {
+        Iter(self.0.iter())
+    }
+
+    /// The number of fields, pseudo-header fields included.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether there are no fields.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn lookup(&self, key: &str) -> Option<&String> {
+        if key.bytes().any(|byte| byte.is_ascii_uppercase()) {
             self.0.get(&key.to_ascii_lowercase())
         } else {
             self.0.get(key)
-        };
-
-        value.map(String::as_str)
+        }
     }
 
     /// Inserts a field (key, value) in the headers.
@@ -342,6 +405,9 @@ impl Headers {
 
 impl AsRef<HashMap<String, String>> for Headers {
     /// The fields, keyed by lower-case name.
+    ///
+    /// A lookup in the map is case-sensitive: `get("Authorization")` on it finds nothing,
+    /// where [`Headers::get`] finds the `authorization` field.
     fn as_ref(&self) -> &HashMap<String, String> {
         &self.0
     }
@@ -409,6 +475,46 @@ mod tests {
         assert_eq!(headers.get("key1"), Some("value1"));
         assert_eq!(headers.get("key2"), Some("value2"));
         assert_eq!(headers.get("key3"), None);
+    }
+
+    /// What an application reading a received request relies on, whatever case it writes
+    /// names in.
+    #[test]
+    fn read_api() {
+        let headers = parse(&connect_with(&[
+            ("authorization", "Bearer abc"),
+            ("x-request-id", "1"),
+            ("x-request-id", "2"),
+        ]))
+        .unwrap();
+
+        for name in ["authorization", "Authorization", "AUTHORIZATION"] {
+            assert_eq!(headers.get(name), Some("Bearer abc"), "{name}");
+            assert!(headers.contains(name), "{name}");
+        }
+        assert_eq!(headers.get("X-Request-Id"), Some("1, 2"));
+        assert!(headers.contains(":Authority"));
+        assert!(!headers.contains("x-other"));
+        assert_eq!(headers.get("x-other"), None);
+
+        assert_eq!(headers.len(), CONNECT.len() + 2);
+        assert!(!headers.is_empty());
+        assert!(Headers::new().is_empty());
+        assert_eq!(Headers::new().len(), 0);
+        assert_eq!(Headers::new().iter().next(), None);
+
+        let mut fields = headers.iter().collect::<Vec<_>>();
+        fields.sort_unstable();
+        let mut expected =
+            connect_with(&[("authorization", "Bearer abc"), ("x-request-id", "1, 2")]);
+        expected.sort_unstable();
+        assert_eq!(fields, expected);
+        assert_eq!(headers.iter().len(), headers.len());
+        assert_eq!((&headers).into_iter().count(), headers.len());
+
+        let copy = headers.clone();
+        assert_eq!(copy, headers);
+        assert!(format!("{copy:?}").contains("x-request-id"));
     }
 
     #[test]

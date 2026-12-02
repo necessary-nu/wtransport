@@ -552,9 +552,10 @@ impl FrameReader {
         Poll::Ready(result)
     }
 
-    /// Reads the header of the next frame and returns its type, so that the frame can be
-    /// judged by its type before any of its payload is read. The frame is left for
-    /// [`Self::poll_read`], which resumes after the header.
+    /// Reads the type of the next frame and returns it, so that the frame can be judged by
+    /// its type before any more of it is read: not a byte of its length, which a peer may
+    /// never finish sending, nor of its payload. The frame is left for [`Self::poll_read`],
+    /// which resumes after the type.
     ///
     /// Like [`Self::read_async`], it keeps its progress in the reader: polled again before
     /// the frame has been read, it returns the same type without reading anything.
@@ -566,8 +567,8 @@ impl FrameReader {
     where
         R: AsyncRead + Unpin + ?Sized,
     {
-        match ready!(self.poll_full_header(cx, reader)) {
-            Ok((kind_id, _)) => Poll::Ready(Ok(kind_id)),
+        match ready!(self.poll_kind_id(cx, reader)) {
+            Ok(kind_id) => Poll::Ready(Ok(kind_id)),
             Err(error) => {
                 self.reset();
                 Poll::Ready(Err(error))
@@ -641,6 +642,26 @@ impl FrameReader {
         self.payload_read = 0;
     }
 
+    fn poll_kind_id<R>(
+        &mut self,
+        cx: &mut Context<'_>,
+        reader: &mut R,
+    ) -> Poll<Result<VarInt, IoReadError>>
+    where
+        R: AsyncRead + Unpin + ?Sized,
+    {
+        // A varint's first byte gives its size.
+        ready!(self.poll_header(cx, reader, 1))?;
+        let kind_end = VarInt::parse_size(self.header[0]);
+        ready!(self.poll_header(cx, reader, kind_end))?;
+
+        let kind_id = BufferReader::new(&self.header[..kind_end])
+            .get_varint()
+            .expect("Frame type is complete");
+
+        Poll::Ready(Ok(kind_id))
+    }
+
     /// Reads the frame type and the varint that follows it: the payload length or, for a
     /// WebTransport frame, the session ID.
     fn poll_full_header<R>(
@@ -651,16 +672,15 @@ impl FrameReader {
     where
         R: AsyncRead + Unpin + ?Sized,
     {
-        // Each varint's first byte gives its size.
-        ready!(self.poll_header(cx, reader, 1))?;
+        let kind_id = ready!(self.poll_kind_id(cx, reader))?;
         let kind_end = VarInt::parse_size(self.header[0]);
         ready!(self.poll_header(cx, reader, kind_end + 1))?;
         let header_end = kind_end + VarInt::parse_size(self.header[kind_end]);
         ready!(self.poll_header(cx, reader, header_end))?;
 
-        let mut header = BufferReader::new(&self.header[..header_end]);
-        let kind_id = header.get_varint().expect("Header is complete");
-        let value = header.get_varint().expect("Header is complete");
+        let value = BufferReader::new(&self.header[kind_end..header_end])
+            .get_varint()
+            .expect("Header is complete");
 
         Poll::Ready(Ok((kind_id, value)))
     }

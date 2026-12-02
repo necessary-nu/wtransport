@@ -2268,6 +2268,86 @@ mod tests {
         assert_closed_with(&server_connection, ErrorCode::MissingSettings).await;
     }
 
+    /// A handshake timeout far enough off that a handshake ending there cannot pass for one
+    /// refused at once.
+    const DISTANT_DEADLINE: Duration = Duration::from_secs(5);
+
+    /// Control streams whose first frame is not SETTINGS, each cut short where the peer stops
+    /// sending: after the first byte of an 8-byte length, or after a whole header declaring
+    /// 2^62-1 bytes and a part of them.
+    fn control_streams_without_settings_first() -> [(&'static str, Vec<u8>); 4] {
+        const RESERVED: u32 = 0x21;
+        const UNKNOWN: u32 = 0x0042_4242;
+
+        let control = |kind: u32, rest: &[u8]| {
+            let mut buffer = Vec::new();
+            StreamHeader::new_control().write(&mut buffer).unwrap();
+            buffer.put_varint(VarInt::from_u32(kind)).unwrap();
+            buffer.extend_from_slice(rest);
+            buffer
+        };
+        let whole_header = [[0xff; 8].as_slice(), &[0xab; 100]].concat();
+
+        [
+            ("reserved, partial length", control(RESERVED, &[0xc0])),
+            ("unknown, partial length", control(UNKNOWN, &[0xc0])),
+            ("reserved, whole header", control(RESERVED, &whole_header)),
+            ("unknown, whole header", control(UNKNOWN, &whole_header)),
+        ]
+    }
+
+    #[tokio::test]
+    async fn server_refuses_a_first_frame_other_than_settings_at_once() {
+        let (server, certificate_chain) = server_with_handshake_timeout(Some(DISTANT_DEADLINE));
+
+        for (case, control) in control_streams_without_settings_first() {
+            let mut handshake =
+                PlainHandshake::start(&server, &certificate_chain, keep_alive()).await;
+            // Kept open: the end of a control stream would close the connection too.
+            let mut stream = handshake.connection.open_uni().await.unwrap();
+            stream.write_all(&control).await.unwrap();
+
+            let (result, _) = handshake.server_result().await;
+
+            assert_eq!(
+                result.err(),
+                Some(ConnectionError::local_h3_error(ErrorCode::MissingSettings)),
+                "{case}"
+            );
+            assert_closed_with(&handshake.connection, ErrorCode::MissingSettings).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn client_refuses_a_first_frame_other_than_settings_at_once() {
+        let (server, certificate_chain) = plain_quic_server();
+        let client = client_with_handshake_timeout(&certificate_chain, Some(DISTANT_DEADLINE));
+        let url = format!("https://{}/", server.local_addr().unwrap());
+
+        for (case, control) in control_streams_without_settings_first() {
+            let (connected, (connection, _stream)) = tokio::time::timeout(HANG_GUARD, async {
+                tokio::join!(client.connect(url.as_str()), async {
+                    let connection = server.accept().await.unwrap().await.unwrap();
+                    let mut stream = connection.open_uni().await.unwrap();
+                    stream.write_all(&control).await.unwrap();
+                    (connection, stream)
+                })
+            })
+            .await
+            .expect("connect ends");
+
+            assert!(
+                matches!(
+                    &connected,
+                    Err(ConnectingError::ConnectionError(error))
+                        if *error == ConnectionError::local_h3_error(ErrorCode::MissingSettings)
+                ),
+                "{case}: {connected:?}"
+            );
+            assert_closed_with(&connection, ErrorCode::MissingSettings).await;
+        }
+    }
+
     #[derive(Debug)]
     struct UnresponsiveResolver;
 

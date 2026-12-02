@@ -632,9 +632,9 @@ pub mod uniremote {
         /// See [`Frame::read_async`].
         ///
         /// A frame that the stream does not allow is refused as soon as its type is read,
-        /// before any of its payload: on a control stream, a first frame other than SETTINGS
-        /// with [`ErrorCode::MissingSettings`] (RFC 9114 §6.2.1), whatever its type, and DATA,
-        /// HEADERS, a WebTransport frame or a second SETTINGS with
+        /// before its length and its payload: on a control stream, a first frame other than
+        /// SETTINGS with [`ErrorCode::MissingSettings`] (RFC 9114 §6.2.1), whatever its type,
+        /// and DATA, HEADERS, a WebTransport frame or a second SETTINGS with
         /// [`ErrorCode::FrameUnexpected`]. Once SETTINGS have been read, reserved and unknown
         /// frames are skipped, at any length.
         ///
@@ -1690,7 +1690,7 @@ mod tests {
         }
 
         /// RFC 9114 §6.2.1: anything but SETTINGS first is `H3_MISSING_SETTINGS`, decided on
-        /// its type, before a payload the peer may never finish sending.
+        /// its type, before a length or a payload the peer may never finish sending.
         #[test]
         fn first_frame_other_than_settings_is_refused_on_its_type() {
             for (case, data) in [
@@ -1726,6 +1726,53 @@ mod tests {
                 assert!(kinds.is_empty(), "{case}: {kinds:?}");
                 assert!(
                     matches!(end, Some(IoReadError::H3(ErrorCode::MissingSettings))),
+                    "{case}: {end:?}"
+                );
+            }
+        }
+
+        /// The type of a frame followed by the first byte of an 8-byte length.
+        fn type_then_partial_length(kind: VarInt) -> Vec<u8> {
+            let mut buffer = Vec::new();
+            buffer.put_varint(kind).unwrap();
+            buffer.push(0xc0);
+            buffer
+        }
+
+        /// Reads `data`, which arrives a byte at a time, from a control stream, and nothing
+        /// more after it.
+        fn read_byte_by_byte(data: Vec<u8>) -> (Vec<FrameKind>, Option<IoReadError>) {
+            let len = data.len();
+            read_resuming(data, 0, |source| {
+                source.released += 1;
+                source.released <= len
+            })
+        }
+
+        /// The verdict on a frame's type does not wait for its length, a byte of which may be
+        /// all the peer ever sends.
+        #[test]
+        fn frame_is_refused_on_its_type_before_its_length() {
+            for (case, kind) in [("reserved", RESERVED), ("unknown", UNKNOWN), ("DATA", DATA)] {
+                let (kinds, end) = read_byte_by_byte(type_then_partial_length(kind));
+
+                assert!(kinds.is_empty(), "{case}: {kinds:?}");
+                assert!(
+                    matches!(end, Some(IoReadError::H3(ErrorCode::MissingSettings))),
+                    "{case}: {end:?}"
+                );
+            }
+
+            for (case, kind) in [("DATA", DATA), ("HEADERS", HEADERS), ("SETTINGS", SETTINGS)] {
+                let (kinds, end) =
+                    read_byte_by_byte([settings(), type_then_partial_length(kind)].concat());
+
+                assert!(
+                    matches!(kinds.as_slice(), [FrameKind::Settings]),
+                    "{case}: {kinds:?}"
+                );
+                assert!(
+                    matches!(end, Some(IoReadError::H3(ErrorCode::FrameUnexpected))),
                     "{case}: {end:?}"
                 );
             }
@@ -1806,13 +1853,8 @@ mod tests {
                 frame_start(HEADERS, VarInt::from_u32(16_384), 0),
             ]
             .concat();
-            let len = data.len();
 
-            // One more byte each time a read has to wait for more.
-            let (kinds, end) = read_resuming(data, 0, |source| {
-                source.released += 1;
-                source.released <= len
-            });
+            let (kinds, end) = read_byte_by_byte(data);
 
             assert!(
                 matches!(

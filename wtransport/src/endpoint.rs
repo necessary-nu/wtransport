@@ -1822,6 +1822,11 @@ mod tests {
     /// fails: long enough that a loaded machine does not reach it.
     const HANG_GUARD: Duration = Duration::from_secs(10);
 
+    /// Handshake timeout of the tests that only check which one is kept. It counts while the
+    /// QUIC handshake runs, so a short one could pass if the machine stalls; this one is
+    /// longer than [`HANG_GUARD`], and differs from [`DEFAULT_HANDSHAKE_TIMEOUT`].
+    const KEPT_DEADLINE: Duration = Duration::from_secs(60);
+
     fn loopback() -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], 0))
     }
@@ -1962,13 +1967,46 @@ mod tests {
         .await;
     }
 
+    /// The deadline starts once the server has read the client's SETTINGS: one started before
+    /// could pass, if the machine stalls, while they are still unread, and the handshake
+    /// would then rightly close with `H3_MISSING_SETTINGS`.
     #[tokio::test]
     async fn server_handshake_times_out_without_session_request() {
         let (quic_connection, client_connection) = quic_connection_pair(keep_alive()).await;
         let _control = open_client_control_stream(&client_connection).await;
 
-        assert_server_handshake_times_out(quic_connection, &client_connection, ErrorCode::NoError)
-            .await;
+        let progress = HandshakeProgress::default();
+        let mut accepting = pin!(IncomingSessionFuture::accept(
+            std::future::ready(Ok(quic_connection)),
+            Some(DEADLINE),
+            None,
+            ReceiveOptions::default(),
+            &progress,
+        ));
+        let reading_settings = std::future::poll_fn(|cx| {
+            if let Poll::Ready(result) = accepting.as_mut().poll(cx) {
+                panic!("the handshake ended: {:?}", result.map(|_| ()));
+            }
+            match progress.settings_received.load(Ordering::Relaxed) {
+                true => Poll::Ready(()),
+                false => Poll::Pending,
+            }
+        });
+        tokio::time::timeout(HANG_GUARD, reading_settings)
+            .await
+            .expect("the server reads the client's SETTINGS");
+
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            HANG_GUARD,
+            progress.within(Some(DEADLINE), accepting.as_mut()),
+        )
+        .await
+        .expect("the server's handshake ends");
+
+        assert!(result.is_err(), "the handshake did not time out");
+        assert!(started.elapsed() >= DEADLINE);
+        assert_closed_with(&client_connection, ErrorCode::NoError).await;
     }
 
     /// The deadline also covers the QUIC handshake, where a connection closed has no HTTP/3
@@ -2109,7 +2147,7 @@ mod tests {
     #[cfg(feature = "quinn")]
     #[tokio::test]
     async fn quic_constructors_keep_the_handshake_timeout_given() {
-        for given in [None, Some(DEADLINE)] {
+        for given in [None, Some(KEPT_DEADLINE)] {
             let kept = handshake_timeout_kept(|incoming| {
                 IncomingSessionFuture::with_quic_incoming_and_timeout(incoming, given)
             })
@@ -2137,7 +2175,7 @@ mod tests {
 
     #[tokio::test]
     async fn endpoint_keeps_the_handshake_timeout_configured() {
-        for configured in [None, Some(DEADLINE)] {
+        for configured in [None, Some(KEPT_DEADLINE)] {
             let (server, certificate_chain) = server_with_handshake_timeout(configured);
             let mut handshake =
                 PlainHandshake::start(&server, &certificate_chain, keep_alive()).await;
@@ -2236,12 +2274,17 @@ mod tests {
         .unwrap();
 
         // The deadline also covers the QUIC handshake, where a connection closed has no
-        // HTTP/3 code: the code is checked below, on an established connection.
+        // HTTP/3 code: the code is checked below, on an established connection. So the server
+        // may never get a connection, or one already closed, if the machine stalls.
         let started = Instant::now();
-        let (connected, _server_connection) = tokio::time::timeout(HANG_GUARD, async {
-            tokio::join!(client.connect(url), async {
-                server.accept().await.unwrap().await.unwrap()
-            })
+        let connected = tokio::time::timeout(HANG_GUARD, async {
+            tokio::select! {
+                connected = client.connect(url) => connected,
+                () = async {
+                    let _connection = server.accept().await.unwrap().await;
+                    std::future::pending().await
+                } => unreachable!(),
+            }
         })
         .await
         .expect("connect ends");
@@ -3617,44 +3660,61 @@ mod tests {
         assert_closed_with(&connection, ErrorCode::Message).await;
     }
 
+    /// The deadline starts once the client is reading interim responses: one started before
+    /// could pass, if the machine stalls, before the client has read any.
     #[tokio::test]
     async fn endless_interim_responses_end_at_the_handshake_timeout() {
+        const STREAM_WINDOW: u32 = 1024;
+
         let (server, certificate_chain) = plain_quic_server();
-        let client = Endpoint::client(
-            ClientConfig::builder()
-                .with_bind_address(loopback())
-                .with_server_certificate_hashes([certificate_chain.as_slice()[0].hash()])
-                .handshake_timeout(Some(DEADLINE))
-                .build(),
-        )
-        .unwrap();
-        let url = format!("https://{}/", server.local_addr().unwrap());
-        let interim = headers_frame(&[(":status", "103"), ("link", "</style.css>")]).repeat(64);
+        // The server can send no more than this on the response stream until the client has
+        // read from it.
+        let mut transport_config = keep_alive();
+        transport_config.stream_receive_window(quinn::VarInt::from_u32(STREAM_WINDOW));
+        let quic_client = plain_quic_client(&certificate_chain, transport_config);
+        let connecting = quic_client
+            .connect(server.local_addr().unwrap(), "localhost")
+            .unwrap();
+        let server_connection = server.accept().await.unwrap().await.unwrap();
+        let quic_connection = connecting.await.unwrap();
+        let _control =
+            open_control_stream(&server_connection, webtransport_settings().build()).await;
+
+        let interim = headers_frame(&[(":status", "103"), ("link", "</style.css>")]).repeat(256);
+        assert!(interim.len() > 2 * STREAM_WINDOW as usize);
+
+        let progress = HandshakeProgress::default();
+        let mut requesting = pin!(request_session(
+            quic_connection,
+            SessionRequestProto::new("https://localhost/").unwrap(),
+            ReceiveOptions::default(),
+            &progress,
+        ));
+        let (mut response, _request) = tokio::time::timeout(HANG_GUARD, async {
+            tokio::select! {
+                requested = requesting.as_mut() => panic!("connect ended: {requested:?}"),
+                streams = async {
+                    let (mut response, request) = server_connection.accept_bi().await.unwrap();
+                    response.write_all(&interim).await.unwrap();
+                    (response, request)
+                } => streams,
+            }
+        })
+        .await
+        .expect("the client reads interim responses");
 
         let started = Instant::now();
-        let (connected, sent) = tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(client.connect(url), async {
-                let (_connection, _control, mut response, _request) =
-                    accept_request_stream(&server).await;
-                let mut sent = 0;
-                while response.write_all(&interim).await.is_ok() {
-                    sent += 64;
-                }
-                sent
+        let (result, ()) = tokio::time::timeout(HANG_GUARD, async {
+            tokio::join!(progress.within(Some(DEADLINE), requesting), async {
+                while response.write_all(&interim).await.is_ok() {}
             })
         })
         .await
         .expect("connect ends at the handshake timeout");
 
-        assert!(
-            matches!(
-                connected,
-                Err(ConnectingError::ConnectionError(ConnectionError::TimedOut))
-            ),
-            "{connected:?}"
-        );
+        assert!(result.is_err(), "{:?}", result.ok());
         assert!(started.elapsed() >= DEADLINE);
-        assert!(sent > 64, "only {sent} interim responses were sent");
+        assert_closed_with(&server_connection, ErrorCode::NoError).await;
     }
 
     #[tokio::test]
@@ -3897,27 +3957,62 @@ mod tests {
         );
     }
 
+    /// The deadline of the unanswered request starts once the client's QUIC stack has the
+    /// stop: one started before could pass, if the machine stalls, before the client has seen
+    /// the stop, and so check nothing.
     #[tokio::test]
     async fn request_stopped_with_no_error_is_still_waited_for() {
         let no_error = ErrorCode::NoError.to_code();
         let (server, certificate_chain) = plain_quic_server();
-        let client = client_with_handshake_timeout(&certificate_chain, Some(DEADLINE));
+        let client = client_with_handshake_timeout(&certificate_chain, None);
         let ok: &[(&str, &str)] = &[(":status", "200")];
 
         let answered =
             connect_to_a_server_that_stops_the_request(&server, &client, no_error, Some(ok)).await;
         assert!(answered.is_ok(), "{answered:?}");
 
+        let quic_client = plain_quic_client(&certificate_chain, keep_alive());
+        let connecting = quic_client
+            .connect(server.local_addr().unwrap(), "localhost")
+            .unwrap();
+        let server_connection = server.accept().await.unwrap().await.unwrap();
+        let quic_connection = connecting.await.unwrap();
+        let _control =
+            open_control_stream(&server_connection, webtransport_settings().build()).await;
+
+        let progress = HandshakeProgress::default();
+        let mut requesting = pin!(request_session(
+            quic_connection.clone(),
+            SessionRequestProto::new("https://localhost/").unwrap(),
+            ReceiveOptions::default(),
+            &progress,
+        ));
+        let stopping = async {
+            let (response, mut request) = server_connection.accept_bi().await.unwrap();
+            // The request arrived whole, so the client has written all of it.
+            read_headers_frame_len(&mut request).await;
+            request.stop(varint_w2q(no_error)).unwrap();
+            while quic_connection.stats().frame_rx.stop_sending == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            (response, request)
+        };
+        let _streams = tokio::time::timeout(HANG_GUARD, async {
+            tokio::select! {
+                requested = requesting.as_mut() => panic!("connect ended: {requested:?}"),
+                streams = stopping => streams,
+            }
+        })
+        .await
+        .expect("the stop reaches the client");
+
         let started = Instant::now();
         let unanswered =
-            connect_to_a_server_that_stops_the_request(&server, &client, no_error, None).await;
-        assert!(
-            matches!(
-                unanswered,
-                Err(ConnectingError::ConnectionError(ConnectionError::TimedOut))
-            ),
-            "{unanswered:?}"
-        );
+            tokio::time::timeout(HANG_GUARD, progress.within(Some(DEADLINE), requesting))
+                .await
+                .expect("connect ends");
+
+        assert!(unanswered.is_err(), "{:?}", unanswered.ok());
         assert!(started.elapsed() >= DEADLINE);
     }
 

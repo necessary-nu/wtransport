@@ -800,7 +800,7 @@ impl ConnectRequestBuilder {
     ///   set from the URL;
     /// - [`InvalidHeader::Name`] if the name is not a token (RFC 9110 §5.6.2);
     /// - [`InvalidHeader::Value`] if the value contains a control character other than
-    ///   horizontal tab;
+    ///   horizontal tab (U+0000 to U+001F but U+0009, U+007F, or U+0080 to U+009F);
     /// - [`InvalidHeader::ConnectionSpecific`] if the field is one that HTTP/3 forbids (RFC 9114
     ///   §4.2): `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding` or
     ///   `upgrade`, or `te` with a value other than `trailers`;
@@ -1189,18 +1189,20 @@ impl SessionRequest {
 
     /// Returns the `origin` field of the request if present.
     ///
-    /// It is as sent, and may hold any Unicode text but control characters other than
-    /// horizontal tab, bidirectional controls included: escape it before it is logged or
-    /// displayed.
+    /// It is as sent, and may hold any Unicode text but a control character other than
+    /// horizontal tab (U+0000 to U+001F but U+0009, U+007F, or U+0080 to U+009F), format
+    /// characters such as bidirectional controls and zero-width characters included: escape
+    /// it before it is logged or displayed.
     pub fn origin(&self) -> Option<&str> {
         self.stream_session.request().origin()
     }
 
     /// Returns the `user-agent` field of the request if present.
     ///
-    /// It is as sent, and may hold any Unicode text but control characters other than
-    /// horizontal tab, bidirectional controls included: escape it before it is logged or
-    /// displayed.
+    /// It is as sent, and may hold any Unicode text but a control character other than
+    /// horizontal tab (U+0000 to U+001F but U+0009, U+007F, or U+0080 to U+009F), format
+    /// characters such as bidirectional controls and zero-width characters included: escape
+    /// it before it is logged or displayed.
     pub fn user_agent(&self) -> Option<&str> {
         self.stream_session.request().user_agent()
     }
@@ -1212,15 +1214,17 @@ impl SessionRequest {
     /// finds a name in any case: `get("Authorization")` gives the `authorization` field. A
     /// field the client sent more than once is held once, its values joined in the order
     /// received with `", "`, or with `"; "` for `cookie`. A value may hold any Unicode text but
-    /// control characters other than horizontal tab, bidirectional controls included: escape it
-    /// before it is logged or displayed.
+    /// a control character other than horizontal tab (U+0000 to U+001F but U+0009, U+007F, or
+    /// U+0080 to U+009F), format characters such as bidirectional controls and zero-width
+    /// characters included: escape it before it is logged or displayed.
     ///
     /// A malformed request never gets here: the server stops its request stream and resets its
     /// response stream with `H3_MESSAGE_ERROR`, and logs at debug level the rule it broke. That
     /// is a request with a name that is empty, not a token or not lower case (unless the server
     /// [accepts upper-case names](crate::config::ServerConfigBuilder::accept_upper_case_header_names)),
     /// a name or value that is not UTF-8, a value that contains a control character other than
-    /// horizontal tab, a connection-specific field (`connection`, `keep-alive`,
+    /// horizontal tab (U+0000 to U+001F but U+0009, U+007F, or U+0080 to U+009F), a
+    /// connection-specific field (`connection`, `keep-alive`,
     /// `proxy-connection`, `transfer-encoding` or `upgrade`, or `te` with a value other than
     /// `trailers`), a pseudo-header field that is unknown, repeated or after a regular field, a
     /// field section larger than
@@ -2768,6 +2772,8 @@ mod tests {
             ("x-note", "paid\r\nx-approved: yes", InvalidHeader::Value),
             ("x-note", "paid\0", InvalidHeader::Value),
             ("x-note", "paid\u{1b}[2J", InvalidHeader::Value),
+            ("x-note", "paid\u{9b}2J", InvalidHeader::Value),
+            ("x-note", "paid\u{85}", InvalidHeader::Value),
             ("Connection", "close", InvalidHeader::ConnectionSpecific),
             ("te", "gzip", InvalidHeader::ConnectionSpecific),
             ("host", "evil.example", InvalidHeader::HostMismatch),

@@ -249,18 +249,20 @@ impl SessionRequest {
 
     /// Returns the `origin` field of the request if present.
     ///
-    /// It is as sent, and may hold any Unicode text but control characters other than
-    /// horizontal tab, bidirectional controls included: escape it before it is logged or
-    /// displayed.
+    /// It is as sent, and may hold any Unicode text but a control character other than
+    /// horizontal tab (U+0000 to U+001F but U+0009, U+007F, or U+0080 to U+009F), format
+    /// characters such as bidirectional controls and zero-width characters included: escape
+    /// it before it is logged or displayed.
     pub fn origin(&self) -> Option<&str> {
         self.0.get("origin")
     }
 
     /// Returns the `user-agent` field of the request if present.
     ///
-    /// It is as sent, and may hold any Unicode text but control characters other than
-    /// horizontal tab, bidirectional controls included: escape it before it is logged or
-    /// displayed.
+    /// It is as sent, and may hold any Unicode text but a control character other than
+    /// horizontal tab (U+0000 to U+001F but U+0009, U+007F, or U+0080 to U+009F), format
+    /// characters such as bidirectional controls and zero-width characters included: escape
+    /// it before it is logged or displayed.
     pub fn user_agent(&self) -> Option<&str> {
         self.0.get("user-agent")
     }
@@ -268,8 +270,10 @@ impl SessionRequest {
     /// Gets a field from the request (if present), matching the name regardless of ASCII
     /// case, as [`Headers::get`] does.
     ///
-    /// The value may hold any Unicode text but control characters other than horizontal tab,
-    /// bidirectional controls included: escape it before it is logged or displayed.
+    /// The value may hold any Unicode text but a control character other than horizontal tab
+    /// (U+0000 to U+001F but U+0009, U+007F, or U+0080 to U+009F), format characters such as
+    /// bidirectional controls and zero-width characters included: escape it before it is
+    /// logged or displayed.
     pub fn get<K>(&self, key: K) -> Option<&str>
     where
         K: AsRef<str>,
@@ -289,8 +293,9 @@ impl SessionRequest {
     /// [`InvalidHeader::HostMismatch`] if the key is `host` and the value differs from
     /// [`authority`](Self::authority) other than in ASCII case, as RFC 9114 §4.3.1 forbids and
     /// `SessionRequest::try_from` refuses on receipt; or another [`InvalidHeader`] if the key
-    /// is not a token, the value contains a control character other than horizontal tab, the
-    /// field is connection-specific (RFC 9114 §4.2), or the request would be larger than
+    /// is not a token, the value contains a control character other than horizontal tab
+    /// (U+0000 to U+001F but U+0009, U+007F, or U+0080 to U+009F), the field is
+    /// connection-specific (RFC 9114 §4.2), or the request would be larger than
     /// [`MAX_FIELD_SECTION_SIZE`].
     pub fn insert<K, V>(&mut self, key: K, value: V) -> Result<(), InvalidHeader>
     where
@@ -570,8 +575,9 @@ impl SessionResponse {
     /// The response is left as it was, and [`InvalidHeader::PseudoHeader`] if the key starts
     /// with `:`, so that `:status` keeps the status code the response was constructed with;
     /// or another [`InvalidHeader`] if the key is not a token, the value contains a control
-    /// character other than horizontal tab, the field is connection-specific (RFC 9114 §4.2),
-    /// or the response would be larger than [`MAX_FIELD_SECTION_SIZE`].
+    /// character other than horizontal tab (U+0000 to U+001F but U+0009, U+007F, or U+0080 to
+    /// U+009F), the field is connection-specific (RFC 9114 §4.2), or the response would be
+    /// larger than [`MAX_FIELD_SECTION_SIZE`].
     pub fn add<K, V>(&mut self, key: K, value: V) -> Result<(), InvalidHeader>
     where
         K: ToString,
@@ -866,6 +872,8 @@ mod tests {
             ("", "value", InvalidHeader::Name),
             ("x-note", "paid\r\nx-approved: yes", InvalidHeader::Value),
             ("x-note", "a\0b", InvalidHeader::Value),
+            ("user-agent", "ok\u{9b}2J", InvalidHeader::Value),
+            ("x-note", "a\u{85}b", InvalidHeader::Value),
         ] {
             assert_eq!(request.insert(key, value), Err(error), "{key:?}: {value:?}");
         }
@@ -948,6 +956,8 @@ mod tests {
             (":path", "/", InvalidHeader::PseudoHeader),
             ("x name", "value", InvalidHeader::Name),
             ("x-note", "a\nb", InvalidHeader::Value),
+            ("x-note", "a\u{80}b", InvalidHeader::Value),
+            ("x-note", "a\u{9f}b", InvalidHeader::Value),
         ] {
             assert_eq!(response.add(key, value), Err(error), "{key:?}: {value:?}");
         }

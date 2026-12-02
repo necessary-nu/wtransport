@@ -63,8 +63,12 @@ pub enum InvalidHeader {
     #[error("header name is a pseudo-header field")]
     PseudoHeader,
 
-    /// The value contains a control character other than horizontal tab: a byte below 0x20
-    /// other than 0x09, or 0x7F (RFC 9110 §5.5).
+    /// The value contains a control character other than horizontal tab: a character of
+    /// Unicode category Cc, that is U+0000 to U+001F but U+0009, U+007F, or U+0080 to U+009F.
+    ///
+    /// RFC 9110 §5.5 allows none of these but the C1 controls, U+0080 to U+009F, which are
+    /// refused as well because a terminal can act on them. Format characters (category Cf),
+    /// such as bidirectional controls and zero-width characters, are allowed.
     #[error("header value contains a control character")]
     Value,
 
@@ -118,8 +122,12 @@ pub enum ReceiveError {
     #[error("field name is not a token")]
     InvalidName,
 
-    /// A field value contains a control character other than horizontal tab: a byte below
-    /// 0x20 other than 0x09, or 0x7F (RFC 9110 §5.5).
+    /// A field value contains a control character other than horizontal tab: a character of
+    /// Unicode category Cc, that is U+0000 to U+001F but U+0009, U+007F, or U+0080 to U+009F.
+    ///
+    /// RFC 9110 §5.5 allows none of these but the C1 controls, U+0080 to U+009F, which are
+    /// refused as well because a terminal can act on them. Format characters (category Cf),
+    /// such as bidirectional controls and zero-width characters, are allowed.
     #[error("field value contains a control character")]
     InvalidValue,
 
@@ -194,9 +202,10 @@ impl ReceiveOptions {
 /// pseudo-header fields the frame carried, so [`insert`](Self::insert) refuses some of the
 /// fields it holds.
 ///
-/// A value holds no control character other than horizontal tab, but it may hold any other
-/// Unicode text, bidirectional controls such as U+202E included: escape a received value
-/// before it is logged or displayed.
+/// A value holds no control character other than horizontal tab (U+0000 to U+001F but U+0009,
+/// U+007F, or U+0080 to U+009F), but it may hold any other Unicode text, format characters
+/// such as the bidirectional control U+202E and zero-width characters included: escape a
+/// received value before it is logged or displayed.
 ///
 /// [`Debug`](fmt::Debug) shows the names only, never the values, which carry credentials such
 /// as `authorization` and `cookie`.
@@ -295,7 +304,8 @@ impl Headers {
     /// - a field name that is empty, or that is not a token (RFC 9110 §5.6.2) without
     ///   upper-case letters;
     /// - a pseudo-header field that is unknown, repeated, or after a regular field;
-    /// - a field value that contains a control character other than horizontal tab;
+    /// - a field value that contains a control character other than horizontal tab (U+0000
+    ///   to U+001F but U+0009, U+007F, or U+0080 to U+009F);
     /// - a connection-specific field (RFC 9114 §4.2): `connection`, `keep-alive`,
     ///   `proxy-connection`, `transfer-encoding` or `upgrade`, or `te` with a value other
     ///   than `trailers`;
@@ -377,8 +387,10 @@ impl Headers {
     /// The key is matched regardless of ASCII case: `get("Authorization")` finds the
     /// `authorization` field.
     ///
-    /// The value may hold any Unicode text but control characters other than horizontal tab,
-    /// bidirectional controls included: escape it before it is logged or displayed.
+    /// The value may hold any Unicode text but a control character other than horizontal tab
+    /// (U+0000 to U+001F but U+0009, U+007F, or U+0080 to U+009F), format characters such as
+    /// bidirectional controls and zero-width characters included: escape it before it is
+    /// logged or displayed.
     pub fn get<K>(&self, key: K) -> Option<&str>
     where
         K: AsRef<str>,
@@ -397,8 +409,10 @@ impl Headers {
     /// An iterator over the fields as `(name, value)` pairs, names in lower case, in no
     /// particular order.
     ///
-    /// A value may hold any Unicode text but control characters other than horizontal tab,
-    /// bidirectional controls included: escape it before it is logged or displayed.
+    /// A value may hold any Unicode text but a control character other than horizontal tab
+    /// (U+0000 to U+001F but U+0009, U+007F, or U+0080 to U+009F), format characters such as
+    /// bidirectional controls and zero-width characters included: escape it before it is
+    /// logged or displayed.
     pub fn iter(&self) -> Iter<'_> {
         Iter(self.0.iter())
     }
@@ -432,7 +446,7 @@ impl Headers {
     /// - [`InvalidHeader::PseudoHeader`] if the key starts with `:`;
     /// - [`InvalidHeader::Name`] if the key, lower-cased, is empty or is not a token;
     /// - [`InvalidHeader::Value`] if the value contains a control character other than
-    ///   horizontal tab;
+    ///   horizontal tab (U+0000 to U+001F but U+0009, U+007F, or U+0080 to U+009F);
     /// - [`InvalidHeader::ConnectionSpecific`] if the field is connection-specific: the key
     ///   is `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding` or `upgrade`,
     ///   or it is `te` and the value is not `trailers`;
@@ -605,16 +619,20 @@ fn is_connection_specific(name: &str, value: &str) -> bool {
     }
 }
 
-/// Whether `value` holds no control character other than horizontal tab, as field content
-/// (RFC 9110 §5.5) requires; a message that breaks it is malformed (RFC 9114 §10.3).
+/// Whether `value` holds no control character other than horizontal tab: no character of
+/// Unicode category Cc (U+0000 to U+001F, U+007F, U+0080 to U+009F) but U+0009.
 ///
-/// Passed on, NUL, CR and LF let the value forge lines or fields wherever it is written out,
-/// and the other controls drive the terminal that displays it. Bytes above 0x7F, obs-text, are
-/// allowed: the value is UTF-8, so they are non-ASCII characters.
+/// Field content (RFC 9110 §5.5) has no room for the C0 controls but horizontal tab, nor for
+/// DEL, and a message that holds one is malformed (RFC 9114 §10.3). Passed on, NUL, CR and LF
+/// let the value forge lines or fields wherever it is written out, and the other controls
+/// drive the terminal that displays it. Field content does let the C1 controls through as
+/// obs-text, but a terminal can act on those as well: U+009B is CSI and U+0085 a line break.
+/// Every other character is allowed, format characters such as bidirectional controls
+/// included.
 fn is_valid_value(value: &str) -> bool {
     !value
-        .bytes()
-        .any(|byte| (byte < 0x20 && byte != b'\t') || byte == 0x7F)
+        .chars()
+        .any(|character| character.is_control() && character != '\t')
 }
 
 #[cfg(test)]
@@ -773,41 +791,97 @@ mod tests {
         );
     }
 
-    /// A value may hold horizontal tab but no other ASCII control character (RFC 9110 §5.5),
-    /// on insert and on receipt alike, and any other character, non-ASCII ones included.
+    /// A value may hold horizontal tab but no other control character, C0 (RFC 9110 §5.5) or
+    /// C1, on insert and on receipt alike, in a request and in a response, and any other
+    /// character, non-ASCII ones and format characters included.
     #[test]
     fn control_characters_in_values() {
-        let characters = (0..=0x7F)
-            .map(char::from)
-            .chain([
-                '\u{80}', '\u{85}', '\u{9F}', '\u{A0}', '\u{202E}', '\u{2028}',
-            ])
-            .chain(['\u{FEFF}', '\u{1F600}']);
+        let characters = ('\0'..='\u{FF}').chain([
+            '\u{200B}',
+            '\u{200F}',
+            '\u{202E}',
+            '\u{2028}',
+            '\u{FEFF}',
+            '\u{1F600}',
+        ]);
 
         for character in characters {
             let value = format!("a{character}b");
-            let allowed = !character.is_ascii_control() || character == '\t';
+            let allowed = !character.is_control() || character == '\t';
 
             let inserted = Headers::new().insert("x-a", &value);
-            let received = refusal(&connect_with(&[("x-a", &value)]));
+            for field_lines in [
+                connect_with(&[("x-a", value.as_str())]),
+                vec![(":status", "200"), ("x-a", value.as_str())],
+            ] {
+                let received = refusal(&field_lines);
+                if allowed {
+                    assert_eq!(received, None, "{character:?}");
+                } else {
+                    assert_eq!(received, Some(ReceiveError::InvalidValue), "{character:?}");
+                }
+            }
             if allowed {
                 assert_eq!(inserted, Ok(()), "{character:?}");
-                assert_eq!(received, None, "{character:?}");
             } else {
                 assert_eq!(inserted, Err(InvalidHeader::Value), "{character:?}");
-                assert_eq!(received, Some(ReceiveError::InvalidValue), "{character:?}");
             }
         }
 
-        let user_agent = "ok\u{1b}[2J\u{1b}]0;pwned\u{7}\u{202e}gpj.exe\u{8}\u{8}";
-        assert_eq!(
-            Headers::new().insert("user-agent", user_agent),
-            Err(InvalidHeader::Value)
-        );
-        assert!(matches!(
-            parse(&connect_with(&[("user-agent", user_agent)])),
-            Err(ErrorCode::Message)
-        ));
+        for character in ['\u{80}', '\u{85}', '\u{9B}', '\u{9F}'] {
+            let value = format!("a{character}b");
+            assert_eq!(
+                Headers::new().insert("x-a", &value),
+                Err(InvalidHeader::Value),
+                "{character:?}"
+            );
+
+            let path = format!("/{character}");
+            let mut request: [(&str, &str); 5] = CONNECT;
+            request[4] = (":path", path.as_str());
+            let status = format!("200{character}");
+            for field_lines in [
+                connect_with(&[("x-a", value.as_str())]),
+                request.to_vec(),
+                vec![(":status", status.as_str())],
+            ] {
+                assert_eq!(
+                    refusal(&field_lines),
+                    Some(ReceiveError::InvalidValue),
+                    "{character:?}: {field_lines:?}"
+                );
+            }
+        }
+
+        for value in [
+            "a\u{A0}b",
+            "a\u{200F}b",
+            "caf\u{E9} cr\u{E8}me",
+            "\u{65E5}\u{672C}\u{8A9E}",
+        ] {
+            assert_eq!(Headers::new().insert("x-a", value), Ok(()), "{value:?}");
+            let received = parse(&connect_with(&[("x-a", value)])).unwrap();
+            assert_eq!(received.get("x-a"), Some(value));
+        }
+
+        for user_agent in [
+            "ok\u{1b}[2J\u{1b}]0;pwned\u{7}\u{202e}gpj.exe\u{8}\u{8}",
+            "ok\u{9b}2J",
+            "ok\u{85}nel",
+        ] {
+            assert_eq!(
+                Headers::new().insert("user-agent", user_agent),
+                Err(InvalidHeader::Value),
+                "{user_agent:?}"
+            );
+            assert!(
+                matches!(
+                    parse(&connect_with(&[("user-agent", user_agent)])),
+                    Err(ErrorCode::Message)
+                ),
+                "{user_agent:?}"
+            );
+        }
         assert_eq!(
             refusal(&connect_with(&[(":status", "200\u{7f}")])),
             Some(ReceiveError::InvalidValue)
@@ -946,6 +1020,9 @@ mod tests {
             "a, b",
             "a; b",
             "\u{7F}",
+            "\u{85}",
+            "a\u{9B}2J",
+            "\u{200F}",
         ];
 
         let mut rng = SmallRng::seed_from_u64(0x9114);

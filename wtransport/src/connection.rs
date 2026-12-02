@@ -171,7 +171,9 @@ impl Connection {
     /// whose values may themselves contain commas, the join cannot be undone. A response whose
     /// field section is malformed, or that carries a pseudo-header field other than `:status`,
     /// never gets here: [`Endpoint::connect`](crate::Endpoint::connect) closes the connection
-    /// with `H3_MESSAGE_ERROR` instead.
+    /// with `H3_MESSAGE_ERROR` instead. A field name with upper-case letters makes the section
+    /// malformed, unless the client
+    /// [accepts upper-case names](crate::config::ClientConfigBuilder::accept_upper_case_header_names).
     pub fn response_headers(&self) -> Option<&Headers> {
         self.session_response
             .as_deref()
@@ -188,13 +190,20 @@ impl Connection {
     /// # Flow control
     ///
     /// Data the peer sends on a stream counts against the connection's receive window from the
-    /// moment the stream opens, whether or not it has been accepted. If that window is smaller
-    /// than what all the streams the peer may open can hold (see
+    /// moment the stream opens, whether or not it has been accepted. The window the
+    /// configuration builders derive by default has room for a full stream receive window on
+    /// every stream the peer may open, so streams may be accepted and read one at a time.
+    ///
+    /// A smaller window, set with
     /// [`ServerConfigBuilder::receive_window`](crate::config::ServerConfigBuilder::receive_window)
-    /// and
-    /// [`ClientConfigBuilder::receive_window`](crate::config::ClientConfigBuilder::receive_window)),
-    /// streams left unaccepted or unread can use it up and stall the one being read: then accept
-    /// and read streams concurrently, or stop the ones that are not wanted.
+    /// or
+    /// [`ClientConfigBuilder::receive_window`](crate::config::ClientConfigBuilder::receive_window)
+    /// or in a transport configuration of the caller's, does not: streams left unaccepted or
+    /// unread can use it up and stall the one being read, until the idle timeout closes the
+    /// connection, or for ever with keep-alive on. With such a window, accept and read every
+    /// stream concurrently, or stop the ones that are not wanted; or raise the window, which
+    /// [`VarInt::MAX`] makes unlimited. Replies to the bidirectional streams this side opens
+    /// count against the same window (see [`open_bi`](Self::open_bi)).
     ///
     /// # Cancel safety
     ///
@@ -218,16 +227,15 @@ impl Connection {
     /// tuple containing a [`SendStream`] for sending data and a [`RecvStream`] for receiving
     /// data on the stream.
     ///
+    /// The [`SendStream`] ends as any does: [finish](SendStream::finish) it, even with nothing
+    /// written, for the peer to read a clean end. Dropped unfinished, it is reset, and the peer
+    /// reads an error (see [Ending the stream](SendStream#ending-the-stream)).
+    ///
     /// # Flow control
     ///
-    /// Data the peer sends on a stream counts against the connection's receive window from the
-    /// moment the stream opens, whether or not it has been accepted. If that window is smaller
-    /// than what all the streams the peer may open can hold (see
-    /// [`ServerConfigBuilder::receive_window`](crate::config::ServerConfigBuilder::receive_window)
-    /// and
-    /// [`ClientConfigBuilder::receive_window`](crate::config::ClientConfigBuilder::receive_window)),
-    /// streams left unaccepted or unread can use it up and stall the one being read: then accept
-    /// and read streams concurrently, or stop the ones that are not wanted.
+    /// As for [`accept_uni`](Self::accept_uni): with the window the configuration builders
+    /// derive by default, streams may be accepted and read one at a time; with a smaller one,
+    /// accept and read every stream concurrently, or stop the ones that are not wanted.
     ///
     /// # Cancel safety
     ///

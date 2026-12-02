@@ -660,7 +660,7 @@ mod tests {
 
     #[test]
     fn headers() {
-        let headers = Headers::from_iter([("key1", "value1")]);
+        let headers = Headers::try_from_iter([("key1", "value1")]).unwrap();
 
         let frame = headers.generate_frame();
         assert!(frame.session_id().is_none());
@@ -672,7 +672,7 @@ mod tests {
 
     #[tokio::test]
     async fn headers_async() {
-        let headers = Headers::from_iter([("key1", "value1")]);
+        let headers = Headers::try_from_iter([("key1", "value1")]).unwrap();
 
         let frame = headers.generate_frame();
         assert!(frame.session_id().is_none());

@@ -33,7 +33,6 @@ use url::Url;
 use wtransport_proto::error::ErrorCode;
 use wtransport_proto::frame::FrameKind;
 use wtransport_proto::headers::Headers;
-use wtransport_proto::session::ReservedHeader;
 use wtransport_proto::session::SessionRequest as SessionRequestProto;
 use wtransport_proto::session::SessionResponse as SessionResponseProto;
 use wtransport_proto::settings::SettingId;
@@ -371,13 +370,13 @@ impl Endpoint<endpoint_side::Client> {
             )));
         }
 
-        let mut session_request_proto =
-            SessionRequestProto::new(url.as_ref()).expect("Url has been already validate");
+        let mut session_request_proto = SessionRequestProto::new(url.as_ref())
+            .map_err(|error| ConnectingError::InvalidUrl(error.to_string()))?;
 
         for (k, v) in additional_headers {
             session_request_proto
                 .insert(k.clone(), v)
-                .map_err(|ReservedHeader| ConnectingError::ReservedHeader(k))?;
+                .map_err(|_| ConnectingError::ReservedHeader(k))?;
         }
 
         let mut stream_session = match driver.open_session(session_request_proto).await {
@@ -929,7 +928,10 @@ impl SessionRequest {
         let mut response = SessionResponseProto::ok();
 
         for (key, value) in headers {
-            response.add(key, value);
+            if response.add(key, value).is_err() {
+                close_with(&self.quic_connection, ErrorCode::Message);
+                return Err(ConnectionError::local_h3_error(ErrorCode::Message));
+            }
         }
 
         self.send_response(response).await?;

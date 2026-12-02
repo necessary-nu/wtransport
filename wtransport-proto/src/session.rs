@@ -1,4 +1,6 @@
 use crate::headers::Headers;
+use crate::headers::InvalidHeader;
+use crate::headers::MAX_FIELD_SECTION_SIZE;
 use crate::ids::InvalidStatusCode;
 use crate::ids::StatusCode;
 use url::Url;
@@ -53,6 +55,11 @@ pub enum UrlParseError {
     /// WebTransport only support HTTPS method.
     #[error("URL scheme is not 'https'")]
     SchemeNotHttps,
+
+    /// The request for the URL would be a field section larger than
+    /// [`MAX_FIELD_SECTION_SIZE`].
+    #[error("URL too long for a session request")]
+    RequestTooLarge,
 }
 
 /// Error when parsing [`Headers`].
@@ -115,35 +122,18 @@ pub enum HeadersParseError {
     PseudoHeaderInResponse,
 }
 
-/// An error when attempting to insert a value for a reserved header.
-///
-/// It is returned as an error when trying to insert a key-value pair into
-/// [`SessionRequest`] where the key is one of the
-/// [reserved headers](SessionRequest::RESERVED_HEADERS).
-#[derive(Debug, thiserror::Error)]
-#[error("used reserved header")]
-pub struct ReservedHeader;
-
 /// A CONNECT WebTransport request.
 #[derive(Debug)]
 pub struct SessionRequest(Headers);
 
 impl SessionRequest {
-    /// A collection of reserved headers used in the WebTransport protocol.
-    ///
-    /// Reserved headers have special significance in the WebTransport protocol and
-    /// cannot be used as additional headers with the [`insert`](Self::insert) method.
-    ///
-    /// The following headers are considered reserved:
-    /// - `:method`
-    /// - `:scheme`
-    /// - `:protocol`
-    /// - `:authority`
-    /// - `:path`
-    pub const RESERVED_HEADERS: &'static [&'static str] =
-        &[":method", ":scheme", ":protocol", ":authority", ":path"];
-
     /// Parses an URL to build a Session request.
+    ///
+    /// # Errors
+    ///
+    /// [`UrlParseError::RequestTooLarge`] if the request would be larger than
+    /// [`MAX_FIELD_SECTION_SIZE`], or another [`UrlParseError`] if `url` is not a valid
+    /// `https` URL.
     pub fn new<S>(url: S) -> Result<Self, UrlParseError>
     where
         S: AsRef<str>,
@@ -169,15 +159,16 @@ impl SessionRequest {
             url.query().map(|s| format!("?{s}")).unwrap_or_default()
         );
 
-        let headers = [
-            (":method", "CONNECT"),
-            (":scheme", "https"),
-            (":protocol", "webtransport"),
-            (":authority", &authority),
-            (":path", &path),
-        ]
-        .into_iter()
-        .collect();
+        let mut headers = Headers::new();
+        headers.insert_pseudo_header(":method", "CONNECT".to_string());
+        headers.insert_pseudo_header(":scheme", "https".to_string());
+        headers.insert_pseudo_header(":protocol", "webtransport".to_string());
+        headers.insert_pseudo_header(":authority", authority);
+        headers.insert_pseudo_header(":path", path);
+
+        if headers.field_section_size() > MAX_FIELD_SECTION_SIZE {
+            return Err(UrlParseError::RequestTooLarge);
+        }
 
         Ok(Self(headers))
     }
@@ -214,29 +205,23 @@ impl SessionRequest {
         self.0.get(key)
     }
 
-    /// Inserts a key-value pair into the header map, checking for reserved headers.
-    ///
-    /// This method inserts a key-value pair into the header map after ensuring that
-    /// the specified key is neither one of the [reserved headers](Self::RESERVED_HEADERS)
-    /// nor any other pseudo-header (a key starting with `:`). If it is, the method
-    /// returns an `Err(ReservedHeader)` indicating the attempt to insert a value for a
-    /// reserved header.
+    /// Inserts a header field into the request, as [`Headers::insert`] does.
     ///
     /// The key is lower-cased, as HTTP/3 requires. If the key already exists in the
-    /// header map, the corresponding value is updated with the new value.
-    pub fn insert<K, V>(&mut self, key: K, value: V) -> Result<(), ReservedHeader>
+    /// request, the corresponding value is replaced.
+    ///
+    /// # Errors
+    ///
+    /// The request is left as it was, and [`InvalidHeader::PseudoHeader`] if the key starts
+    /// with `:` (the pseudo-header fields are set from the URL), or another [`InvalidHeader`]
+    /// if the key is not a token, the value contains NUL, CR or LF, or the request would be
+    /// larger than [`MAX_FIELD_SECTION_SIZE`].
+    pub fn insert<K, V>(&mut self, key: K, value: V) -> Result<(), InvalidHeader>
     where
         K: ToString,
         V: ToString,
     {
-        let key = key.to_string().to_ascii_lowercase();
-
-        if key.starts_with(':') || Self::RESERVED_HEADERS.contains(&key.as_str()) {
-            return Err(ReservedHeader);
-        }
-
-        self.0.insert(key, value);
-        Ok(())
+        self.0.insert(key, value)
     }
 
     /// Returns the whole headers associated with the request.
@@ -318,13 +303,21 @@ impl UrlParseError {
 }
 
 /// A WebTransport CONNECT response.
-pub struct SessionResponse(Headers);
+pub struct SessionResponse {
+    status_code: StatusCode,
+    headers: Headers,
+}
 
 impl SessionResponse {
     /// Constructs from [`StatusCode`].
     pub fn with_status_code(status_code: StatusCode) -> Self {
-        let headers = [(":status", status_code.to_string())].into_iter().collect();
-        Self(headers)
+        let mut headers = Headers::new();
+        headers.insert_pseudo_header(":status", status_code.to_string());
+
+        Self {
+            status_code,
+            headers,
+        }
     }
 
     /// Constructs with [`StatusCode::OK`].
@@ -349,27 +342,31 @@ impl SessionResponse {
 
     /// Returns the status code.
     pub fn code(&self) -> StatusCode {
-        self.0
-            .get(":status")
-            .expect("Status code is always present")
-            .parse()
-            .expect("Status code value must be valid")
+        self.status_code
     }
 
-    /// Adds a header field to the response.
+    /// Adds a header field to the response, as [`Headers::insert`] does.
     ///
-    /// If the key is already present, the value is updated.
-    pub fn add<K, V>(&mut self, key: K, value: V)
+    /// The key is lower-cased, as HTTP/3 requires. If the key is already present, the value
+    /// is replaced.
+    ///
+    /// # Errors
+    ///
+    /// The response is left as it was, and [`InvalidHeader::PseudoHeader`] if the key starts
+    /// with `:`, so that `:status` keeps the status code the response was constructed with;
+    /// or another [`InvalidHeader`] if the key is not a token, the value contains NUL, CR or
+    /// LF, or the response would be larger than [`MAX_FIELD_SECTION_SIZE`].
+    pub fn add<K, V>(&mut self, key: K, value: V) -> Result<(), InvalidHeader>
     where
         K: ToString,
         V: ToString,
     {
-        self.0.insert(key, value);
+        self.headers.insert(key, value)
     }
 
-    /// Returns the whole headers associated with the request.
+    /// Returns the whole headers associated with the response, `:status` included.
     pub fn headers(&self) -> &Headers {
-        &self.0
+        &self.headers
     }
 }
 
@@ -377,7 +374,7 @@ impl TryFrom<Headers> for SessionResponse {
     type Error = HeadersParseError;
 
     fn try_from(headers: Headers) -> Result<Self, Self::Error> {
-        headers
+        let status_code = headers
             .get(":status")
             .ok_or(HeadersParseError::MissingStatusCode)?
             .parse::<StatusCode>()
@@ -391,19 +388,42 @@ impl TryFrom<Headers> for SessionResponse {
             return Err(HeadersParseError::PseudoHeaderInResponse);
         }
 
-        Ok(Self(headers))
+        Ok(Self {
+            status_code,
+            headers,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::Frame;
+    use crate::qpack::Encoder;
+    use std::borrow::Cow;
+
+    /// `fields` as a peer would send them, pseudo-header fields first, parsed on receipt.
+    fn received(fields: &[(&str, &str)]) -> Headers {
+        let mut fields = fields.to_vec();
+        fields.sort_by_key(|(name, _)| !name.starts_with(':'));
+        let payload = Encoder::encode(fields);
+        Headers::with_frame(&Frame::new_headers(Cow::Owned(payload.into_vec()))).unwrap()
+    }
+
+    /// The fields of a request that [`SessionRequest::new`] builds for `url`.
+    fn fields_of(url: &str) -> Vec<(String, String)> {
+        SessionRequest::new(url)
+            .unwrap()
+            .headers()
+            .as_ref()
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
+    }
 
     #[test]
     fn parse_session_response_retains_headers() {
-        let headers: Headers = [(":status", "200"), ("x-session-id", "example")]
-            .into_iter()
-            .collect();
+        let headers = received(&[(":status", "200"), ("x-session-id", "example")]);
         let response = SessionResponse::try_from(headers).unwrap();
 
         assert_eq!(response.code(), StatusCode::OK);
@@ -415,9 +435,7 @@ mod tests {
         for status in ["600", "0", "+200"] {
             assert!(
                 matches!(
-                    SessionResponse::try_from(
-                        [(":status", status)].into_iter().collect::<Headers>()
-                    ),
+                    SessionResponse::try_from(received(&[(":status", status)])),
                     Err(HeadersParseError::InvalidStatusCode)
                 ),
                 "{status}"
@@ -455,49 +473,67 @@ mod tests {
     }
 
     #[test]
+    fn url_too_long() {
+        let fixed = fields_of("https://localhost/")
+            .iter()
+            .map(|(name, value)| crate::qpack::field_line_size(name.len(), value.len()))
+            .sum::<usize>();
+        let longest = format!(
+            "https://localhost/{}",
+            "a".repeat(MAX_FIELD_SECTION_SIZE - fixed)
+        );
+
+        let request = SessionRequest::new(&longest).unwrap();
+        assert_eq!(
+            request.headers().field_section_size(),
+            MAX_FIELD_SECTION_SIZE
+        );
+        assert!(SessionRequest::try_from(received(
+            &fields_of(&longest)
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect::<Vec<_>>()
+        ))
+        .is_ok());
+
+        assert!(matches!(
+            SessionRequest::new(format!("{longest}a")),
+            Err(UrlParseError::RequestTooLarge)
+        ));
+    }
+
+    #[test]
     fn parse_headers() {
-        assert!(SessionRequest::try_from(
-            [
-                (":method", "CONNECT"),
-                (":scheme", "https"),
-                (":protocol", "webtransport"),
-                (":authority", "localhost:4433"),
-                (":path", "/")
-            ]
-            .into_iter()
-            .collect::<Headers>()
-        )
+        assert!(SessionRequest::try_from(received(&[
+            (":method", "CONNECT"),
+            (":scheme", "https"),
+            (":protocol", "webtransport"),
+            (":authority", "localhost:4433"),
+            (":path", "/")
+        ]))
         .is_ok());
     }
 
     #[test]
     fn parse_headers_error_method() {
         assert!(matches!(
-            SessionRequest::try_from(
-                [
-                    (":scheme", "https"),
-                    (":protocol", "webtransport"),
-                    (":authority", "localhost:4433"),
-                    (":path", "/")
-                ]
-                .into_iter()
-                .collect::<Headers>()
-            ),
+            SessionRequest::try_from(received(&[
+                (":scheme", "https"),
+                (":protocol", "webtransport"),
+                (":authority", "localhost:4433"),
+                (":path", "/")
+            ])),
             Err(HeadersParseError::MissingMethod),
         ));
 
         assert!(matches!(
-            SessionRequest::try_from(
-                [
-                    (":method", "GET"),
-                    (":scheme", "https"),
-                    (":protocol", "webtransport"),
-                    (":authority", "localhost:4433"),
-                    (":path", "/")
-                ]
-                .into_iter()
-                .collect::<Headers>()
-            ),
+            SessionRequest::try_from(received(&[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":protocol", "webtransport"),
+                (":authority", "localhost:4433"),
+                (":path", "/")
+            ])),
             Err(HeadersParseError::MethodNotConnect),
         ));
     }
@@ -505,32 +541,39 @@ mod tests {
     #[test]
     fn parse_headers_error_scheme() {
         assert!(matches!(
-            SessionRequest::try_from(
-                [
-                    (":method", "CONNECT"),
-                    (":protocol", "webtransport"),
-                    (":authority", "localhost:4433"),
-                    (":path", "/")
-                ]
-                .into_iter()
-                .collect::<Headers>()
-            ),
+            SessionRequest::try_from(received(&[
+                (":method", "CONNECT"),
+                (":protocol", "webtransport"),
+                (":authority", "localhost:4433"),
+                (":path", "/")
+            ])),
             Err(HeadersParseError::MissingScheme),
         ));
 
         assert!(matches!(
-            SessionRequest::try_from(
-                [
-                    (":method", "CONNECT"),
-                    (":scheme", "http"),
-                    (":protocol", "webtransport"),
-                    (":authority", "localhost:4433"),
-                    (":path", "/")
-                ]
-                .into_iter()
-                .collect::<Headers>()
-            ),
+            SessionRequest::try_from(received(&[
+                (":method", "CONNECT"),
+                (":scheme", "http"),
+                (":protocol", "webtransport"),
+                (":authority", "localhost:4433"),
+                (":path", "/")
+            ])),
             Err(HeadersParseError::SchemeNotHttps),
+        ));
+    }
+
+    #[test]
+    fn parse_headers_without_pseudo_headers() {
+        let headers = Headers::try_from_iter([("x-a", "1")]).unwrap();
+        assert!(matches!(
+            SessionRequest::try_from(headers),
+            Err(HeadersParseError::MissingMethod)
+        ));
+
+        let headers = Headers::try_from_iter([("x-a", "1")]).unwrap();
+        assert!(matches!(
+            SessionResponse::try_from(headers),
+            Err(HeadersParseError::MissingStatusCode)
         ));
     }
 
@@ -545,34 +588,21 @@ mod tests {
     fn insert_reserved() {
         let mut request = SessionRequest::new("https://example.com").unwrap();
 
-        assert!(matches!(
-            request.insert(":method", "GET"),
-            Err(ReservedHeader)
-        ));
-
-        assert!(matches!(
-            request.insert(":scheme", "ftp"),
-            Err(ReservedHeader)
-        ));
-
-        assert!(matches!(
-            request.insert(":protocol", "web"),
-            Err(ReservedHeader)
-        ));
-
-        assert!(matches!(
-            request.insert(":authority", "me"),
-            Err(ReservedHeader)
-        ));
-
-        assert!(matches!(
-            request.insert(":path", "example"),
-            Err(ReservedHeader)
-        ));
-
-        for key in [":METHOD", ":Path", ":status", ":bogus", ":"] {
-            assert!(
-                matches!(request.insert(key, "value"), Err(ReservedHeader)),
+        for (key, value) in [
+            (":method", "GET"),
+            (":scheme", "ftp"),
+            (":protocol", "web"),
+            (":authority", "me"),
+            (":path", "example"),
+            (":METHOD", "value"),
+            (":Path", "value"),
+            (":status", "value"),
+            (":bogus", "value"),
+            (":", "value"),
+        ] {
+            assert_eq!(
+                request.insert(key, value),
+                Err(InvalidHeader::PseudoHeader),
                 "{key}"
             );
         }
@@ -580,6 +610,29 @@ mod tests {
         assert_eq!(request.get(":method"), Some("CONNECT"));
         assert_eq!(request.path(), "/");
         assert_eq!(request.get(":status"), None);
+    }
+
+    #[test]
+    fn insert_invalid() {
+        let mut request = SessionRequest::new("https://example.com/").unwrap();
+        let before = request.headers().as_ref().clone();
+
+        for (key, value, error) in [
+            ("x name", "value", InvalidHeader::Name),
+            ("", "value", InvalidHeader::Name),
+            ("x-note", "paid\r\nx-approved: yes", InvalidHeader::Value),
+            ("x-note", "a\0b", InvalidHeader::Value),
+        ] {
+            assert_eq!(request.insert(key, value), Err(error), "{key:?}: {value:?}");
+        }
+
+        let large = "a".repeat(MAX_FIELD_SECTION_SIZE);
+        assert_eq!(
+            request.insert("x-large", &large),
+            Err(InvalidHeader::SectionTooLarge)
+        );
+
+        assert_eq!(request.headers().as_ref(), &before);
     }
 
     #[test]
@@ -597,20 +650,48 @@ mod tests {
         assert_eq!(request.get("Authorization"), Some("token"));
     }
 
+    #[test]
+    fn response_add() {
+        let mut response = SessionResponse::ok();
+        response.add("X-Session-Id", "example").unwrap();
+
+        for (key, value, error) in [
+            (":status", "204", InvalidHeader::PseudoHeader),
+            (":STATUS", "abc", InvalidHeader::PseudoHeader),
+            (":path", "/", InvalidHeader::PseudoHeader),
+            ("x name", "value", InvalidHeader::Name),
+            ("x-note", "a\nb", InvalidHeader::Value),
+        ] {
+            assert_eq!(response.add(key, value), Err(error), "{key:?}: {value:?}");
+        }
+
+        assert_eq!(response.code(), StatusCode::OK);
+        assert_eq!(response.headers().get(":status"), Some("200"));
+
+        let received = SessionResponse::try_from(
+            Headers::with_frame(&response.headers().generate_frame()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(received.code(), StatusCode::OK);
+        assert_eq!(received.headers().get("x-session-id"), Some("example"));
+        assert_eq!(received.headers().as_ref(), response.headers().as_ref());
+    }
+
     /// A well-formed CONNECT request with `name` set to `value`, or left out if `None`.
     fn request_with(name: &str, value: Option<&str>) -> Headers {
-        let mut headers = SessionRequest::new("https://localhost:4433/")
-            .unwrap()
-            .headers()
-            .as_ref()
-            .clone();
+        let mut fields = fields_of("https://localhost:4433/");
+        fields.retain(|(field, _)| field != name);
 
-        match value {
-            Some(value) => headers.insert(name.to_string(), value.to_string()),
-            None => headers.remove(name),
-        };
+        if let Some(value) = value {
+            fields.push((name.to_string(), value.to_string()));
+        }
 
-        headers.into_iter().collect()
+        received(
+            &fields
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect::<Vec<_>>(),
+        )
     }
 
     #[test]
@@ -662,11 +743,7 @@ mod tests {
         for name in [":method", ":scheme", ":authority", ":path", ":protocol"] {
             assert!(
                 matches!(
-                    SessionResponse::try_from(
-                        [(":status", "200"), (name, "value")]
-                            .into_iter()
-                            .collect::<Headers>()
-                    ),
+                    SessionResponse::try_from(received(&[(":status", "200"), (name, "value")])),
                     Err(HeadersParseError::PseudoHeaderInResponse)
                 ),
                 "{name}"

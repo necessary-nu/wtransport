@@ -28,14 +28,75 @@ const PSEUDO_HEADERS: &[&str] = &[
     ":status",
 ];
 
+/// Why a field cannot be added to [`Headers`], to a
+/// [`SessionRequest`](crate::session::SessionRequest) or to a
+/// [`SessionResponse`](crate::session::SessionResponse).
+///
+/// The rules are those that [`Headers::with_frame`] applies on receipt, so that whatever these
+/// types hold, a peer that validates field sections, this crate among them, accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidHeader {
+    /// The name, once lower-cased, is empty or is not a token (RFC 9110 §5.6.2).
+    #[error("header name is not a token")]
+    Name,
+
+    /// The name starts with `:`.
+    ///
+    /// Pseudo-header fields are set only by the constructors of
+    /// [`SessionRequest`](crate::session::SessionRequest) and
+    /// [`SessionResponse`](crate::session::SessionResponse).
+    #[error("header name is a pseudo-header field")]
+    PseudoHeader,
+
+    /// The value contains NUL, CR or LF (RFC 9110 §5.5).
+    #[error("header value contains NUL, CR or LF")]
+    Value,
+
+    /// The field would make the headers larger than [`MAX_FIELD_SECTION_SIZE`], as
+    /// [`Headers::field_section_size`] counts it.
+    #[error("headers larger than {MAX_FIELD_SECTION_SIZE} bytes")]
+    SectionTooLarge,
+}
+
 /// HTTP3 headers from the request or response.
 ///
 /// Field names are held in lower case, as HTTP/3 requires on the wire (RFC 9114 §4.2):
 /// names are lower-cased when they are inserted, and looked up regardless of case.
-#[derive(Debug)]
+///
+/// Every field is checked as it is inserted, with the rules [`Headers::with_frame`] applies
+/// on receipt (see [`InvalidHeader`]), and pseudo-header fields cannot be inserted at all: a
+/// [`Frame`] generated from any `Headers` decodes back to the same fields.
+#[derive(Debug, Default)]
 pub struct Headers(HashMap<String, String>);
 
 impl Headers {
+    /// Constructs empty headers.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Constructs headers from `(name, value)` pairs, inserted in order with
+    /// [`insert`](Self::insert): of names that are the same once lower-cased, the last one
+    /// is kept.
+    ///
+    /// # Errors
+    ///
+    /// The first error [`insert`](Self::insert) returns.
+    pub fn try_from_iter<I, K, V>(fields: I) -> Result<Self, InvalidHeader>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: ToString,
+        V: ToString,
+    {
+        let mut headers = Self::new();
+
+        for (name, value) in fields {
+            headers.insert(name, value)?;
+        }
+
+        Ok(headers)
+    }
+
     /// Constructs the headers from a HTTP3 [`Frame`].
     ///
     /// A repeated field is held once: its values are joined, in the order they were
@@ -113,14 +174,58 @@ impl Headers {
     /// Inserts a field (key, value) in the headers.
     ///
     /// The key is lower-cased. If the headers did have this key present, the value is
-    /// updated.
-    pub fn insert<K, V>(&mut self, key: K, value: V)
+    /// replaced.
+    ///
+    /// # Errors
+    ///
+    /// The headers are left as they were, and:
+    /// - [`InvalidHeader::PseudoHeader`] if the key starts with `:`;
+    /// - [`InvalidHeader::Name`] if the key, lower-cased, is empty or is not a token;
+    /// - [`InvalidHeader::Value`] if the value contains NUL, CR or LF;
+    /// - [`InvalidHeader::SectionTooLarge`] if the headers would then be larger than
+    ///   [`MAX_FIELD_SECTION_SIZE`].
+    pub fn insert<K, V>(&mut self, key: K, value: V) -> Result<(), InvalidHeader>
     where
         K: ToString,
         V: ToString,
     {
-        self.0
-            .insert(lower_case(key.to_string()), value.to_string());
+        let key = lower_case(key.to_string());
+        let value = value.to_string();
+
+        if key.starts_with(':') {
+            return Err(InvalidHeader::PseudoHeader);
+        }
+
+        if !is_lower_case_token(&key) {
+            return Err(InvalidHeader::Name);
+        }
+
+        if !is_valid_value(&value) {
+            return Err(InvalidHeader::Value);
+        }
+
+        let replaced = self
+            .0
+            .get(&key)
+            .map_or(0, |old| field_line_size(key.len(), old.len()));
+        let size = (self.field_section_size() - replaced)
+            .saturating_add(field_line_size(key.len(), value.len()));
+        if size > MAX_FIELD_SECTION_SIZE {
+            return Err(InvalidHeader::SectionTooLarge);
+        }
+
+        self.0.insert(key, value);
+        Ok(())
+    }
+
+    /// Inserts a pseudo-header field, which only the constructors of
+    /// [`SessionRequest`](crate::session::SessionRequest) and
+    /// [`SessionResponse`](crate::session::SessionResponse) set, with values they have
+    /// checked.
+    pub(crate) fn insert_pseudo_header(&mut self, name: &'static str, value: String) {
+        debug_assert!(PSEUDO_HEADERS.contains(&name));
+        debug_assert!(is_valid_value(&value));
+        self.0.insert(name.to_string(), value);
     }
 
     /// `None` if the field lines are a malformed field section.
@@ -187,21 +292,6 @@ impl Headers {
     }
 }
 
-impl<K, V> FromIterator<(K, V)> for Headers
-where
-    K: ToString,
-    V: ToString,
-{
-    /// Field names are lower-cased. Of fields with the same name, the last one is kept.
-    fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
-        Self(
-            iter.into_iter()
-                .map(|(k, v)| (lower_case(k.to_string()), v.to_string()))
-                .collect(),
-        )
-    }
-}
-
 impl AsRef<HashMap<String, String>> for Headers {
     /// The fields, keyed by lower-case name.
     fn as_ref(&self) -> &HashMap<String, String> {
@@ -233,6 +323,9 @@ fn is_valid_value(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::rngs::SmallRng;
+    use rand::Rng;
+    use rand::SeedableRng;
 
     /// Encodes `field_lines` as they are, and parses them back.
     fn parse(field_lines: &[(&str, &str)]) -> Result<Headers, ErrorCode> {
@@ -255,9 +348,7 @@ mod tests {
 
     #[test]
     fn generate_frame_kind() {
-        let headers = [("key1", "value1"), ("key2", "value2")]
-            .into_iter()
-            .collect::<Headers>();
+        let headers = Headers::try_from_iter([("key1", "value1"), ("key2", "value2")]).unwrap();
 
         let frame = headers.generate_frame();
         assert!(matches!(frame.kind(), FrameKind::Headers));
@@ -265,9 +356,7 @@ mod tests {
 
     #[test]
     fn get() {
-        let headers = [("key1", "value1"), ("key2", "value2")]
-            .into_iter()
-            .collect::<Headers>();
+        let headers = Headers::try_from_iter([("key1", "value1"), ("key2", "value2")]).unwrap();
 
         assert_eq!(headers.get("key1"), Some("value1"));
         assert_eq!(headers.get("key2"), Some("value2"));
@@ -276,24 +365,145 @@ mod tests {
 
     #[test]
     fn insert() {
-        let mut headers = [("key1", "value1"), ("key2", "value2")]
-            .into_iter()
-            .collect::<Headers>();
+        let mut headers = Headers::try_from_iter([("key1", "value1"), ("key2", "value2")]).unwrap();
 
         assert_eq!(headers.get("key1"), Some("value1"));
-        headers.insert("key1", "value1bis");
+        headers.insert("key1", "value1bis").unwrap();
         assert_eq!(headers.get("key1"), Some("value1bis"));
 
         assert_eq!(headers.get("key3"), None);
-        headers.insert("key3", "value3");
+        headers.insert("key3", "value3").unwrap();
         assert_eq!(headers.get("key3"), Some("value3"));
     }
 
     #[test]
+    fn insert_invalid() {
+        let mut headers = Headers::try_from_iter([("x-a", "1")]).unwrap();
+
+        for (name, value, error) in [
+            (":status", "200", InvalidHeader::PseudoHeader),
+            (":STATUS", "abc", InvalidHeader::PseudoHeader),
+            (":authority", "evil.example", InvalidHeader::PseudoHeader),
+            (":", "x", InvalidHeader::PseudoHeader),
+            ("", "x", InvalidHeader::Name),
+            ("x name", "x", InvalidHeader::Name),
+            ("x:name", "x", InvalidHeader::Name),
+            ("x(name)", "x", InvalidHeader::Name),
+            ("caf\u{e9}", "x", InvalidHeader::Name),
+            ("x\tname", "x", InvalidHeader::Name),
+            ("x-a", "a\0b", InvalidHeader::Value),
+            ("x-a", "a\r\nInjected: 1", InvalidHeader::Value),
+            ("x-a", "a\rb", InvalidHeader::Value),
+            ("x-a", "a\nb", InvalidHeader::Value),
+        ] {
+            assert_eq!(
+                headers.insert(name, value),
+                Err(error),
+                "{name:?}: {value:?}"
+            );
+            assert_eq!(
+                Headers::try_from_iter([("x-b", "1"), (name, value)]).err(),
+                Some(error),
+                "{name:?}: {value:?}"
+            );
+        }
+
+        assert_eq!(
+            headers.as_ref(),
+            &HashMap::from([("x-a".to_string(), "1".to_string())])
+        );
+    }
+
+    #[test]
+    fn insert_up_to_max_size() {
+        let mut headers = Headers::new();
+        let value = "a".repeat(MAX_FIELD_SECTION_SIZE - "x-a".len() - 32);
+
+        headers.insert("x-a", &value).unwrap();
+        assert_eq!(headers.field_section_size(), MAX_FIELD_SECTION_SIZE);
+        assert_eq!(
+            headers.insert("x-b", ""),
+            Err(InvalidHeader::SectionTooLarge)
+        );
+        assert_eq!(
+            headers.insert("x-a", format!("{value}a")),
+            Err(InvalidHeader::SectionTooLarge)
+        );
+        assert_eq!(headers.get("x-a"), Some(value.as_str()));
+
+        // Replacing a value counts the new one in place of the old.
+        headers.insert("X-A", "short").unwrap();
+        headers.insert("x-b", &value[1000..]).unwrap();
+
+        let received = Headers::with_frame(&headers.generate_frame()).unwrap();
+        assert_eq!(received.as_ref(), headers.as_ref());
+    }
+
+    /// Whatever [`Headers::insert`] accepts, [`Headers::with_frame`] accepts back unchanged.
+    #[test]
+    fn inserted_fields_round_trip() {
+        const NAMES: &[&str] = &[
+            "x-a",
+            "X-A",
+            "Authorization",
+            "cookie",
+            "user-agent",
+            "",
+            " ",
+            "x a",
+            ":x",
+            ":path",
+            "x:a",
+            "a\u{e9}",
+            "\u{0}",
+            "!#$%&'*+-.^_`|~09",
+            "(",
+            "\"",
+            "/",
+        ];
+        const VALUES: &[&str] = &[
+            "",
+            "v",
+            " v ",
+            "a\tb",
+            "caf\u{e9}",
+            "\u{1F600}",
+            "\u{1}",
+            "a\rb",
+            "a\nb",
+            "\0",
+            "a, b",
+            "a; b",
+            "\u{7F}",
+        ];
+
+        let mut rng = SmallRng::seed_from_u64(0x9114);
+
+        for _ in 0..2_000 {
+            let mut headers = Headers::new();
+
+            for _ in 0..rng.random_range(0..8) {
+                let name = NAMES[rng.random_range(0..NAMES.len())];
+                let value = VALUES[rng.random_range(0..VALUES.len())];
+                let before = headers.as_ref().clone();
+
+                if headers.insert(name, value).is_err() {
+                    assert_eq!(headers.as_ref(), &before, "{name:?}: {value:?}");
+                }
+            }
+
+            let received = Headers::with_frame(&headers.generate_frame());
+            assert_eq!(
+                received.as_ref().map(Headers::as_ref),
+                Ok(headers.as_ref()),
+                "{headers:?}"
+            );
+        }
+    }
+
+    #[test]
     fn idempotence() {
-        let headers = [("key1", "value1"), ("key2", "value2")]
-            .into_iter()
-            .collect::<Headers>();
+        let headers = Headers::try_from_iter([("key1", "value1"), ("key2", "value2")]).unwrap();
 
         let frame = headers.generate_frame();
 
@@ -305,11 +515,10 @@ mod tests {
 
     #[test]
     fn names_are_lower_cased() {
-        let mut headers = [("Authorization", "token"), ("X-Custom", "value")]
-            .into_iter()
-            .collect::<Headers>();
-        headers.insert("Content-Type", "text/plain");
-        headers.insert("CONTENT-TYPE", "text/html");
+        let mut headers =
+            Headers::try_from_iter([("Authorization", "token"), ("X-Custom", "value")]).unwrap();
+        headers.insert("Content-Type", "text/plain").unwrap();
+        headers.insert("CONTENT-TYPE", "text/html").unwrap();
 
         assert_eq!(
             headers.as_ref(),

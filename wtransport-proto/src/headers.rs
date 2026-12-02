@@ -36,7 +36,9 @@ const PSEUDO_HEADERS: &[&str] = &[
 /// [`SessionResponse`](crate::session::SessionResponse).
 ///
 /// The rules are those that [`Headers::with_frame`] applies on receipt, so that whatever these
-/// types hold, a peer that validates field sections, this crate among them, accepts.
+/// types hold, a peer that validates field sections, this crate among them, accepts, as long
+/// as the frame that carries it is not larger than the peer reads: this crate reads a HEADERS
+/// frame of at most [`Frame::MAX_PARSE_PAYLOAD_ALLOWED`] bytes from a stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidHeader {
     /// The name, once lower-cased, is empty or is not a token (RFC 9110 §5.6.2).
@@ -312,7 +314,10 @@ impl Headers {
     /// fields first, as RFC 9114 §4.3 requires.
     ///
     /// The frame is not checked against the `SETTINGS_MAX_FIELD_SECTION_SIZE` of the peer;
-    /// compare [`field_section_size`](Self::field_section_size) with it before sending.
+    /// compare [`field_section_size`](Self::field_section_size) with it before sending. Nor is
+    /// its size checked: a peer built on this crate reads a HEADERS frame whose payload is at
+    /// most [`Frame::MAX_PARSE_PAYLOAD_ALLOWED`] bytes, and closes the connection for a larger
+    /// one, which headers within [`MAX_FIELD_SECTION_SIZE`] can make.
     pub fn generate_frame(&self) -> Frame<'static> {
         let headers = self.sorted_headers();
         let payload = Encoder::encode(headers);

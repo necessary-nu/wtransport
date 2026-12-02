@@ -235,6 +235,11 @@ const MIN_UNI_STREAMS: u16 = 3;
 /// request.
 const MIN_SERVER_BIDI_STREAMS: u16 = 1;
 
+/// The smallest stream receive window, and connection receive window, the builders set: the
+/// stream window HTTP/3 expects an endpoint to allow (RFC 9114, section 6.2). With a window of
+/// 0 the peer cannot send even its SETTINGS, and every handshake ends in the timeout.
+const MIN_RECEIVE_WINDOW: u32 = 1_024;
+
 enum TransportBuilder {
     /// The crate's own transport configuration, made from these options when the builder
     /// builds.
@@ -1196,10 +1201,16 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// concurrently or stopped. [`VarInt::MAX`] removes the bound, as quinn's own default
     /// does, which this crate used to keep.
     ///
+    /// Values below 1,024 bytes are raised to 1,024: with a window of `0` the client could not
+    /// send even its SETTINGS, and every connection would end in the
+    /// [`handshake_timeout`](Self::handshake_timeout).
+    ///
     /// Nothing is derived for a transport configuration the caller supplied: this sets its
     /// window, and if not called, its own window applies.
     pub fn receive_window(mut self, value: VarInt) -> Self {
-        self.0.transport.receive_window(value);
+        self.0
+            .transport
+            .receive_window(value.max(VarInt::from_u32(MIN_RECEIVE_WINDOW)));
         self
     }
 
@@ -1220,9 +1231,13 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// connection.
     ///
     /// The default is 50,000 bytes; this crate used to keep quinn's default of 1,250,000
-    /// bytes. HTTP/3 expects at least 1,024 bytes (RFC 9114, section 6.2).
+    /// bytes. HTTP/3 expects at least 1,024 bytes (RFC 9114, section 6.2), so smaller values
+    /// are raised to 1,024: with a window of `0` the client could not send even its SETTINGS,
+    /// and every connection would end in the [`handshake_timeout`](Self::handshake_timeout).
     pub fn stream_receive_window(mut self, value: VarInt) -> Self {
-        self.0.transport.stream_receive_window(value);
+        self.0
+            .transport
+            .stream_receive_window(value.max(VarInt::from_u32(MIN_RECEIVE_WINDOW)));
         self
     }
 
@@ -2068,10 +2083,16 @@ impl ClientConfigBuilder<states::WantsTransportConfigClient> {
     /// concurrently or stopped. [`VarInt::MAX`] removes the bound, as quinn's own default
     /// does, which this crate used to keep.
     ///
+    /// Values below 1,024 bytes are raised to 1,024: with a window of `0` the server could not
+    /// send even its SETTINGS, and every connection would end in the
+    /// [`handshake_timeout`](Self::handshake_timeout).
+    ///
     /// Nothing is derived for a transport configuration the caller supplied: this sets its
     /// window, and if not called, its own window applies.
     pub fn receive_window(mut self, value: VarInt) -> Self {
-        self.0.transport.receive_window(value);
+        self.0
+            .transport
+            .receive_window(value.max(VarInt::from_u32(MIN_RECEIVE_WINDOW)));
         self
     }
 
@@ -2092,9 +2113,13 @@ impl ClientConfigBuilder<states::WantsTransportConfigClient> {
     /// connection.
     ///
     /// The default is 50,000 bytes; this crate used to keep quinn's default of 1,250,000
-    /// bytes. HTTP/3 expects at least 1,024 bytes (RFC 9114, section 6.2).
+    /// bytes. HTTP/3 expects at least 1,024 bytes (RFC 9114, section 6.2), so smaller values
+    /// are raised to 1,024: with a window of `0` the server could not send even its SETTINGS,
+    /// and every connection would end in the [`handshake_timeout`](Self::handshake_timeout).
     pub fn stream_receive_window(mut self, value: VarInt) -> Self {
-        self.0.transport.stream_receive_window(value);
+        self.0
+            .transport
+            .stream_receive_window(value.max(VarInt::from_u32(MIN_RECEIVE_WINDOW)));
         self
     }
 
@@ -2974,6 +2999,120 @@ mod tests {
         assert_eq!(streams_open_at_once(&client_connection, true, 10).await, 1);
         assert_eq!(streams_open_at_once(&server_connection, false, 10).await, 3);
         assert_eq!(streams_open_at_once(&server_connection, true, 10).await, 0);
+    }
+
+    #[test]
+    fn window_options_keep_what_http3_needs() {
+        let floor = VarInt::from_u32(MIN_RECEIVE_WINDOW);
+        let options = |transport: TransportBuilder| match transport {
+            TransportBuilder::Default(options) => {
+                (options.stream_receive_window, options.receive_window)
+            }
+            TransportBuilder::Custom(_) => unreachable!(),
+        };
+        let (server_builder, hash) = self_signed_server();
+
+        for value in [0, MIN_RECEIVE_WINDOW - 1] {
+            let value = VarInt::from_u32(value);
+            let (server_builder, _) = self_signed_server();
+            let server = server_builder
+                .stream_receive_window(value)
+                .receive_window(value);
+            let client = client_pinning(hash.clone())
+                .stream_receive_window(value)
+                .receive_window(value);
+            assert_eq!(options(server.0.transport), (floor, Some(floor)));
+            assert_eq!(options(client.0.transport), (floor, Some(floor)));
+        }
+
+        let above = VarInt::from_u32(MIN_RECEIVE_WINDOW + 1);
+        let server = server_builder
+            .stream_receive_window(above)
+            .receive_window(above);
+        assert_eq!(options(server.0.transport), (above, Some(above)));
+
+        #[cfg(feature = "quinn")]
+        {
+            let mut expected = quinn::TransportConfig::default();
+            expected
+                .stream_receive_window(varint_w2q(floor))
+                .receive_window(varint_w2q(floor));
+            let custom = |transport: TransportBuilder| match transport {
+                TransportBuilder::Custom(transport_config) => format!("{transport_config:?}"),
+                TransportBuilder::Default(_) => unreachable!(),
+            };
+
+            let server = ServerConfig::builder()
+                .with_bind_address(localhost())
+                .with_custom_transport(
+                    Identity::self_signed(["localhost"]).unwrap(),
+                    QuicTransportConfig::default(),
+                )
+                .unwrap()
+                .stream_receive_window(VarInt::from_u32(0))
+                .receive_window(VarInt::from_u32(0));
+            let client = ClientConfig::builder()
+                .with_bind_address(localhost())
+                .with_custom_transport(QuicTransportConfig::default())
+                .stream_receive_window(VarInt::from_u32(0))
+                .receive_window(VarInt::from_u32(0));
+            assert_eq!(custom(server.0.transport), format!("{expected:?}"));
+            assert_eq!(custom(client.0.transport), format!("{expected:?}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_windows_still_carry_sessions() {
+        type Server = fn(
+            ServerConfigBuilder<states::WantsTransportConfigServer>,
+        ) -> ServerConfigBuilder<states::WantsTransportConfigServer>;
+        type Client = fn(
+            ClientConfigBuilder<states::WantsTransportConfigClient>,
+        ) -> ClientConfigBuilder<states::WantsTransportConfigClient>;
+        const LENGTH: usize = 4 * MIN_RECEIVE_WINDOW as usize;
+
+        // Each of these windows at 0 would leave the peer unable to send its SETTINGS.
+        let cases: [(Server, Client); 4] = [
+            (
+                |server| server.stream_receive_window(VarInt::from_u32(0)),
+                |client| client,
+            ),
+            (
+                |server| server.receive_window(VarInt::from_u32(0)),
+                |client| client,
+            ),
+            (
+                |server| server,
+                |client| client.stream_receive_window(VarInt::from_u32(0)),
+            ),
+            (
+                |server| server,
+                |client| client.receive_window(VarInt::from_u32(0)),
+            ),
+        ];
+        for (configure_server, configure_client) in cases {
+            let (server_builder, hash) = self_signed_server();
+            let (server, client) = session_between(
+                configure_server(server_builder).build(),
+                configure_client(client_pinning(hash)).build(),
+            )
+            .await;
+
+            for (writer, reader) in [(&client, &server), (&server, &client)] {
+                let write = async {
+                    let mut stream = writer.open_uni().await.unwrap().await.unwrap();
+                    stream.write_all(&stream_payload(1, LENGTH)).await.unwrap();
+                    stream.finish().await.unwrap();
+                };
+                let read = async { read_to_end(&mut reader.accept_uni().await.unwrap()).await };
+                let ((), received) = tokio::time::timeout(Duration::from_secs(2), async {
+                    tokio::join!(write, read)
+                })
+                .await
+                .expect("the stream is read");
+                assert!(received == stream_payload(1, LENGTH));
+            }
+        }
     }
 
     /// The bytes of stream `index` of `length` bytes, which name the stream in every byte.

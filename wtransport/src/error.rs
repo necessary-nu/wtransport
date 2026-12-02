@@ -290,7 +290,12 @@ pub enum StreamReadError {
     #[error("not connected")]
     NotConnected,
 
-    /// The peer abandoned transmitting data on this stream
+    /// The peer abandoned transmitting data on this stream, with this error code, as it is on
+    /// the wire.
+    ///
+    /// [`RESET_ON_DROP_CODE`](crate::stream::RESET_ON_DROP_CODE) means that the peer let go of
+    /// the stream before finishing it, as a wtransport peer does by dropping its
+    /// [`SendStream`](crate::stream::SendStream): the data read so far is incomplete.
     #[error("stream reset (code: {0})")]
     Reset(VarInt),
 

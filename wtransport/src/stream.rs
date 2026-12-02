@@ -18,6 +18,47 @@ use std::task::Poll;
 use tokio::io::ReadBuf;
 use wtransport_proto::stream_header::StreamHeader;
 
+/// The error code a [`SendStream`] is reset with when it is dropped before it is finished.
+///
+/// A receiver that reads [`StreamReadError::Reset`] with this code knows that the peer let go
+/// of the stream before finishing it: the data read so far is incomplete, however whole a
+/// message it looks, and is not to be acted on as one.
+///
+/// It is `0x52e4a40fa8db`, the HTTP/3 error code that WebTransport application error code 0
+/// goes on the wire as (`WT_APPLICATION_ERROR_FIRST` in draft-ietf-webtrans-http3): a browser
+/// or another WebTransport implementation reads it as a stream error with code 0, and sends it
+/// for one, as a browser does for a stream a script aborts without a code. wtransport passes
+/// stream error codes through without that mapping, so a wtransport receiver reads this
+/// number. [`SendStream::reset`] puts its code on the wire as given, so a peer can also send
+/// this one on purpose.
+///
+/// ```no_run
+/// use wtransport::error::StreamReadError;
+/// use wtransport::stream::RESET_ON_DROP_CODE;
+/// use wtransport::RecvStream;
+///
+/// # async fn run(mut stream: RecvStream) -> anyhow::Result<()> {
+/// let mut message = Vec::new();
+/// let mut buffer = [0; 1024];
+/// loop {
+///     match stream.read(&mut buffer).await {
+///         Ok(Some(read)) => message.extend_from_slice(&buffer[..read]),
+///         Ok(None) => break,
+///         Err(StreamReadError::Reset(code)) if code == RESET_ON_DROP_CODE => {
+///             anyhow::bail!("the sender gave up after {} bytes", message.len());
+///         }
+///         Err(error) => return Err(error.into()),
+///     }
+/// }
+/// // `message` is whole.
+/// # Ok(())
+/// # }
+/// ```
+pub const RESET_ON_DROP_CODE: VarInt = match VarInt::try_from_u64(0x52e4_a40f_a8db) {
+    Ok(code) => code,
+    Err(_) => panic!("WT_APPLICATION_ERROR_FIRST is a valid varint"),
+};
+
 /// A stream that can only be used to send data.
 ///
 /// # Ending the stream
@@ -30,10 +71,9 @@ use wtransport_proto::stream_header::StreamHeader;
 /// is cancelled part way through a message (a timeout, an aborted task, an early return through
 /// `?`) therefore cannot pass a truncated message off as a complete one.
 ///
-/// That reset carries WebTransport application error code 0, which goes on the wire as the
-/// HTTP/3 error code `0x52e4a40fa8db`: a browser or another WebTransport implementation reads it
-/// as a stream error with code 0. wtransport passes stream error codes through without that
-/// mapping, so a wtransport peer reads [`StreamReadError::Reset`] carrying `0x52e4a40fa8db`.
+/// That reset carries [`RESET_ON_DROP_CODE`], which is WebTransport application error code 0:
+/// a browser or another WebTransport implementation reads it as a stream error with code 0, and
+/// a wtransport peer reads [`StreamReadError::Reset`] carrying [`RESET_ON_DROP_CODE`].
 ///
 /// Dropping does nothing more once a [`finish`](Self::finish) future has been polled, the stream
 /// has been shut down through [`AsyncWrite::poll_shutdown`](tokio::io::AsyncWrite::poll_shutdown)
@@ -151,9 +191,9 @@ impl SendStream {
     ///
     /// The peer reads [`StreamReadError::Reset`] carrying `error_code`, which goes on the wire as
     /// given: it is not mapped onto the HTTP/3 error codes WebTransport reserves for application
-    /// error codes. Dropping an unfinished stream resets it too, with the code that WebTransport
-    /// application error code 0 maps onto (see [Ending the stream](Self#ending-the-stream)); after
-    /// this method has been called dropping does nothing more.
+    /// error codes. Dropping an unfinished stream resets it too, with [`RESET_ON_DROP_CODE`] (see
+    /// [Ending the stream](Self#ending-the-stream)); after this method has been called dropping
+    /// does nothing more.
     ///
     /// Once the stream has been reset, [`finish`](Self::finish) and [`stopped`](Self::stopped)
     /// return [`StreamWriteError::Closed`] at once. They do not know about a reset made directly
@@ -446,8 +486,9 @@ type DynFutureUniStream = dyn Future<Output = Result<SendStream, StreamOpeningEr
 /// [`Future`] for an in-progress opening unidirectional stream.
 ///
 /// The QUIC stream is already open when this future is created. Dropping the future before it
-/// completes resets that stream, as dropping an unfinished [`SendStream`] does, so the peer never
-/// reads a cleanly ended stream that the application did not finish.
+/// completes resets that stream with [`RESET_ON_DROP_CODE`], as dropping an unfinished
+/// [`SendStream`] does, so the peer never reads a cleanly ended stream that the application did
+/// not finish.
 ///
 /// See [`Connection::open_uni`](crate::Connection::open_uni).
 pub struct OpeningUniStream(Pin<Box<DynFutureUniStream>>);
@@ -482,8 +523,8 @@ type DynFutureBiStream =
 /// [`Future`] for an in-progress opening bidirectional stream.
 ///
 /// The QUIC stream is already open when this future is created. Dropping the future before it
-/// completes resets the sending side of that stream, as dropping an unfinished [`SendStream`]
-/// does, and stops its receiving side.
+/// completes resets the sending side of that stream with [`RESET_ON_DROP_CODE`], as dropping an
+/// unfinished [`SendStream`] does, and stops its receiving side.
 ///
 /// See [`Connection::open_bi`](crate::Connection::open_bi).
 pub struct OpeningBiStream(Pin<Box<DynFutureBiStream>>);
@@ -516,7 +557,6 @@ impl Future for OpeningBiStream {
 #[cfg(all(test, feature = "self-signed"))]
 mod tests {
     use super::*;
-    use crate::driver::streams::RESET_ON_DROP_CODE;
     use crate::test_utils::quic_connection_pair;
     use crate::test_utils::session_pair;
     use crate::Connection;
@@ -628,6 +668,7 @@ mod tests {
 
         match read_to_end(&mut received_stream).await {
             (received, Err(StreamReadError::Reset(code))) if received.is_empty() => {
+                assert_eq!(code, RESET_ON_DROP_CODE);
                 assert_eq!(webtransport_code(code), Some(0), "{code}")
             }
             other => panic!("{other:?}"),

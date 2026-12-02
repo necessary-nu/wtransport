@@ -29,7 +29,14 @@ pub type ProtoWriteError = wtransport_proto::stream::IoWriteError;
 pub struct AlreadyStop;
 
 /// The error code a send stream is reset with when it is dropped unfinished.
-pub const RESET_ON_DROP_CODE: VarInt = VarInt::from_u32(0);
+///
+/// It is the HTTP/3 error code that WebTransport maps its application error code 0 onto
+/// (`WT_APPLICATION_ERROR_FIRST` in draft-ietf-webtrans-http3), so a WebTransport peer reads the
+/// reset as a stream error with code 0 rather than as a code outside the WebTransport range.
+pub const RESET_ON_DROP_CODE: VarInt = match VarInt::try_from_u64(0x52e4_a40f_a8db) {
+    Ok(code) => code,
+    Err(_) => panic!("WT_APPLICATION_ERROR_FIRST is a valid varint"),
+};
 
 #[derive(Debug)]
 pub struct QuicSendStream {

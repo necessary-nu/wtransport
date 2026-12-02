@@ -25,10 +25,15 @@ use wtransport_proto::stream_header::StreamHeader;
 /// Call [`finish`](Self::finish) once the whole message has been written: the peer then reads
 /// every byte and a clean end of the stream.
 ///
-/// A `SendStream` dropped before that is [reset](Self::reset) with error code 0, discarding any
-/// data not yet delivered, and the peer reads [`StreamReadError::Reset`] instead of a clean end.
-/// A writer that is cancelled part way through a message (a timeout, an aborted task, an early
-/// return through `?`) therefore cannot pass a truncated message off as a complete one.
+/// A `SendStream` dropped before that is [reset](Self::reset), discarding any data not yet
+/// delivered, and the peer reads [`StreamReadError::Reset`] instead of a clean end. A writer that
+/// is cancelled part way through a message (a timeout, an aborted task, an early return through
+/// `?`) therefore cannot pass a truncated message off as a complete one.
+///
+/// That reset carries WebTransport application error code 0, which goes on the wire as the
+/// HTTP/3 error code `0x52e4a40fa8db`: a browser or another WebTransport implementation reads it
+/// as a stream error with code 0. wtransport passes stream error codes through without that
+/// mapping, so a wtransport peer reads [`StreamReadError::Reset`] carrying `0x52e4a40fa8db`.
 ///
 /// Dropping does nothing more once a [`finish`](Self::finish) future has been polled, the stream
 /// has been shut down through [`AsyncWrite::poll_shutdown`](tokio::io::AsyncWrite::poll_shutdown)
@@ -144,9 +149,11 @@ impl SendStream {
     /// previously transmitted data will no longer be retransmitted if lost. If an attempt has
     /// already been made to finish the stream, the peer may still receive all written data.
     ///
-    /// The peer reads [`StreamReadError::Reset`] carrying `error_code`. Dropping the stream does
-    /// the same with error code 0 unless it was finished first; after this method has been called
-    /// dropping does nothing more (see [Ending the stream](Self#ending-the-stream)).
+    /// The peer reads [`StreamReadError::Reset`] carrying `error_code`, which goes on the wire as
+    /// given: it is not mapped onto the HTTP/3 error codes WebTransport reserves for application
+    /// error codes. Dropping an unfinished stream resets it too, with the code that WebTransport
+    /// application error code 0 maps onto (see [Ending the stream](Self#ending-the-stream)); after
+    /// this method has been called dropping does nothing more.
     ///
     /// Once the stream has been reset, [`finish`](Self::finish) and [`stopped`](Self::stopped)
     /// return [`StreamWriteError::Closed`] at once. They do not know about a reset made directly
@@ -553,6 +560,20 @@ mod tests {
         StreamReadError::Reset(RESET_ON_DROP_CODE)
     }
 
+    /// Decodes the WebTransport application error code that `http3_code` carries, as
+    /// draft-ietf-webtrans-http3 defines the mapping, or returns `None` if it carries none.
+    fn webtransport_code(http3_code: VarInt) -> Option<u32> {
+        const FIRST: u64 = 0x52e4_a40f_a8db;
+        const LAST: u64 = 0x52e5_ac98_3162;
+
+        let code = http3_code.into_inner();
+        if !(FIRST..=LAST).contains(&code) || (code - 0x21).is_multiple_of(0x1f) {
+            return None;
+        }
+        let shifted = code - FIRST;
+        u32::try_from(shifted - shifted / 0x1f).ok()
+    }
+
     #[tokio::test]
     async fn send_stream_dropped_part_way_through_a_message_is_reset() {
         let (server, client) = session_pair(None, None).await;
@@ -580,6 +601,28 @@ mod tests {
             read_to_end(&mut stream).await,
             (Vec::new(), Err(reset_on_drop()))
         );
+    }
+
+    #[tokio::test]
+    async fn send_stream_dropped_unfinished_is_reset_with_webtransport_error_code_0() {
+        let (server, client) = session_pair(None, None).await;
+
+        let mut stream = open_uni(&client).await;
+        stream.write_all(TRUNCATED).await.unwrap();
+
+        let mut received_stream = within(server.accept_uni()).await.unwrap();
+        let mut received = [0; TRUNCATED.len()];
+        within(received_stream.read_exact(&mut received))
+            .await
+            .unwrap();
+        drop(stream);
+
+        match read_to_end(&mut received_stream).await {
+            (received, Err(StreamReadError::Reset(code))) if received.is_empty() => {
+                assert_eq!(webtransport_code(code), Some(0), "{code}")
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]

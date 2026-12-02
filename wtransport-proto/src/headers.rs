@@ -58,6 +58,31 @@ pub enum InvalidHeader {
     SectionTooLarge,
 }
 
+/// Leniencies for [`Headers::with_frame_and_options`] on receipt.
+///
+/// The default is strict, as [`Headers::with_frame`] is: RFC 9114 makes a field section that
+/// any of these would let through malformed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReceiveOptions {
+    lower_case_names: bool,
+}
+
+impl ReceiveOptions {
+    /// Whether to lower-case upper-case ASCII letters in regular field names, rather than
+    /// refuse the section (RFC 9114 §4.2). Off by default.
+    ///
+    /// The names are lower-cased before fields with the same name are joined, so `X-Id: 1`
+    /// and `x-id: 2` become `x-id: 1, 2`. Pseudo-header field names are not lower-cased, and
+    /// every other rule of [`Headers::with_frame`] still applies.
+    ///
+    /// It exists so that a peer built on an older release of this crate, which sent names as
+    /// the application wrote them, can still be served.
+    pub const fn lower_case_names(mut self, enabled: bool) -> Self {
+        self.lower_case_names = enabled;
+        self
+    }
+}
+
 /// HTTP3 headers from the request or response.
 ///
 /// Field names are held in lower case, as HTTP/3 requires on the wire (RFC 9114 §4.2):
@@ -121,6 +146,23 @@ impl Headers {
     ///
     /// Panics if `frame` is not type [`FrameKind::Headers`].
     pub fn with_frame(frame: &Frame) -> Result<Self, ErrorCode> {
+        Self::with_frame_and_options(frame, ReceiveOptions::default())
+    }
+
+    /// Constructs the headers from a HTTP3 [`Frame`], as [`with_frame`](Self::with_frame)
+    /// does but with the leniency that `options` allow.
+    ///
+    /// # Errors
+    ///
+    /// As [`with_frame`](Self::with_frame).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `frame` is not type [`FrameKind::Headers`].
+    pub fn with_frame_and_options(
+        frame: &Frame,
+        options: ReceiveOptions,
+    ) -> Result<Self, ErrorCode> {
         assert!(matches!(frame.kind(), FrameKind::Headers));
 
         let field_lines = Decoder::decode(frame.payload(), MAX_FIELD_SECTION_SIZE).map_err(
@@ -130,7 +172,7 @@ impl Headers {
             },
         )?;
 
-        Self::with_field_lines(field_lines).ok_or(ErrorCode::Message)
+        Self::with_field_lines(field_lines, options).ok_or(ErrorCode::Message)
     }
 
     /// The size of these headers as a field section, as RFC 9114 §4.2.2 counts it: for each
@@ -229,7 +271,7 @@ impl Headers {
     }
 
     /// `None` if the field lines are a malformed field section.
-    fn with_field_lines(field_lines: Vec<FieldLine>) -> Option<Self> {
+    fn with_field_lines(field_lines: Vec<FieldLine>, options: ReceiveOptions) -> Option<Self> {
         let mut headers = HashMap::<String, String>::new();
         let mut regular_seen = false;
 
@@ -253,6 +295,12 @@ impl Headers {
                     }
                 }
             } else {
+                let name = if options.lower_case_names {
+                    lower_case(name)
+                } else {
+                    name
+                };
+
                 if !is_lower_case_token(&name) {
                     return None;
                 }
@@ -664,6 +712,55 @@ mod tests {
         ]));
 
         assert!(matches!(result, Err(ErrorCode::Message)));
+    }
+
+    #[test]
+    fn upper_case_names_lower_cased_on_request() {
+        let lenient = ReceiveOptions::default().lower_case_names(true);
+        let parse_lenient = |field_lines: &[(&str, &str)]| {
+            let payload = Encoder::encode(field_lines.iter().copied());
+            Headers::with_frame_and_options(
+                &Frame::new_headers(Cow::Owned(payload.into_vec())),
+                lenient,
+            )
+        };
+
+        let field_lines = connect_with(&[
+            ("Authorization", "token"),
+            ("X-Request-Id", "1"),
+            ("x-request-id", "2"),
+            ("Cookie", "a=1"),
+            ("COOKIE", "b=2"),
+        ]);
+        assert!(matches!(parse(&field_lines), Err(ErrorCode::Message)));
+
+        let headers = parse_lenient(&field_lines).unwrap();
+        assert_eq!(headers.get("authorization"), Some("token"));
+        assert_eq!(headers.get("x-request-id"), Some("1, 2"));
+        assert_eq!(headers.get("cookie"), Some("a=1; b=2"));
+        assert_eq!(headers.get(":authority"), Some("example.com"));
+        assert!(headers
+            .as_ref()
+            .keys()
+            .all(|name| !name.bytes().any(|byte| byte.is_ascii_uppercase())));
+
+        for field_lines in [
+            vec![(":Method", "CONNECT")],
+            connect_with(&[(":Path", "/")]),
+            connect_with(&[("X Name", "value")]),
+            connect_with(&[("X-Name", "a\r\nInjected: 1")]),
+            connect_with(&[("X-Name", "value"), (":status", "200")]),
+        ] {
+            assert!(
+                matches!(parse_lenient(&field_lines), Err(ErrorCode::Message)),
+                "{field_lines:?}"
+            );
+        }
+
+        assert_eq!(
+            ReceiveOptions::default(),
+            ReceiveOptions::default().lower_case_names(false)
+        );
     }
 
     /// A HEADERS frame of 4096 bytes, the most a stream accepts, that repeats a one-byte

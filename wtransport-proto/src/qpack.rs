@@ -735,19 +735,23 @@ mod tests {
         for i in 0..300_000 {
             data.clear();
 
-            let len = rng.random_range(0..48);
-            data.extend((0..len).map(|_| {
-                if rng.random() {
-                    BIASED[rng.random_range(0..BIASED.len())]
-                } else {
-                    rng.random()
-                }
-            }));
+            if i % 4 == 3 {
+                field_section(&mut rng, &mut data);
+            } else {
+                let len = rng.random_range(0..48);
+                data.extend((0..len).map(|_| {
+                    if rng.random() {
+                        BIASED[rng.random_range(0..BIASED.len())]
+                    } else {
+                        rng.random()
+                    }
+                }));
 
-            // A zero Required Insert Count and Base reach the field lines.
-            if i % 2 == 0 && len >= 2 {
-                data[0] = 0x00;
-                data[1] = 0x00;
+                // A zero Required Insert Count and Base reach the field lines.
+                if i % 2 == 0 && len >= 2 {
+                    data[0] = 0x00;
+                    data[1] = 0x00;
+                }
             }
 
             let max_size = if rng.random() {
@@ -767,6 +771,147 @@ mod tests {
                     .map(|(name, value)| field_line_size(name.len(), value.len()))
                     .sum::<usize>();
                 assert!(size <= max_size, "{data:02x?} decoded to {size} bytes");
+            }
+
+            let result = std::panic::catch_unwind(|| received_section_holds(&data));
+            assert!(result.is_ok(), "receiving {data:02x?} panicked");
+        }
+    }
+
+    /// Appends to `data` a field section of field lines drawn from names and values that a
+    /// request or response is checked for, in each static representation. Only an index past
+    /// the static table keeps it from decoding.
+    fn field_section(rng: &mut SmallRng, data: &mut Vec<u8>) {
+        const NAMES: &[&[u8]] = &[
+            b":method",
+            b":scheme",
+            b":protocol",
+            b":authority",
+            b":path",
+            b":status",
+            b":bogus",
+            b":Path",
+            b"host",
+            b"Host",
+            b"x-a",
+            b"X-A",
+            b"cookie",
+            b"",
+            b"x a",
+            b"x\xFFa",
+        ];
+        const VALUES: &[&[u8]] = &[
+            b"",
+            b"CONNECT",
+            b"GET",
+            b"https",
+            b"webtransport",
+            b"/",
+            b"//x",
+            b"/\\x",
+            b"/a b",
+            b"/?q=[1]",
+            b"/%zz",
+            b"example.com",
+            b"EXAMPLE.com:443",
+            b"a@b",
+            b"a\\@b",
+            b"[::1]:443",
+            b"h:99999",
+            b"200",
+            b"204",
+            b"abc",
+            b"a\r\nb",
+            b"\0",
+            b"\xE9",
+            b"caf\xC3\xA9",
+        ];
+
+        const REQUEST: [(&[u8], &[u8]); 5] = [
+            (b":method", b"CONNECT"),
+            (b":scheme", b"https"),
+            (b":protocol", b"webtransport"),
+            (b":authority", b"example.com"),
+            (b":path", b"/"),
+        ];
+
+        fn literal(name: &[u8], value: &[u8], data: &mut Vec<u8>) {
+            Encoder::encode_integer::<3, _>(0b10 << 1, name.len(), data).unwrap();
+            data.extend_from_slice(name);
+            Encoder::encode_integer::<7, _>(0, value.len(), data).unwrap();
+            data.extend_from_slice(value);
+        }
+
+        data.extend([0x00, 0x00]);
+
+        // Half the time, a request whose pseudo-header fields are right but for at most one
+        // value, so that the checks of `SessionRequest` are reached.
+        if rng.random() {
+            let replaced = rng.random_range(0..REQUEST.len() + 1);
+            for (index, (name, value)) in REQUEST.into_iter().enumerate() {
+                if index == replaced {
+                    literal(name, VALUES[rng.random_range(0..VALUES.len())], data);
+                } else {
+                    literal(name, value, data);
+                }
+            }
+        }
+
+        for _ in 0..rng.random_range(0..10) {
+            let value = VALUES[rng.random_range(0..VALUES.len())];
+
+            match rng.random_range(0..3) {
+                0 => {
+                    let index = rng.random_range(0..StaticTable::STATIC_TABLE.len() + 2);
+                    Encoder::encode_integer::<6, _>(0b11, index, data).unwrap();
+                }
+                1 => {
+                    let index = rng.random_range(0..StaticTable::STATIC_TABLE.len());
+                    Encoder::encode_integer::<4, _>(0b0101, index, data).unwrap();
+                    Encoder::encode_integer::<7, _>(0, value.len(), data).unwrap();
+                    data.extend_from_slice(value);
+                }
+                _ => literal(NAMES[rng.random_range(0..NAMES.len())], value, data),
+            }
+        }
+    }
+
+    /// Receives `data` as a field section and, if it is accepted, checks what this crate
+    /// promises of it: its size is bounded, it generates a frame that is accepted back as
+    /// the same headers, and a request or response built from it has no panic path.
+    fn received_section_holds(data: &[u8]) {
+        use crate::frame::Frame;
+        use crate::headers::Headers;
+        use crate::headers::ReceiveOptions;
+        use crate::headers::MAX_FIELD_SECTION_SIZE;
+        use crate::session::SessionRequest;
+        use crate::session::SessionResponse;
+        use std::borrow::Cow;
+
+        let frame = Frame::new_headers(Cow::Borrowed(data));
+
+        for lower_case_names in [false, true] {
+            let options = ReceiveOptions::default().lower_case_names(lower_case_names);
+            let Ok(headers) = Headers::with_frame_and_options(&frame, options) else {
+                continue;
+            };
+
+            assert!(headers.field_section_size() <= MAX_FIELD_SECTION_SIZE);
+            assert_eq!(
+                Headers::with_frame(&headers.generate_frame()).as_ref(),
+                Ok(&headers)
+            );
+
+            if let Ok(request) = SessionRequest::try_from(headers.clone()) {
+                let _ = (request.authority(), request.path());
+                assert!(SessionRequest::try_from(
+                    Headers::with_frame(&request.headers().generate_frame()).unwrap()
+                )
+                .is_ok());
+            }
+
+            if let Ok(response) = SessionResponse::try_from(headers) {
+                let _ = response.code();
             }
         }
     }

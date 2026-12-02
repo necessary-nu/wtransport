@@ -35,6 +35,8 @@
 //! ```
 
 use crate::driver::utils::varint_w2q;
+use crate::driver::QUEUED_BI_STREAMS;
+use crate::driver::QUEUED_UNI_STREAMS;
 use crate::tls::build_native_cert_store;
 use crate::tls::error::InvalidIdentity;
 use crate::tls::Identity;
@@ -304,15 +306,6 @@ const MIN_SERVER_BIDI_STREAMS: u16 = 1;
 /// 0 the peer cannot send even its SETTINGS, and every handshake ends in the timeout.
 const MIN_RECEIVE_WINDOW: u32 = 1_024;
 
-/// The unidirectional WebTransport streams the driver takes in for a session before the
-/// application accepts any: the capacity of its queue of them (`ready_uni_wt_streams` in
-/// `Driver::init`). Once that is full it takes in no unidirectional stream until the
-/// application accepts one.
-const DRIVER_QUEUED_UNI_STREAMS: u16 = 4;
-
-/// The bidirectional counterpart of [`DRIVER_QUEUED_UNI_STREAMS`] (`ready_bi_wt_streams`).
-const DRIVER_QUEUED_BIDI_STREAMS: u16 = 1;
-
 /// The most unidirectional streams a server endpoint lets a client have open until the
 /// application accepts its session: the client's HTTP/3 control and QPACK streams, the
 /// WebTransport streams the driver takes in meanwhile, and one the driver has dropped, of a
@@ -320,12 +313,12 @@ const DRIVER_QUEUED_BIDI_STREAMS: u16 = 1;
 ///
 /// More would take the driver no further before the session is accepted, while every stream
 /// a client opens can pin up to about 32 KB of packet buffers in quinn with a byte of data.
-const PRE_SESSION_UNI_STREAMS: u16 = MIN_UNI_STREAMS + DRIVER_QUEUED_UNI_STREAMS + 1;
+const PRE_SESSION_UNI_STREAMS: u16 = MIN_UNI_STREAMS + QUEUED_UNI_STREAMS + 1;
 
 /// The bidirectional counterpart of [`PRE_SESSION_UNI_STREAMS`]: the session's request stream,
 /// the WebTransport stream the driver takes in meanwhile, and one the driver has dropped, a
 /// second request it refused for one, which keeps its place until the client closes it.
-const PRE_SESSION_BIDI_STREAMS: u16 = MIN_SERVER_BIDI_STREAMS + DRIVER_QUEUED_BIDI_STREAMS + 1;
+const PRE_SESSION_BIDI_STREAMS: u16 = MIN_SERVER_BIDI_STREAMS + QUEUED_BI_STREAMS + 1;
 
 enum TransportBuilder {
     /// The crate's own transport configuration, made from these options when the builder

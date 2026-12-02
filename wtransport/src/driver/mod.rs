@@ -55,6 +55,14 @@ pub(crate) const H3_INTERNAL_ERROR: quinn::VarInt = quinn::VarInt::from_u32(0x01
 /// [`DATAGRAM_SLOT_SIZE`]: utils::DATAGRAM_SLOT_SIZE
 pub const DATAGRAM_QUEUE_CAPACITY: usize = 1_250_000;
 
+/// The unidirectional WebTransport streams the worker takes in for the session before the
+/// application accepts them: the capacity of the queue they wait in. Once it is full, the
+/// worker takes in no unidirectional stream until the application accepts one.
+pub(crate) const QUEUED_UNI_STREAMS: u16 = 4;
+
+/// The bidirectional counterpart of [`QUEUED_UNI_STREAMS`].
+pub(crate) const QUEUED_BI_STREAMS: u16 = 1;
+
 #[derive(Debug)]
 pub struct Driver {
     quic_connection: quinn::Connection,
@@ -72,8 +80,8 @@ impl Driver {
     pub fn init(quic_connection: quinn::Connection, receive_options: ReceiveOptions) -> Self {
         let ready_settings = mpsc::channel(1);
         let ready_sessions = bichannel(1);
-        let ready_uni_wt_streams = mpsc::channel(4);
-        let ready_bi_wt_streams = mpsc::channel(1);
+        let ready_uni_wt_streams = mpsc::channel(usize::from(QUEUED_UNI_STREAMS));
+        let ready_bi_wt_streams = mpsc::channel(usize::from(QUEUED_BI_STREAMS));
         let datagrams = Arc::new(DatagramQueue::new(DATAGRAM_QUEUE_CAPACITY));
         let driver_result = shared_result();
 

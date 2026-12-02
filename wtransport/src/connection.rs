@@ -221,14 +221,10 @@ impl Connection {
     ///
     /// This method is cancel safe.
     pub async fn accept_uni(&self) -> Result<RecvStream, ConnectionError> {
-        let stream = self
-            .driver
-            .accept_uni(self.session_id)
-            .await
-            .map_err(|driver_error| self.driver.connection_error(driver_error))?
-            .into_stream();
-
-        Ok(RecvStream::new(stream))
+        match self.driver.accept_uni(self.session_id).await {
+            Ok(stream) => Ok(RecvStream::new(stream.into_stream())),
+            Err(driver_error) => Err(self.driver.wait_connection_error(driver_error).await),
+        }
     }
 
     /// Asynchronously accepts a bidirectional stream.
@@ -253,14 +249,13 @@ impl Connection {
     ///
     /// This method is cancel safe.
     pub async fn accept_bi(&self) -> Result<(SendStream, RecvStream), ConnectionError> {
-        let stream = self
-            .driver
-            .accept_bi(self.session_id)
-            .await
-            .map_err(|driver_error| self.driver.connection_error(driver_error))?
-            .into_stream();
-
-        Ok((SendStream::new(stream.0), RecvStream::new(stream.1)))
+        match self.driver.accept_bi(self.session_id).await {
+            Ok(stream) => {
+                let (send, recv) = stream.into_stream();
+                Ok((SendStream::new(send), RecvStream::new(recv)))
+            }
+            Err(driver_error) => Err(self.driver.wait_connection_error(driver_error).await),
+        }
     }
 
     /// Asynchronously opens a new unidirectional stream.
@@ -291,10 +286,10 @@ impl Connection {
     /// # }
     /// ```
     pub async fn open_uni(&self) -> Result<OpeningUniStream, ConnectionError> {
-        self.driver
-            .open_uni(self.session_id)
-            .await
-            .map_err(|driver_error| self.driver.connection_error(driver_error))
+        match self.driver.open_uni(self.session_id).await {
+            Ok(stream) => Ok(stream),
+            Err(driver_error) => Err(self.driver.wait_connection_error(driver_error).await),
+        }
     }
 
     /// Asynchronously opens a new bidirectional stream.
@@ -331,10 +326,10 @@ impl Connection {
     /// # }
     /// ```
     pub async fn open_bi(&self) -> Result<OpeningBiStream, ConnectionError> {
-        self.driver
-            .open_bi(self.session_id)
-            .await
-            .map_err(|driver_error| self.driver.connection_error(driver_error))
+        match self.driver.open_bi(self.session_id).await {
+            Ok(stream) => Ok(stream),
+            Err(driver_error) => Err(self.driver.wait_connection_error(driver_error).await),
+        }
     }
 
     /// Asynchronously receives an application datagram from the remote peer.
@@ -359,10 +354,10 @@ impl Connection {
     /// # }
     /// ```
     pub async fn receive_datagram(&self) -> Result<Datagram, ConnectionError> {
-        self.driver
-            .receive_datagram()
-            .await
-            .map_err(|driver_error| self.driver.connection_error(driver_error))
+        match self.driver.receive_datagram().await {
+            Ok(datagram) => Ok(datagram),
+            Err(driver_error) => Err(self.driver.wait_connection_error(driver_error).await),
+        }
     }
 
     /// Sends an application datagram to the remote peer.
@@ -396,11 +391,13 @@ impl Connection {
     /// Waits for the connection to be closed for any reason.
     ///
     /// When this side closed the connection because of something the peer did, the error says
-    /// what, as it does from the other methods that fail once the connection is closed:
-    /// [`ConnectionError::ApplicationClosed`], with the peer's code and reason, when the peer
-    /// closed the session, and [`ConnectionError::LocalH3Error`] when it broke the protocol.
+    /// what: [`ConnectionError::ApplicationClosed`], with the peer's code and reason, when the
+    /// peer closed the session, even if it closed the connection right after;
+    /// [`ConnectionError::SessionReset`] when it aborted the session; and
+    /// [`ConnectionError::LocalH3Error`] when it broke the protocol.
     /// [`ConnectionError::LocallyClosed`] is for a close of this side's own, such as
-    /// [`close`](Self::close).
+    /// [`close`](Self::close). The other methods that fail once the connection is closed give the
+    /// same error, and so does every later call.
     pub async fn closed(&self) -> ConnectionError {
         self.driver.closed().await
     }
@@ -558,9 +555,70 @@ mod tests {
     use wtransport_proto::error::ErrorCode;
     use wtransport_proto::frame::Frame;
 
+    /// A server endpoint and a plain QUIC client that trusts it.
+    struct PlainEndpoints {
+        server: Arc<Endpoint<Server>>,
+        client: quinn::Endpoint,
+    }
+
+    impl PlainEndpoints {
+        fn new() -> Self {
+            let identity = Identity::self_signed(["localhost"]).unwrap();
+            let client = plain_quic_client(identity.certificate_chain(), Default::default());
+            let server = Endpoint::server(
+                ServerConfig::builder()
+                    .with_bind_address(SocketAddr::from(([127, 0, 0, 1], 0)))
+                    .with_identity(identity)
+                    .unwrap()
+                    .build(),
+            )
+            .unwrap();
+
+            Self {
+                server: Arc::new(server),
+                client,
+            }
+        }
+
+        /// Has the client establish a session with the server.
+        async fn session(&self) -> PlainClientSession {
+            let address = self.server.local_addr().unwrap();
+
+            let (session, (connection, control, (request, response))) =
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    tokio::join!(
+                        async {
+                            let incoming = self.server.accept().await.unwrap();
+                            incoming.await.unwrap().accept().await
+                        },
+                        async {
+                            let connection = self.client.connect(address, "localhost").unwrap();
+                            let connection = connection.await.unwrap();
+                            let control = open_client_control_stream(&connection).await;
+                            let streams =
+                                send_session_request(&connection, "https://localhost/").await;
+                            (connection, control, streams)
+                        },
+                    )
+                })
+                .await
+                .expect("the session is established");
+
+            PlainClientSession {
+                _server: self.server.clone(),
+                _client: self.client.clone(),
+                session: session.unwrap(),
+                connection,
+                control,
+                request,
+                _response: response,
+            }
+        }
+    }
+
     /// A session that a server endpoint accepted from a plain QUIC client.
     struct PlainClientSession {
-        _server: Endpoint<Server>,
+        _server: Arc<Endpoint<Server>>,
         _client: quinn::Endpoint,
         /// The server's side of the session.
         session: Connection,
@@ -572,43 +630,7 @@ mod tests {
     }
 
     async fn session_with_plain_client() -> PlainClientSession {
-        let identity = Identity::self_signed(["localhost"]).unwrap();
-        let client = plain_quic_client(identity.certificate_chain(), Default::default());
-        let server = Endpoint::server(
-            ServerConfig::builder()
-                .with_bind_address(SocketAddr::from(([127, 0, 0, 1], 0)))
-                .with_identity(identity)
-                .unwrap()
-                .build(),
-        )
-        .unwrap();
-        let address = server.local_addr().unwrap();
-
-        let (session, (connection, control, (request, response))) =
-            tokio::time::timeout(Duration::from_secs(2), async {
-                tokio::join!(
-                    async { server.accept().await.unwrap().await.unwrap().accept().await },
-                    async {
-                        let connection = client.connect(address, "localhost").unwrap().await;
-                        let connection = connection.unwrap();
-                        let control = open_client_control_stream(&connection).await;
-                        let streams = send_session_request(&connection, "https://localhost/").await;
-                        (connection, control, streams)
-                    },
-                )
-            })
-            .await
-            .expect("the session is established");
-
-        PlainClientSession {
-            _server: server,
-            _client: client,
-            session: session.unwrap(),
-            connection,
-            control,
-            request,
-            _response: response,
-        }
+        PlainEndpoints::new().session().await
     }
 
     /// The errors each call that reports a closed connection gives on `connection`, once it
@@ -660,6 +682,66 @@ mod tests {
         assert_eq!(waited, expected);
         for error in errors_once_closed(&plain.session).await {
             assert_eq!(error, expected);
+        }
+    }
+
+    /// A peer that ends the session, with a capsule or by resetting its CONNECT stream, and
+    /// closes the connection as soon as it has sent that, so that both arrive together: every
+    /// call reports how the session ended, first time and later, whichever of the calls, the
+    /// close and the driver comes first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_closing_the_connection_right_after_the_session_is_reported_by_every_call() {
+        let endpoints = PlainEndpoints::new();
+        let closed = ConnectionError::ApplicationClosed(ApplicationClose::new(
+            VarInt::from_u32(42),
+            b"ledger locked".as_slice().into(),
+        ));
+        let reset = ConnectionError::SessionReset(VarInt::from_u32(0x10c));
+
+        for (run, capsule) in [true, false].repeat(150).into_iter().enumerate() {
+            let mut plain = endpoints.session().await;
+            let waiting = tokio::spawn({
+                let session = plain.session.clone();
+                async move { session.closed().await }
+            });
+
+            let frames_sent = |connection: &quinn::Connection| {
+                let frame_tx = connection.stats().frame_tx;
+                frame_tx.stream + frame_tx.reset_stream
+            };
+            let sent = frames_sent(&plain.connection);
+            let expected = if capsule {
+                plain
+                    .request
+                    .write_all(&close_session_frame(42, "ledger locked"))
+                    .await
+                    .unwrap();
+                plain.request.finish().unwrap();
+                &closed
+            } else {
+                plain.request.reset(quinn::VarInt::from_u32(0x10c)).unwrap();
+                &reset
+            };
+            // Once closed, quinn sends nothing but the close, so the end has to be out first.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while frames_sent(&plain.connection) == sent {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the end of the session is sent");
+            plain
+                .connection
+                .close(varint_w2q(ErrorCode::NoError.to_code()), b"bye");
+
+            let waited = tokio::time::timeout(Duration::from_secs(2), waiting)
+                .await
+                .expect("closed() ends")
+                .unwrap();
+            assert_eq!(&waited, expected, "run {run}");
+            for error in errors_once_closed(&plain.session).await {
+                assert_eq!(&error, expected, "run {run}");
+            }
         }
     }
 

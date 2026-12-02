@@ -238,12 +238,12 @@ impl Driver {
     }
 
     /// The error to report for an operation on the connection that failed with
-    /// `driver_error`.
+    /// `driver_error`, as [`wait_connection_error`](Self::wait_connection_error) does but
+    /// without waiting.
     ///
-    /// An operation that failed for want of a connection reports what the driver recorded when
-    /// the driver itself closed the connection, because the peer closed the session or broke
-    /// the protocol, rather than the local close that quinn reports then. Never waits: the
-    /// driver records that before it closes the connection.
+    /// The worker publishes why it closed the connection before it does, so that is found;
+    /// but a close by the peer can be seen here before the worker has published how the peer
+    /// ended the session, and quinn's close is then reported instead.
     pub fn connection_error(&self, driver_error: DriverError) -> ConnectionError {
         let driver_error = match driver_error {
             DriverError::NotConnected => self
@@ -256,19 +256,40 @@ impl Driver {
         ConnectionError::with_driver_error(driver_error, &self.quic_connection)
     }
 
-    /// Waits for the connection to be closed, and returns why, as
-    /// [`connection_error`](Self::connection_error) reports it.
-    pub async fn closed(&self) -> ConnectionError {
-        let quic_error = self.quic_connection.closed().await;
-
-        match self.driver_result.peek() {
-            Some(
-                driver_error @ (DriverError::Proto(_)
-                | DriverError::ApplicationClosed(_)
-                | DriverError::SessionReset(_)),
-            ) => ConnectionError::with_driver_error(driver_error, &self.quic_connection),
-            Some(DriverError::NotConnected | DriverError::Abandoned) | None => quic_error.into(),
+    /// The error to report for an operation on the connection that failed with
+    /// `driver_error`.
+    ///
+    /// An operation that failed for want of a connection reports what the worker published:
+    /// how the peer ended the session, or that it broke the protocol, rather than the close
+    /// that quinn reports. Once the connection is closed this waits for the worker to publish,
+    /// so that every call reports the same, however the close and the worker race.
+    pub async fn wait_connection_error(&self, driver_error: DriverError) -> ConnectionError {
+        match driver_error {
+            DriverError::NotConnected if self.quic_connection.close_reason().is_some() => {
+                self.published_error().await
+            }
+            driver_error => self.connection_error(driver_error),
         }
+    }
+
+    /// Waits for the connection to be closed, and returns why, as
+    /// [`wait_connection_error`](Self::wait_connection_error) reports it.
+    pub async fn closed(&self) -> ConnectionError {
+        self.quic_connection.closed().await;
+        self.published_error().await
+    }
+
+    /// Why the connection, which is closed, was: as the worker published it, waited for.
+    ///
+    /// The wait is bounded. The worker's loop always waits on a datagram read, among the rest,
+    /// and quinn fails that read once the connection is closed and the few datagrams it still
+    /// holds are taken, so the worker soon ends and publishes. A worker that dies first
+    /// publishes from its `Drop`, and once it is gone without publishing
+    /// [`result`](Self::result) returns at once. The worker never calls this, so it never
+    /// waits for itself.
+    async fn published_error(&self) -> ConnectionError {
+        let driver_error = self.result().await;
+        ConnectionError::with_driver_error(driver_error, &self.quic_connection)
     }
 
     async fn result(&self) -> DriverError {
@@ -372,10 +393,16 @@ mod worker {
         pub async fn run(mut self) {
             debug!("Started");
 
-            let error = self
+            let error = match self
                 .run_impl()
                 .await
-                .expect_err("Worker must return an error");
+                .expect_err("Worker must return an error")
+            {
+                DriverError::NotConnected => self
+                    .session_end_left_unread()
+                    .unwrap_or(DriverError::NotConnected),
+                error => error,
+            };
 
             debug!("Ended with error: {:?}", error);
 
@@ -402,6 +429,43 @@ mod worker {
             }
 
             self.take_remaining_datagrams();
+        }
+
+        /// How the peer ended the session, if it did so and then closed the connection before
+        /// the loop read that end: once the connection is closed, every branch of the loop fails
+        /// at once, and the one reading the CONNECT stream is only one of them. quinn still
+        /// hands out what a stream received before the close.
+        ///
+        /// Only a whole end counts: a capsule cut short by the close is not a protocol error,
+        /// as the peer's close ended the connection first.
+        fn session_end_left_unread(&mut self) -> Option<DriverError> {
+            if !matches!(
+                self.quic_connection.close_reason(),
+                Some(
+                    quinn::ConnectionError::ApplicationClosed(_)
+                        | quinn::ConnectionError::ConnectionClosed(_)
+                )
+            ) {
+                return None;
+            }
+
+            let mut context = Context::from_waker(Waker::noop());
+
+            // The session registered just before the close, which the loop has not taken yet.
+            if self.connect_stream.is_empty() {
+                if let Poll::Ready(Some(stream_session)) =
+                    pin!(self.ready_sessions.recv()).poll(&mut context)
+                {
+                    self.connect_stream.set_stream(stream_session);
+                }
+            }
+
+            match pin!(self.connect_stream.run()).poll(&mut context) {
+                Poll::Ready(
+                    end @ (DriverError::ApplicationClosed(_) | DriverError::SessionReset(_)),
+                ) => Some(end),
+                _ => None,
+            }
         }
 
         /// Takes the datagrams quinn still holds out of a closed connection. Each keeps its whole

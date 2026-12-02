@@ -469,7 +469,9 @@ impl Endpoint<endpoint_side::Client> {
     ///
     /// Returns [`ConnectingError::SessionRejected`] if the server answers with a status that is
     /// not a success, or refuses the request stream without answering (see
-    /// [`SessionRejection`]). If the connection closes first, it returns
+    /// [`SessionRejection`]). The client then closes the connection with `H3_NO_ERROR`
+    /// (`0x100`), the application error code the server sees. If the connection closes first,
+    /// it returns
     /// [`ConnectingError::ConnectionError`] with why: with [`ConnectionError::LocalH3Error`]
     /// if the client closed it because the server broke the protocol.
     pub async fn connect<O>(&self, options: O) -> Result<Connection, ConnectingError>
@@ -575,6 +577,12 @@ async fn request_session(
         close_with(&quic_connection, error_code);
         ConnectingError::ConnectionError(ConnectionError::local_h3_error(error_code))
     };
+    // The connection carries no session but this one. Closed before the driver is dropped,
+    // which would close it with code 0, not an HTTP/3 code.
+    let rejected = |rejection| {
+        close_with(&quic_connection, ErrorCode::NoError);
+        ConnectingError::SessionRejected(rejection)
+    };
 
     let settings = match driver.accept_settings().await {
         Ok(settings) => settings,
@@ -607,7 +615,7 @@ async fn request_session(
         Ok(()) => {}
         Err(ProtoWriteError::Stopped)
             if stream_session.refusal_code() == Some(ErrorCode::NoError.to_code()) => {}
-        Err(ProtoWriteError::Stopped) => return Err(refused(&stream_session)),
+        Err(ProtoWriteError::Stopped) => return Err(rejected(refusal(&stream_session))),
         Err(ProtoWriteError::NotConnected) => {
             return Err(gone(&driver, DriverError::NotConnected).await);
         }
@@ -619,7 +627,7 @@ async fn request_session(
     let response = tokio::select! {
         biased;
         code = stopped => {
-            return Err(ConnectingError::SessionRejected(SessionRejection::Refused(code)));
+            return Err(rejected(SessionRejection::Refused(code)));
         }
         response = read_final_response(&mut stream_session, receive_options) => {
             response
@@ -634,7 +642,7 @@ async fn request_session(
         }
         // The connection is still open, but the server will not answer on the stream.
         Err(ProtoReadError::IO(IoReadError::Reset | IoReadError::ImmediateFin)) => {
-            return Err(refused(&stream_session));
+            return Err(rejected(refusal(&stream_session)));
         }
         Err(ProtoReadError::IO(IoReadError::NotConnected)) => {
             return Err(gone(&driver, DriverError::NotConnected).await);
@@ -642,9 +650,7 @@ async fn request_session(
     };
 
     if !session_response.code().is_successful() {
-        return Err(ConnectingError::SessionRejected(SessionRejection::Status(
-            session_response.code(),
-        )));
+        return Err(rejected(SessionRejection::Status(session_response.code())));
     }
 
     if let Err(driver_error) = driver.register_session(stream_session).await {
@@ -1656,12 +1662,12 @@ async fn gone(driver: &Driver, driver_error: DriverError) -> ConnectingError {
     ConnectingError::ConnectionError(driver.wait_connection_error(driver_error).await)
 }
 
-/// The error for a session request the server refused on `stream_session` without answering.
-fn refused(stream_session: &StreamSession) -> ConnectingError {
-    ConnectingError::SessionRejected(match stream_session.refusal_code() {
+/// How the server refused the session request on `stream_session` without answering.
+fn refusal(stream_session: &StreamSession) -> SessionRejection {
+    match stream_session.refusal_code() {
         Some(code) => SessionRejection::Refused(code),
         None => SessionRejection::Unanswered,
-    })
+    }
 }
 
 /// The code of a stop, as `stopped` gives it, that refuses a request; never ends otherwise.
@@ -3748,6 +3754,78 @@ mod tests {
                 ),
                 "{stop:?} {reset:?}: {connected:?}"
             );
+        }
+    }
+
+    /// How a plain QUIC server rejects a session request in
+    /// [`rejected_client_closes_the_connection_with_no_error`].
+    #[derive(Debug, Clone, Copy)]
+    enum ServerRejection {
+        Forbidden,
+        StopRequest,
+        ResetResponse,
+        FinishResponse,
+    }
+
+    #[tokio::test]
+    async fn rejected_client_closes_the_connection_with_no_error() {
+        let (server, certificate_chain) = plain_quic_server();
+        // No handshake deadline, whose expiry would close the connection on its own.
+        let client = client_with_handshake_timeout(&certificate_chain, None);
+        let url = format!("https://{}/", server.local_addr().unwrap());
+        let rejected = ErrorCode::RequestRejected.to_code();
+
+        for (rejection, expected) in [
+            (
+                ServerRejection::Forbidden,
+                SessionRejection::Status(wtransport_proto::ids::StatusCode::FORBIDDEN),
+            ),
+            (
+                ServerRejection::StopRequest,
+                SessionRejection::Refused(rejected),
+            ),
+            (
+                ServerRejection::ResetResponse,
+                SessionRejection::Refused(rejected),
+            ),
+            (
+                ServerRejection::FinishResponse,
+                SessionRejection::Unanswered,
+            ),
+        ] {
+            let (connected, (connection, _control, _response, _request)) =
+                tokio::time::timeout(HANG_GUARD, async {
+                    tokio::join!(client.connect(url.as_str()), async {
+                        let (connection, control, mut response, mut request) =
+                            accept_request_stream(&server).await;
+                        read_headers_frame_len(&mut request).await;
+                        match rejection {
+                            ServerRejection::Forbidden => response
+                                .write_all(&headers_frame(&[(":status", "403")]))
+                                .await
+                                .unwrap(),
+                            ServerRejection::StopRequest => {
+                                request.stop(varint_w2q(rejected)).unwrap()
+                            }
+                            ServerRejection::ResetResponse => {
+                                response.reset(varint_w2q(rejected)).unwrap()
+                            }
+                            ServerRejection::FinishResponse => response.finish().unwrap(),
+                        }
+                        (connection, control, response, request)
+                    })
+                })
+                .await
+                .expect("the session request ends");
+
+            assert!(
+                matches!(
+                    &connected,
+                    Err(ConnectingError::SessionRejected(got)) if *got == expected
+                ),
+                "{rejection:?}: {connected:?}"
+            );
+            assert_closed_with(&connection, ErrorCode::NoError).await;
         }
     }
 

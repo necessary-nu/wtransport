@@ -1287,10 +1287,10 @@ mod tests {
 
         // A value in Latin-1, as obs-text allows but UTF-8 does not.
         let not_utf8 = [encoded(&CONNECT), vec![0x23, b'x', b'-', b'a', 0x01, 0xE9]].concat();
-        // A static field line repeated to the largest HEADERS frame read, about 186 KB once
+        // A static field line repeated to the largest HEADERS frame read, over 700 KB once
         // joined.
         let mut amplified = encoded(&CONNECT);
-        amplified.resize(4096, 0xC0 | 58);
+        amplified.resize(FrameKind::Headers.max_parse_payload(), 0xC0 | 58);
 
         for payload in [
             not_utf8,

@@ -102,10 +102,12 @@ pub enum ConnectingError {
 
     /// The session request is too large to send, and was not sent.
     ///
-    /// A request larger than this crate sends or reads is refused before the server name is
-    /// resolved. One larger than the server's `SETTINGS_MAX_FIELD_SECTION_SIZE` is refused
-    /// once the server's SETTINGS have arrived, and the connection is then closed with
-    /// `H3_NO_ERROR`.
+    /// A request larger than this crate sends or reads ([`HeadersTooLarge::SectionLimit`]) is
+    /// refused before the server name is resolved. One larger than the server's
+    /// `SETTINGS_MAX_FIELD_SECTION_SIZE` ([`HeadersTooLarge::PeerLimit`]), or, for a
+    /// server that advertises none, one whose HEADERS frame is too large for it
+    /// ([`HeadersTooLarge::FrameLimit`]), is refused once the server's SETTINGS have arrived,
+    /// and the connection is then closed with `H3_NO_ERROR`.
     #[error("session request too large: {0}")]
     RequestTooLarge(HeadersTooLarge),
 
@@ -224,10 +226,17 @@ pub enum HeadersTooLarge {
         limit: usize,
     },
 
-    /// The HEADERS frame that carries the field section has a payload larger than
-    /// [`Frame::MAX_PARSE_PAYLOAD_ALLOWED`](crate::proto::frame::Frame::MAX_PARSE_PAYLOAD_ALLOWED),
-    /// the most that this crate reads: a peer built on it would close the connection.
-    #[error("{size}-byte HEADERS frame exceeds the {limit} bytes this crate reads")]
+    /// The peer advertised no `SETTINGS_MAX_FIELD_SECTION_SIZE`, and the HEADERS frame that
+    /// carries the field section has a payload larger than 4,096 bytes: releases of this crate
+    /// that advertise none read no larger frame, and close the connection on one.
+    ///
+    /// A peer that advertises a limit is sent any field section within it
+    /// ([`Self::PeerLimit`]) and this crate's own ([`Self::SectionLimit`]), whatever the size of
+    /// its frame.
+    #[error(
+        "{size}-byte HEADERS frame exceeds the {limit} bytes sent to a peer that advertises no \
+         field section limit"
+    )]
     FrameLimit {
         /// The size of the frame's payload.
         size: usize,

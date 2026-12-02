@@ -3,6 +3,7 @@ use crate::bytes::BufferWriter;
 use crate::bytes::BytesReader;
 use crate::bytes::BytesWriter;
 use crate::bytes::EndOfBuffer;
+use crate::headers::MAX_FIELD_SECTION_SIZE;
 use crate::ids::InvalidSessionId;
 use crate::ids::SessionId;
 use crate::varint::VarInt;
@@ -36,7 +37,8 @@ pub enum ParseError {
     #[error("cannot parse HTTP3 frame as session ID is invalid")]
     InvalidSessionId,
 
-    /// Payload required too big.
+    /// The frame's payload is larger than the reader holds whole for a frame of its kind (see
+    /// [`FrameKind::max_parse_payload`]). None of the payload has been read.
     #[error("cannot parse HTTP3 frame as payload limit is reached")]
     PayloadTooBig,
 }
@@ -116,6 +118,24 @@ impl FrameKind {
             FrameKind::Exercise(id) => id,
         }
     }
+
+    /// The largest payload, in bytes, of a frame of this kind that [`Frame::read`] and its
+    /// asynchronous counterparts hold whole: of a larger one they return
+    /// [`ParseError::PayloadTooBig`] without reading any of it, which a stream reports as
+    /// [`ErrorCode::ExcessiveLoad`](crate::error::ErrorCode::ExcessiveLoad).
+    ///
+    /// For a HEADERS frame it is [`MAX_FIELD_SECTION_SIZE`], the field section size this crate
+    /// accepts and advertises as `SETTINGS_MAX_FIELD_SECTION_SIZE`. An encoder that does not
+    /// pad, and Huffman-codes a string only where that shortens it, encodes a field line in
+    /// fewer bytes than the 32 that RFC 9114 §4.2.2 adds to its name and value, so a section
+    /// within the limit fits in a frame within it. For every other kind it is
+    /// [`Frame::MAX_PARSE_PAYLOAD_ALLOWED`].
+    pub const fn max_parse_payload(self) -> usize {
+        match self {
+            FrameKind::Headers => MAX_FIELD_SECTION_SIZE,
+            _ => Frame::MAX_PARSE_PAYLOAD_ALLOWED,
+        }
+    }
 }
 
 /// An HTTP3 frame.
@@ -139,8 +159,11 @@ impl std::fmt::Debug for Frame<'_> {
 }
 
 impl<'a> Frame<'a> {
-    /// The largest payload, in bytes, of a frame that [`Frame::read`] and its asynchronous
-    /// counterparts hold whole: of a larger one they return [`ParseError::PayloadTooBig`].
+    /// The largest payload, in bytes, of a frame other than HEADERS that [`Frame::read`] and
+    /// its asynchronous counterparts hold whole, and of an unknown frame that [`Frame::read`]
+    /// consumes: of a larger one they return [`ParseError::PayloadTooBig`].
+    ///
+    /// A HEADERS frame may be larger: see [`FrameKind::max_parse_payload`].
     pub const MAX_PARSE_PAYLOAD_ALLOWED: usize = 4096;
 
     /// Creates a new frame of type [`FrameKind::Headers`].
@@ -200,9 +223,12 @@ impl<'a> Frame<'a> {
     /// It returns [`None`] if the `bytes_reader` does not contain enough bytes
     /// to parse an entire frame.
     ///
+    /// The payload of a frame of a known kind is limited in size as
+    /// [`FrameKind::max_parse_payload`] says.
+    ///
     /// An unknown frame is consumed whole before [`ParseError::UnknownFrame`] is returned,
-    /// so the next frame can be read right after it. Its payload is limited in size like
-    /// that of any other frame.
+    /// so the next frame can be read right after it. Its payload is limited in size to
+    /// [`Frame::MAX_PARSE_PAYLOAD_ALLOWED`].
     ///
     /// In case [`None`] or [`Err`], `bytes_reader` might be partially read.
     pub fn read<R>(bytes_reader: &mut R) -> Result<Option<Self>, ParseError>
@@ -228,9 +254,14 @@ impl<'a> Frame<'a> {
                 None => return Ok(None),
             };
 
+            let limit = kind.map_or(
+                Self::MAX_PARSE_PAYLOAD_ALLOWED,
+                FrameKind::max_parse_payload,
+            );
+
             // Compared before narrowing, which on a 32-bit target would truncate a large
             // length to a small one that passes the limit.
-            if payload_len > Self::MAX_PARSE_PAYLOAD_ALLOWED as u64 {
+            if payload_len > limit as u64 {
                 return Err(ParseError::PayloadTooBig);
             }
 
@@ -246,6 +277,9 @@ impl<'a> Frame<'a> {
     }
 
     /// Reads a [`Frame`] from a `reader`.
+    ///
+    /// The payload of a frame of a known kind other than a reserved one is limited in size as
+    /// [`FrameKind::max_parse_payload`] says.
     ///
     /// An unknown frame is consumed whole before [`ParseError::UnknownFrame`] is returned,
     /// so the next frame can be read right after it. Its payload is skipped as it arrives,
@@ -630,7 +664,7 @@ impl FrameReader {
                 Poll::Ready(Ok(Frame::new_exercise(id, Cow::Owned(Vec::new()))))
             }
             Some(kind) => {
-                if value.into_inner() > Frame::MAX_PARSE_PAYLOAD_ALLOWED as u64 {
+                if value.into_inner() > kind.max_parse_payload() as u64 {
                     return Poll::Ready(Err(IoReadError::Parse(ParseError::PayloadTooBig)));
                 }
 
@@ -1034,6 +1068,71 @@ mod tests {
             Frame::read_async(&mut &*buffer).await,
             Err(IoReadError::Parse(ParseError::PayloadTooBig)),
         ));
+    }
+
+    /// Each kind of frame held whole, with the largest payload it may have.
+    fn kinds_and_limits() -> [(FrameKind, usize); 4] {
+        [
+            (FrameKind::Headers, MAX_FIELD_SECTION_SIZE),
+            (FrameKind::Data, 4096),
+            (FrameKind::Settings, 4096),
+            (FrameKind::Exercise(VarInt::from_u32(0x21)), 4096),
+        ]
+    }
+
+    #[test]
+    fn payload_limit_by_kind() {
+        for (kind, limit) in kinds_and_limits() {
+            assert_eq!(kind.max_parse_payload(), limit, "{kind:?}");
+
+            let buffer = Frame::serialize_any(kind.id(), &vec![0; limit]);
+            let frame = Frame::read(&mut buffer.as_slice()).unwrap().unwrap();
+            assert_eq!(frame.payload().len(), limit, "{kind:?}");
+
+            let buffer = Frame::serialize_any(kind.id(), &vec![0; limit + 1]);
+            assert!(
+                matches!(
+                    Frame::read(&mut buffer.as_slice()),
+                    Err(ParseError::PayloadTooBig)
+                ),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn payload_limit_by_kind_async() {
+        // Reserved frames are skipped rather than held, so they have no limit here.
+        for (kind, limit) in &kinds_and_limits()[..3] {
+            let buffer = Frame::serialize_any(kind.id(), &vec![0; *limit]);
+            let frame = Frame::read_async(&mut buffer.as_slice()).await.unwrap();
+            assert_eq!(frame.payload().len(), *limit, "{kind:?}");
+
+            // Refused as soon as its length is read: none of the payload is read or held.
+            let buffer = Frame::serialize_any(kind.id(), &vec![0; limit + 1]);
+            let mut reader = buffer.as_slice();
+            let mut frame_reader = FrameReader::default();
+            assert!(
+                matches!(
+                    frame_reader.read_async(&mut reader).await,
+                    Err(IoReadError::Parse(ParseError::PayloadTooBig))
+                ),
+                "{kind:?}"
+            );
+            assert_eq!(reader.len(), limit + 1, "{kind:?}");
+
+            // Nor is room made for it: room for this one would be more than any memory.
+            let mut buffer = Vec::new();
+            buffer.put_varint(kind.id()).unwrap();
+            buffer.put_varint(VarInt::MAX).unwrap();
+            assert!(
+                matches!(
+                    frame_reader.read_async(&mut buffer.as_slice()).await,
+                    Err(IoReadError::Parse(ParseError::PayloadTooBig))
+                ),
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]

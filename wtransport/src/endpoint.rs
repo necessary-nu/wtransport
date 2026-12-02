@@ -37,7 +37,6 @@ use url::Host;
 use url::Url;
 use wtransport_proto::bytes::IoReadError;
 use wtransport_proto::error::ErrorCode;
-use wtransport_proto::frame::Frame;
 use wtransport_proto::frame::FrameKind;
 use wtransport_proto::headers::Headers;
 use wtransport_proto::headers::InvalidHeader;
@@ -138,6 +137,9 @@ pub mod endpoint_side {
 ///   and
 ///   [`max_concurrent_uni_streams`](crate::config::ServerConfigBuilder::max_concurrent_uni_streams)
 ///   let the client open, 100 of each by default.
+/// - From the start: a HEADERS frame of up to [`MAX_FIELD_SECTION_SIZE`] (16,384) bytes, which
+///   it reads whole before it parses the request, one request stream at a time; and, once the
+///   session is accepted, one more for trailers on its CONNECT stream.
 ///
 /// A transport configuration the caller supplies through the `quinn` feature sets its own
 /// limits instead, and its connections get its whole receive window from the start.
@@ -418,13 +420,12 @@ impl Endpoint<endpoint_side::Client> {
     /// URL is not an `https` URL, if its host has a character that RFC 3986 does not allow in
     /// a host, such as `{`, or if the URL alone makes the request larger than
     /// [`MAX_FIELD_SECTION_SIZE`] bytes; and
-    /// [`ConnectingError::RequestTooLarge`] if the URL and the additional headers together do,
-    /// or if, once encoded, they are larger than
-    /// [`Frame::MAX_PARSE_PAYLOAD_ALLOWED`](crate::proto::frame::Frame::MAX_PARSE_PAYLOAD_ALLOWED)
-    /// bytes, the largest HEADERS frame this crate reads. Once the server's SETTINGS have
-    /// arrived, it returns [`ConnectingError::RequestTooLarge`], and closes the connection, if
-    /// the request is larger than the `SETTINGS_MAX_FIELD_SECTION_SIZE` they carry. No request
-    /// is sent in any of these cases.
+    /// [`ConnectingError::RequestTooLarge`] if the URL and the additional headers together do.
+    /// Once the server's SETTINGS have arrived, it returns [`ConnectingError::RequestTooLarge`],
+    /// and closes the connection, if the request is larger than the
+    /// `SETTINGS_MAX_FIELD_SECTION_SIZE` they carry, or, if they carry none, if the payload of
+    /// its HEADERS frame would be larger than 4,096 bytes (see [`HeadersTooLarge::FrameLimit`]).
+    /// No request is sent in any of these cases.
     ///
     /// Interim (`1xx`) responses to the request are read and dropped, all within the handshake
     /// timeout, until the final one. A `101` response, which HTTP/3 does not support, closes
@@ -1078,9 +1079,11 @@ impl SessionRequest {
     /// [`authority`](Self::authority) and [`path`](Self::path)), or a `host` field that differs
     /// from `:authority`.
     ///
-    /// Some requests close the whole connection instead: one whose HEADERS frame is larger than
-    /// [`Frame::MAX_PARSE_PAYLOAD_ALLOWED`](crate::proto::frame::Frame::MAX_PARSE_PAYLOAD_ALLOWED)
-    /// bytes, with `H3_EXCESSIVE_LOAD`, and one whose field section QPACK cannot decode, with
+    /// Some requests close the whole connection instead: one whose HEADERS frame has a payload
+    /// larger than [`MAX_FIELD_SECTION_SIZE`] bytes, which no field section within that limit
+    /// needs (see
+    /// [`FrameKind::max_parse_payload`](crate::proto::frame::FrameKind::max_parse_payload)),
+    /// with `H3_EXCESSIVE_LOAD`, and one whose field section QPACK cannot decode, with
     /// `QPACK_DECOMPRESSION_FAILED`.
     pub fn headers(&self) -> &Headers {
         self.stream_session.request().headers()
@@ -1114,8 +1117,8 @@ impl SessionRequest {
     /// - [`MAX_FIELD_SECTION_SIZE`] bytes, as
     ///   RFC 9114 §4.2.2 counts them;
     /// - the `SETTINGS_MAX_FIELD_SECTION_SIZE` the client advertised;
-    /// - [`Frame::MAX_PARSE_PAYLOAD_ALLOWED`](crate::proto::frame::Frame::MAX_PARSE_PAYLOAD_ALLOWED)
-    ///   bytes once encoded, the largest HEADERS frame this crate reads.
+    /// - if the client advertised none, 4,096 bytes of HEADERS frame payload once encoded, the
+    ///   most that releases of this crate that advertise none read.
     ///
     /// No response is sent then: the connection is closed with `H3_INTERNAL_ERROR`, which the
     /// client sees in place of the response.
@@ -1331,8 +1334,6 @@ fn session_request(
             .map_err(|_: InvalidHeader| ConnectingError::RequestTooLarge(too_large))?;
     }
 
-    check_frame_limit(request.headers()).map_err(ConnectingError::RequestTooLarge)?;
-
     Ok(request)
 }
 
@@ -1356,8 +1357,6 @@ fn session_response(headers: &Headers) -> Result<SessionResponseProto, HeadersTo
             .map_err(|_: InvalidHeader| too_large)?;
     }
 
-    check_frame_limit(response.headers())?;
-
     Ok(response)
 }
 
@@ -1368,34 +1367,39 @@ fn section_limit(size: usize) -> HeadersTooLarge {
     }
 }
 
-/// Refuses `headers` whose HEADERS frame is larger than this crate reads, so that a peer built
-/// on it would close the connection rather than refuse the message.
-fn check_frame_limit(headers: &Headers) -> Result<(), HeadersTooLarge> {
-    let size = headers.generate_frame().payload().len();
+/// The largest HEADERS frame payload sent to a peer that advertises no
+/// `SETTINGS_MAX_FIELD_SECTION_SIZE`.
+///
+/// Releases of this crate from before it advertised one close the connection on a larger
+/// HEADERS frame, although with no limit advertised RFC 9114 §4.2.2 lets a peer send any size.
+const UNADVERTISED_FRAME_LIMIT: usize = 4096;
 
-    if size > Frame::MAX_PARSE_PAYLOAD_ALLOWED {
-        return Err(HeadersTooLarge::FrameLimit {
-            size,
-            limit: Frame::MAX_PARSE_PAYLOAD_ALLOWED,
-        });
-    }
-
-    Ok(())
-}
-
-/// Refuses `headers` larger than the `SETTINGS_MAX_FIELD_SECTION_SIZE` of the peer's
-/// `settings`, which RFC 9114 §4.2.2 says not to send.
+/// Refuses `headers` that the peer whose SETTINGS are `settings` is not to be sent: larger than
+/// the `SETTINGS_MAX_FIELD_SECTION_SIZE` they carry, which RFC 9114 §4.2.2 says not to send, or,
+/// if they carry none, in a HEADERS frame whose payload is larger than
+/// [`UNADVERTISED_FRAME_LIMIT`].
 fn check_peer_limit(headers: &Headers, settings: &Settings) -> Result<(), HeadersTooLarge> {
-    let Some(limit) = settings.max_field_section_size() else {
-        return Ok(());
-    };
-    let size = headers.field_section_size();
+    match settings.max_field_section_size() {
+        Some(limit) => {
+            let size = headers.field_section_size();
 
-    if size as u64 > limit.into_inner() {
-        return Err(HeadersTooLarge::PeerLimit {
-            size,
-            limit: limit.into_inner(),
-        });
+            if size as u64 > limit.into_inner() {
+                return Err(HeadersTooLarge::PeerLimit {
+                    size,
+                    limit: limit.into_inner(),
+                });
+            }
+        }
+        None => {
+            let size = headers.generate_frame().payload().len();
+
+            if size > UNADVERTISED_FRAME_LIMIT {
+                return Err(HeadersTooLarge::FrameLimit {
+                    size,
+                    limit: UNADVERTISED_FRAME_LIMIT,
+                });
+            }
+        }
     }
 
     Ok(())
@@ -1543,6 +1547,7 @@ mod tests {
     use tokio::task::JoinHandle;
     use wtransport_proto::bytes::BufferReader;
     use wtransport_proto::bytes::BytesWriter;
+    use wtransport_proto::frame::Frame;
     use wtransport_proto::qpack::Encoder;
     use wtransport_proto::settings::SettingsBuilder;
     use wtransport_proto::stream_header::StreamHeader;
@@ -2257,79 +2262,332 @@ mod tests {
         let status_size = SessionResponseProto::ok().headers().field_section_size();
         // As large as headers can be, which leaves no room for `:status`.
         let largest = "a".repeat(MAX_FIELD_SECTION_SIZE - "x-a".len() - 32);
-        // Well within the section limit, but QPACK does not compress `~`, so its frame is
-        // larger than this crate reads.
-        let incompressible = "~".repeat(Frame::MAX_PARSE_PAYLOAD_ALLOWED);
-        let mut response = SessionResponseProto::ok();
-        response.add("x-a", &incompressible).unwrap();
-        let frame_size = response.headers().generate_frame().payload().len();
+        let headers = Headers::try_from_iter([("x-a", largest)]).unwrap();
 
-        for (value, expected) in [
-            (
-                largest,
+        let (accepted, connected) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                async {
+                    let request = server.accept().await.unwrap().await.unwrap();
+                    request.accept_with_headers(headers).await
+                },
+                client.connect(url.as_str())
+            )
+        })
+        .await
+        .expect("the session request ends");
+
+        assert_eq!(
+            accepted.err(),
+            Some(AcceptError::ResponseTooLarge(
                 HeadersTooLarge::SectionLimit {
                     size: MAX_FIELD_SECTION_SIZE + status_size,
                     limit: MAX_FIELD_SECTION_SIZE,
-                },
-            ),
-            (
-                incompressible,
-                HeadersTooLarge::FrameLimit {
-                    size: frame_size,
-                    limit: Frame::MAX_PARSE_PAYLOAD_ALLOWED,
-                },
-            ),
-        ] {
-            let headers = Headers::try_from_iter([("x-a", value)]).unwrap();
+                }
+            ))
+        );
+        assert_closed_with_internal_error(connected);
+    }
 
-            let (accepted, connected) = tokio::time::timeout(Duration::from_secs(2), async {
-                tokio::join!(
-                    async {
-                        let request = server.accept().await.unwrap().await.unwrap();
-                        request.accept_with_headers(headers).await
-                    },
-                    client.connect(url.as_str())
-                )
+    /// `~` repeated to make a field `x-a` that brings a message whose other fields are `base`
+    /// bytes to `extra` bytes over [`MAX_FIELD_SECTION_SIZE`]. QPACK sends `~` as it is, so the
+    /// HEADERS frame is nearly as large as the field section.
+    fn padding_over_limit(base: usize, extra: usize) -> String {
+        "~".repeat(MAX_FIELD_SECTION_SIZE + extra - base - "x-a".len() - 32)
+    }
+
+    #[tokio::test]
+    async fn largest_request_and_response_pass_between_two_peers() {
+        let (server, certificate_chain) = server_with_handshake_timeout(None);
+        let client = pinning_client(&certificate_chain);
+        let url = format!("https://{}/", server.local_addr().unwrap());
+        let request_base = SessionRequestProto::new(&url)
+            .unwrap()
+            .headers()
+            .field_section_size();
+        let response_base = SessionResponseProto::ok().headers().field_section_size();
+        let request_options = |extra| {
+            ConnectOptions::builder(&url)
+                .add_header("x-a", padding_over_limit(request_base, extra))
+                .unwrap()
+        };
+
+        // One byte more is refused before anything is sent.
+        let connected =
+            tokio::time::timeout(Duration::from_secs(2), client.connect(request_options(1)))
+                .await
+                .expect("the request is refused at once");
+        assert!(
+            matches!(
+                connected,
+                Err(ConnectingError::RequestTooLarge(HeadersTooLarge::SectionLimit {
+                    size,
+                    limit: MAX_FIELD_SECTION_SIZE,
+                })) if size == MAX_FIELD_SECTION_SIZE + 1
+            ),
+            "{connected:?}"
+        );
+
+        for extra in [0, 1] {
+            let response =
+                Headers::try_from_iter([("x-a", padding_over_limit(response_base, extra))])
+                    .unwrap();
+
+            let ((request, accepted), connected) =
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    tokio::join!(
+                        async {
+                            let request = server.accept().await.unwrap().await.unwrap();
+                            let headers = request.headers().clone();
+                            (headers, request.accept_with_headers(response).await)
+                        },
+                        client.connect(request_options(0))
+                    )
+                })
+                .await
+                .expect("the session request ends");
+
+            assert_eq!(request.field_section_size(), MAX_FIELD_SECTION_SIZE);
+            assert!(request.generate_frame().payload().len() > UNADVERTISED_FRAME_LIMIT);
+
+            if extra == 0 {
+                accepted.unwrap();
+                let connection = connected.unwrap();
+                let response = connection.response_headers().unwrap();
+                assert_eq!(response.field_section_size(), MAX_FIELD_SECTION_SIZE);
+                assert!(response.generate_frame().payload().len() > UNADVERTISED_FRAME_LIMIT);
+            } else {
+                assert_eq!(
+                    accepted.err(),
+                    Some(AcceptError::ResponseTooLarge(
+                        HeadersTooLarge::SectionLimit {
+                            size: MAX_FIELD_SECTION_SIZE + 1,
+                            limit: MAX_FIELD_SECTION_SIZE,
+                        }
+                    ))
+                );
+                assert_closed_with_internal_error(connected);
+            }
+        }
+    }
+
+    /// `~` repeated to make a field `x-a` that brings the HEADERS frame of `headers` to a payload
+    /// of `payload_len` bytes.
+    fn padding_to_frame(headers: &Headers, payload_len: usize) -> String {
+        let base = headers.generate_frame().payload().len();
+
+        (payload_len.saturating_sub(base + 8)..payload_len)
+            .map(|len| "~".repeat(len))
+            .find(|value| {
+                let mut padded = headers.clone();
+                padded.insert("x-a", value).unwrap();
+                padded.generate_frame().payload().len() == payload_len
             })
-            .await
-            .expect("the session request ends");
+            .expect("a value of some length makes the frame that large")
+    }
 
-            assert_eq!(
-                accepted.err(),
-                Some(AcceptError::ResponseTooLarge(expected))
-            );
-            assert_closed_with_internal_error(connected);
+    /// Reads a HEADERS frame from `stream`, returning the length of its payload.
+    async fn read_headers_frame_len(stream: &mut quinn::RecvStream) -> usize {
+        let mut received = Vec::new();
+
+        loop {
+            if let Some(frame) = Frame::read(&mut BufferReader::new(&received)).unwrap() {
+                assert!(matches!(frame.kind(), FrameKind::Headers));
+                return frame.payload().len();
+            }
+
+            let chunk = stream.read_chunk(usize::MAX, true).await.unwrap().unwrap();
+            received.extend_from_slice(&chunk.bytes);
         }
     }
 
     #[tokio::test]
-    async fn request_too_large_for_a_frame_is_refused_before_the_server_name_is_resolved() {
-        let client = client_that_never_resolves();
-        let url = "https://localhost/";
-        // QPACK does not compress `~`, so this is larger than a frame this crate reads, though
-        // well within the section limit.
-        let value = "~".repeat(Frame::MAX_PARSE_PAYLOAD_ALLOWED);
-        let mut request = SessionRequestProto::new(url).unwrap();
-        request.insert("authorization", &value).unwrap();
-        let frame_size = request.headers().generate_frame().payload().len();
-        let options = ConnectOptions::builder(url)
-            .add_header("Authorization", &value)
-            .unwrap();
+    async fn server_that_advertises_no_limit_gets_no_request_frame_over_4096_bytes() {
+        let (server, certificate_chain) = plain_quic_server();
+        let client = pinning_client(&certificate_chain);
+        let url = format!("https://{}/", server.local_addr().unwrap());
+        let request = SessionRequestProto::new(&url).unwrap();
 
-        let connected = tokio::time::timeout(Duration::from_secs(2), client.connect(options))
+        for (payload_len, sent) in [
+            (UNADVERTISED_FRAME_LIMIT, true),
+            (UNADVERTISED_FRAME_LIMIT + 1, false),
+        ] {
+            let options = ConnectOptions::builder(&url)
+                .add_header("x-a", padding_to_frame(request.headers(), payload_len))
+                .unwrap();
+
+            let (connected, (connection, _control, received)) =
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    tokio::join!(client.connect(options), async {
+                        let connection = server.accept().await.unwrap().await.unwrap();
+                        // SETTINGS without SETTINGS_MAX_FIELD_SECTION_SIZE.
+                        let control =
+                            open_control_stream(&connection, webtransport_settings().build()).await;
+                        let received = match connection.accept_bi().await {
+                            Ok((mut response, mut request)) => {
+                                let received = read_headers_frame_len(&mut request).await;
+                                let ok = headers_frame(&[(":status", "200")]);
+                                response.write_all(&ok).await.unwrap();
+                                Some((received, response))
+                            }
+                            Err(_) => None,
+                        };
+                        (connection, control, received)
+                    })
+                })
+                .await
+                .expect("the session request ends");
+
+            if sent {
+                connected.unwrap();
+                assert_eq!(received.map(|(len, _)| len), Some(payload_len));
+            } else {
+                assert!(
+                    matches!(
+                        connected,
+                        Err(ConnectingError::RequestTooLarge(HeadersTooLarge::FrameLimit {
+                            size,
+                            limit: UNADVERTISED_FRAME_LIMIT,
+                        })) if size == payload_len
+                    ),
+                    "{connected:?}"
+                );
+                assert!(received.is_none(), "the client opened a request stream");
+                assert_closed_with(&connection, ErrorCode::NoError).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn client_that_advertises_no_limit_gets_no_response_frame_over_4096_bytes() {
+        let (server, certificate_chain) = server_with_handshake_timeout(None);
+        let response = SessionResponseProto::ok();
+
+        for (payload_len, sent) in [
+            (UNADVERTISED_FRAME_LIMIT, true),
+            (UNADVERTISED_FRAME_LIMIT + 1, false),
+        ] {
+            let headers = Headers::try_from_iter([(
+                "x-a",
+                padding_to_frame(response.headers(), payload_len),
+            )])
+            .unwrap();
+            let mut handshake =
+                PlainHandshake::start(&server, &certificate_chain, keep_alive()).await;
+            // SETTINGS without SETTINGS_MAX_FIELD_SECTION_SIZE.
+            let _control = open_client_control_stream(&handshake.connection).await;
+            let (_request, mut response_stream) =
+                send_session_request(&handshake.connection, "https://localhost/").await;
+            let request = handshake.server_result().await.0.unwrap();
+
+            let (accepted, received) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(request.accept_with_headers(headers), async {
+                    if sent {
+                        Some(read_headers_frame_len(&mut response_stream).await)
+                    } else {
+                        None
+                    }
+                })
+            })
             .await
-            .expect("the request is refused at once");
+            .expect("accept ends");
+
+            if sent {
+                accepted.unwrap();
+                assert_eq!(received, Some(payload_len));
+            } else {
+                assert_eq!(
+                    accepted.err(),
+                    Some(AcceptError::ResponseTooLarge(HeadersTooLarge::FrameLimit {
+                        size: payload_len,
+                        limit: UNADVERTISED_FRAME_LIMIT,
+                    }))
+                );
+                let reason =
+                    tokio::time::timeout(Duration::from_secs(1), handshake.connection.closed())
+                        .await
+                        .expect("the server closes the connection");
+                assert_eq!(
+                    reason,
+                    quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+                        error_code: H3_INTERNAL_ERROR,
+                        reason: Default::default(),
+                    })
+                );
+            }
+        }
+    }
+
+    fn frame_of_len(kind_id: u32, payload_len: usize) -> Vec<u8> {
+        let mut frame = Vec::new();
+        frame.put_varint(VarInt::from_u32(kind_id)).unwrap();
+        frame
+            .put_varint(VarInt::try_from(payload_len as u64).unwrap())
+            .unwrap();
+        frame.resize(frame.len() + payload_len, 0);
+        frame
+    }
+
+    #[tokio::test]
+    async fn frame_over_its_limit_closes_the_connection_with_excessive_load() {
+        const HEADERS: u32 = 0x01;
+        const SETTINGS: u32 = 0x04;
+
+        // A request one byte over the limit of a HEADERS frame, then SETTINGS one byte over
+        // theirs.
+        let (server, certificate_chain) = server_with_handshake_timeout(None);
+        for settings_over_limit in [false, true] {
+            let mut handshake =
+                PlainHandshake::start(&server, &certificate_chain, keep_alive()).await;
+            // Kept open: the end of a control stream would close the connection too.
+            let _streams = if settings_over_limit {
+                let mut control = Vec::new();
+                StreamHeader::new_control().write(&mut control).unwrap();
+                control.extend(frame_of_len(SETTINGS, Frame::MAX_PARSE_PAYLOAD_ALLOWED + 1));
+                let mut stream = handshake.connection.open_uni().await.unwrap();
+                let _ = stream.write_all(&control).await;
+                (stream, None)
+            } else {
+                let control = open_client_control_stream(&handshake.connection).await;
+                let (mut request, response) = handshake.connection.open_bi().await.unwrap();
+                let _ = request
+                    .write_all(&frame_of_len(HEADERS, MAX_FIELD_SECTION_SIZE + 1))
+                    .await;
+                (control, Some((request, response)))
+            };
+
+            assert_closed_with(&handshake.connection, ErrorCode::ExcessiveLoad).await;
+            let (result, _) = handshake.server_result().await;
+            assert_eq!(
+                result.err(),
+                Some(ConnectionError::local_h3_error(ErrorCode::ExcessiveLoad))
+            );
+        }
+
+        // A response one byte over the limit of a HEADERS frame.
+        let (server, certificate_chain) = plain_quic_server();
+        let client = pinning_client(&certificate_chain);
+        let url = format!("https://{}/", server.local_addr().unwrap());
+        let (connected, (connection, _control, _response)) =
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(client.connect(url), async {
+                    let (connection, control, mut response) = accept_request_stream(&server).await;
+                    let answer = frame_of_len(HEADERS, MAX_FIELD_SECTION_SIZE + 1);
+                    let _ = response.write_all(&answer).await;
+                    (connection, control, response)
+                })
+            })
+            .await
+            .expect("the session request ends");
 
         assert!(
             matches!(
-                connected,
-                Err(ConnectingError::RequestTooLarge(HeadersTooLarge::FrameLimit {
-                    size,
-                    limit: Frame::MAX_PARSE_PAYLOAD_ALLOWED,
-                })) if size == frame_size
+                &connected,
+                Err(ConnectingError::ConnectionError(error))
+                    if *error == ConnectionError::local_h3_error(ErrorCode::ExcessiveLoad)
             ),
             "{connected:?}"
         );
+        assert_closed_with(&connection, ErrorCode::ExcessiveLoad).await;
     }
 
     /// Opens a control stream on `connection` and sends `settings` on it.

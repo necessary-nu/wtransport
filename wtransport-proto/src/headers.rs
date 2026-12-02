@@ -37,8 +37,10 @@ const PSEUDO_HEADERS: &[&str] = &[
 ///
 /// The rules are those that [`Headers::with_frame`] applies on receipt, so that whatever these
 /// types hold, a peer that validates field sections, this crate among them, accepts, as long
-/// as the frame that carries it is not larger than the peer reads: this crate reads a HEADERS
-/// frame of at most [`Frame::MAX_PARSE_PAYLOAD_ALLOWED`] bytes from a stream.
+/// as the frame that carries it is not larger than the peer reads. This crate reads a HEADERS
+/// frame as large as any that [`Headers::generate_frame`] makes of fields within
+/// [`MAX_FIELD_SECTION_SIZE`] (see [`FrameKind::max_parse_payload`]); releases of it that
+/// advertise no `SETTINGS_MAX_FIELD_SECTION_SIZE` read one of at most 4,096 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidHeader {
     /// The name, once lower-cased, is empty or is not a token (RFC 9110 §5.6.2).
@@ -314,10 +316,13 @@ impl Headers {
     /// fields first, as RFC 9114 §4.3 requires.
     ///
     /// The frame is not checked against the `SETTINGS_MAX_FIELD_SECTION_SIZE` of the peer;
-    /// compare [`field_section_size`](Self::field_section_size) with it before sending. Nor is
-    /// its size checked: a peer built on this crate reads a HEADERS frame whose payload is at
-    /// most [`Frame::MAX_PARSE_PAYLOAD_ALLOWED`] bytes, and closes the connection for a larger
-    /// one, which headers within [`MAX_FIELD_SECTION_SIZE`] can make.
+    /// compare [`field_section_size`](Self::field_section_size) with it before sending. The
+    /// payload is never larger than [`MAX_FIELD_SECTION_SIZE`] bytes, which headers can be at
+    /// most, so a peer built on this crate reads it whole (see
+    /// [`FrameKind::max_parse_payload`]). A peer that advertises no
+    /// `SETTINGS_MAX_FIELD_SECTION_SIZE` may read less: releases of this crate that advertise
+    /// none close the connection on a HEADERS frame whose payload is larger than 4,096 bytes,
+    /// which headers well within the limit can make.
     pub fn generate_frame(&self) -> Frame<'static> {
         let headers = self.sorted_headers();
         let payload = Encoder::encode(headers);
@@ -1055,12 +1060,12 @@ mod tests {
         );
     }
 
-    /// A HEADERS frame of 4096 bytes, the most a stream accepts, that repeats a one-byte
-    /// reference to a 69-byte static field: joined, its value would be over 180 KB.
+    /// A HEADERS frame as large as a stream reads, that repeats a one-byte reference to a
+    /// 69-byte static field: joined, its value would be over 700 KB.
     #[test]
     fn amplified_section_is_refused() {
         let mut payload = Encoder::encode(CONNECT).into_vec();
-        payload.resize(4096, 0xC0 | 58);
+        payload.resize(FrameKind::Headers.max_parse_payload(), 0xC0 | 58);
         let frame = Frame::new_headers(Cow::Owned(payload));
 
         assert!(matches!(
@@ -1095,6 +1100,39 @@ mod tests {
         ] {
             assert!(matches!(parse(&field_lines), Err(ErrorCode::Message)));
             assert_eq!(refusal(&field_lines), Some(ReceiveError::SectionTooLarge));
+        }
+    }
+
+    /// Headers as large as they can be make a frame that a stream reads whole, however little
+    /// QPACK compresses them.
+    #[test]
+    fn frame_of_the_largest_headers_is_read_whole() {
+        let one_line = |value: &str| {
+            let count = (MAX_FIELD_SECTION_SIZE - "x-a".len() - 32) / value.len();
+            Headers::try_from_iter([("x-a", value.repeat(count))]).unwrap()
+        };
+        // Names of four characters and empty values: as many field lines as fit.
+        let many_lines = Headers::try_from_iter(
+            (0..MAX_FIELD_SECTION_SIZE / 36).map(|index| (format!("x{index:03x}"), "")),
+        )
+        .unwrap();
+
+        // `~` and non-ASCII characters are longer Huffman-coded, so they are sent as they are.
+        for headers in [one_line("~"), one_line("\u{e9}"), one_line("a"), many_lines] {
+            let size = headers.field_section_size();
+            assert!(size > MAX_FIELD_SECTION_SIZE - 35, "{size}");
+
+            let frame = headers.generate_frame();
+            assert!(
+                frame.payload().len() <= FrameKind::Headers.max_parse_payload(),
+                "{} bytes for a section of {size}",
+                frame.payload().len()
+            );
+
+            let mut buffer = Vec::new();
+            frame.write(&mut buffer).unwrap();
+            let read = Frame::read(&mut buffer.as_slice()).unwrap().unwrap();
+            assert_eq!(Headers::with_frame(&read).unwrap(), headers);
         }
     }
 

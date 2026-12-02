@@ -1446,6 +1446,82 @@ mod tests {
         assert!(reader.is_empty());
     }
 
+    const HEADERS: VarInt = VarInt::from_u32(0x01);
+    const SETTINGS: VarInt = VarInt::from_u32(0x04);
+
+    #[tokio::test]
+    async fn request_headers_up_to_the_field_section_limit_are_read() {
+        let limit = crate::headers::MAX_FIELD_SECTION_SIZE;
+        let at_limit = Frame::serialize_any(HEADERS, &vec![0; limit]);
+        let over_limit = Frame::serialize_any(HEADERS, &vec![0; limit + 1]);
+
+        let frame = Stream::accept_bi()
+            .upgrade()
+            .read_frame_async(&mut at_limit.as_slice())
+            .await
+            .unwrap();
+        assert!(matches!(frame.kind(), FrameKind::Headers));
+        assert_eq!(frame.payload().len(), limit);
+        let frame = Stream::accept_bi()
+            .upgrade()
+            .read_frame_from_buffer(&mut BufferReader::new(&at_limit))
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.payload().len(), limit);
+        let frame = Stream::open_bi()
+            .upgrade()
+            .read_frame_async(&mut at_limit.as_slice())
+            .await
+            .unwrap();
+        assert_eq!(frame.payload().len(), limit);
+
+        assert!(matches!(
+            Stream::accept_bi()
+                .upgrade()
+                .read_frame_async(&mut over_limit.as_slice())
+                .await,
+            Err(IoReadError::H3(ErrorCode::ExcessiveLoad))
+        ));
+        assert!(matches!(
+            Stream::accept_bi()
+                .upgrade()
+                .read_frame_from_buffer(&mut BufferReader::new(&over_limit)),
+            Err(ErrorCode::ExcessiveLoad)
+        ));
+        assert!(matches!(
+            Stream::open_bi()
+                .upgrade()
+                .read_frame_async(&mut over_limit.as_slice())
+                .await,
+            Err(IoReadError::H3(ErrorCode::ExcessiveLoad))
+        ));
+    }
+
+    #[tokio::test]
+    async fn control_stream_settings_keep_their_limit() {
+        let mut control = Vec::new();
+        StreamHeader::new_control().write(&mut control).unwrap();
+
+        for (len, accepted) in [(Frame::MAX_PARSE_PAYLOAD_ALLOWED, true), (4097, false)] {
+            let stream = [
+                control.clone(),
+                Frame::serialize_any(SETTINGS, &vec![0; len]),
+            ]
+            .concat();
+            let mut reader = stream.as_slice();
+            let mut stream = Stream::accept_uni()
+                .upgrade_async(&mut reader)
+                .await
+                .unwrap();
+
+            match stream.read_frame_async(&mut reader).await {
+                Ok(frame) if accepted => assert_eq!(frame.payload().len(), len),
+                Err(IoReadError::H3(ErrorCode::ExcessiveLoad)) if !accepted => {}
+                other => panic!("{len} bytes: {:?}", other.map(|frame| frame.kind())),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn uni_remote_header_ended_early_async() {
         let header =
@@ -1539,6 +1615,37 @@ mod tests {
             assert!(matches!(
                 session.read_capsule_async(&mut reader).await,
                 Err(IoReadError::IO(bytes::IoReadError::ImmediateFin))
+            ));
+        }
+
+        #[tokio::test]
+        async fn trailers_up_to_the_field_section_limit_are_skipped() {
+            let limit = crate::headers::MAX_FIELD_SECTION_SIZE;
+            let close = close_capsule(42, "ledger locked");
+            let with_trailers = |len: usize| {
+                [
+                    data(&close[..5]),
+                    frame(HEADERS, &vec![0; len]),
+                    data(&close[5..]),
+                ]
+                .concat()
+            };
+
+            let stream = with_trailers(limit);
+            assert_close(
+                session_stream()
+                    .read_capsule_async(&mut stream.as_slice())
+                    .await,
+                42,
+                "ledger locked",
+            );
+
+            let stream = with_trailers(limit + 1);
+            assert!(matches!(
+                session_stream()
+                    .read_capsule_async(&mut stream.as_slice())
+                    .await,
+                Err(IoReadError::H3(ErrorCode::ExcessiveLoad))
             ));
         }
 

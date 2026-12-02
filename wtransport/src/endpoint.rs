@@ -2058,6 +2058,76 @@ mod tests {
         assert!(ended.1.is_none());
     }
 
+    /// The handshake timeout the session request `handshake` yields keeps for its answer, with
+    /// a client that sends its SETTINGS and session request at once.
+    #[cfg(feature = "quinn")]
+    async fn handshake_timeout_kept(
+        handshake: impl FnOnce(quinn::Incoming) -> IncomingSessionFuture,
+    ) -> Option<Duration> {
+        let (server, certificate_chain) = plain_quic_server();
+        let client = plain_quic_client(&certificate_chain, keep_alive());
+        let connecting = client
+            .connect(server.local_addr().unwrap(), "localhost")
+            .unwrap();
+
+        let server_side = tokio::spawn(handshake(server.accept().await.unwrap()));
+        let connection = connecting.await.unwrap();
+        let _control = open_client_control_stream(&connection).await;
+        let _request = send_session_request(&connection, "https://localhost/").await;
+
+        let request = tokio::time::timeout(HANG_GUARD, server_side)
+            .await
+            .expect("the server's handshake ends")
+            .unwrap()
+            .unwrap();
+        request.handshake_timeout
+    }
+
+    /// What the constructors are given is what the request keeps, `None` included: a wait for
+    /// a silent client could not tell `None` from the 10 second default.
+    #[cfg(feature = "quinn")]
+    #[tokio::test]
+    async fn quic_constructors_keep_the_handshake_timeout_given() {
+        for given in [None, Some(DEADLINE)] {
+            let kept = handshake_timeout_kept(|incoming| {
+                IncomingSessionFuture::with_quic_incoming_and_timeout(incoming, given)
+            })
+            .await;
+            assert_eq!(kept, given);
+
+            let kept = handshake_timeout_kept(|incoming| {
+                IncomingSessionFuture::with_quic_connecting_and_timeout(
+                    incoming.accept().unwrap(),
+                    given,
+                )
+            })
+            .await;
+            assert_eq!(kept, given);
+        }
+
+        let kept = handshake_timeout_kept(IncomingSessionFuture::with_quic_incoming).await;
+        assert_eq!(kept, Some(DEFAULT_HANDSHAKE_TIMEOUT));
+        let kept = handshake_timeout_kept(|incoming| {
+            IncomingSessionFuture::with_quic_connecting(incoming.accept().unwrap())
+        })
+        .await;
+        assert_eq!(kept, Some(DEFAULT_HANDSHAKE_TIMEOUT));
+    }
+
+    #[tokio::test]
+    async fn endpoint_keeps_the_handshake_timeout_configured() {
+        for configured in [None, Some(DEADLINE)] {
+            let (server, certificate_chain) = server_with_handshake_timeout(configured);
+            let mut handshake =
+                PlainHandshake::start(&server, &certificate_chain, keep_alive()).await;
+            let _control = open_client_control_stream(&handshake.connection).await;
+            let _request = send_session_request(&handshake.connection, "https://localhost/").await;
+
+            let request = handshake.server_result().await.0.unwrap();
+            assert_eq!(request.handshake_timeout, configured);
+        }
+    }
+
     #[tokio::test]
     async fn reloaded_handshake_timeout_applies_to_later_accepts() {
         let identity = Identity::self_signed(["localhost"]).unwrap();

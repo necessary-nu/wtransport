@@ -731,6 +731,12 @@ impl ConnectRequestBuilder {
     /// and kept in [`ConnectOptions::additional_headers`], as `authorization`. Adding a name
     /// again, in any case, replaces the value added before.
     ///
+    /// A server on an older release of this crate looks a header up by exact name, so one that
+    /// looks for `Authorization` does not find it, and nothing fails here or at
+    /// [`connect`](Endpoint::connect). Change such a server to look up the lower-case name, or
+    /// upgrade it, before its clients move to this release (see
+    /// [`accept_upper_case_header_names`](crate::config::ClientConfigBuilder::accept_upper_case_header_names)).
+    ///
     /// # Errors
     ///
     /// Returns the error, and drops the builder, if the header is refused:

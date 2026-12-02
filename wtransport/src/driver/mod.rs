@@ -1191,6 +1191,35 @@ mod tests {
         .unwrap();
     }
 
+    /// A peer that withholds the credit for the server's control stream keeps the worker
+    /// sending SETTINGS, and its datagrams are taken out of quinn all the same.
+    #[tokio::test]
+    async fn datagrams_are_read_while_settings_wait_for_stream_credit() {
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_concurrent_uni_streams(0u32.into());
+        let (quic_connection, client_connection) = quic_connection_pair(transport).await;
+        let driver = Driver::init(quic_connection.clone(), ReceiveOptions::default());
+        // As once a session is set, so that what the worker takes out of quinn can be seen.
+        driver.datagrams.set_session(session_id(0));
+
+        for sequence in 0..50u64 {
+            client_connection
+                .send_datagram(Datagram::encode(session_id(0), &sequence.to_be_bytes()))
+                .unwrap();
+        }
+        for sequence in 0..50u64 {
+            let datagram = tokio::time::timeout(Duration::from_secs(2), driver.receive_datagram())
+                .await
+                .expect("the worker takes the datagram out of quinn")
+                .unwrap();
+            assert_eq!(*datagram, sequence.to_be_bytes());
+        }
+
+        // Without the credit, the worker cannot have opened its control stream.
+        assert_eq!(quic_connection.stats().frame_tx.stream, 0);
+        assert_eq!(quic_connection.close_reason(), None);
+    }
+
     #[tokio::test]
     async fn datagrams_before_the_session_request_are_dropped() {
         let (quic_connection, client_connection) =

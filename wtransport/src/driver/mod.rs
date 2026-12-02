@@ -1220,6 +1220,50 @@ mod tests {
         assert_eq!(client_connection.close_reason(), None);
     }
 
+    /// A request that the header and session request checks refuse is refused on its own
+    /// stream, and the connection goes on to take a well-formed request.
+    #[tokio::test]
+    async fn requests_the_header_checks_refuse_stop_only_their_stream() {
+        let (quic_connection, client_connection) =
+            quic_connection_pair(quinn::TransportConfig::default()).await;
+        let driver = Driver::init(quic_connection.clone());
+        let _control = open_client_control_stream(&client_connection).await;
+
+        fn encoded(field_lines: &[(&str, &str)]) -> Vec<u8> {
+            Encoder::encode(field_lines.iter().copied()).into_vec()
+        }
+        fn connect_with(name: &str, value: &'static str) -> [(&'static str, &'static str); 5] {
+            CONNECT.map(|(n, v)| if n == name { (n, value) } else { (n, v) })
+        }
+
+        // A value in Latin-1, as obs-text allows but UTF-8 does not.
+        let not_utf8 = [encoded(&CONNECT), vec![0x23, b'x', b'-', b'a', 0x01, 0xE9]].concat();
+        // A static field line repeated to the largest HEADERS frame read, about 186 KB once
+        // joined.
+        let mut amplified = encoded(&CONNECT);
+        amplified.resize(4096, 0xC0 | 58);
+
+        for payload in [
+            not_utf8,
+            amplified,
+            encoded(&connect_with(":authority", "user@localhost")),
+            encoded(&connect_with(":path", "/a\\b")),
+            encoded(&[CONNECT.as_slice(), &[("host", "elsewhere")]].concat()),
+        ] {
+            let (send, recv) = send_headers_payload(&client_connection, payload).await;
+            assert_refused(send, recv, ErrorCode::Message).await;
+            assert_eq!(client_connection.close_reason(), None);
+        }
+
+        let (_request, _response) = send_headers(&client_connection, &CONNECT).await;
+        let session = tokio::time::timeout(Duration::from_secs(2), driver.accept_session())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.request().path(), "/session");
+        assert_eq!(quic_connection.close_reason(), None);
+    }
+
     /// A unidirectional stream that ends inside its header is ignored, as one reset there
     /// is (RFC 9114 §6.2), rather than taken for a connection error.
     #[tokio::test]

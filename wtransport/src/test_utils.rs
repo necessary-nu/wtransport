@@ -50,8 +50,9 @@ pub(crate) fn plain_quic_client(
 ///
 /// The server's side is accepted straight from the endpoint's quinn configuration, the one it
 /// gives a connection until its session is accepted, and not through [`IncomingSession`],
-/// which alone raises the window: it stays at the pre-session receive window of 65,536 bytes
-/// for as long as it lasts, a session accepted on it included. Only the client's side has
+/// which alone raises the window: it stays at the pre-session receive window of 65,536 bytes,
+/// and lets the client have at most 8 unidirectional and 3 bidirectional streams open, for as
+/// long as it lasts, a session accepted on it included. Only the client's side has
 /// `transport_config`.
 ///
 /// [`IncomingSession`]: crate::endpoint::IncomingSession

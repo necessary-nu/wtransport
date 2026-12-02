@@ -1,6 +1,7 @@
 use crate::config::ClientConfig;
 use crate::config::DnsResolver;
 use crate::config::ServerConfig;
+use crate::config::SessionLimits;
 #[cfg(feature = "quinn")]
 use crate::config::DEFAULT_HANDSHAKE_TIMEOUT;
 use crate::connection::Connection;
@@ -310,19 +311,19 @@ struct Accepting {
     /// The QUIC configuration of the connection until the application accepts its session.
     quic_config: Arc<quinn::ServerConfig>,
     handshake_timeout: Option<Duration>,
-    /// The receive window to raise the connection to once the application accepts its
-    /// session, if `quic_config` grants less.
-    session_receive_window: Option<VarInt>,
+    /// The limits to raise the connection to once the application accepts its session, if
+    /// `quic_config` grants less.
+    session_limits: Option<SessionLimits>,
     receive_options: ReceiveOptions,
 }
 
 impl Accepting {
     fn new(server_config: &ServerConfig) -> Self {
-        let (quic_config, session_receive_window) = server_config.pre_session_quic_config();
+        let (quic_config, session_limits) = server_config.pre_session_quic_config();
         Self {
             quic_config: Arc::new(quic_config),
             handshake_timeout: server_config.handshake_timeout,
-            session_receive_window,
+            session_limits,
             receive_options: receive_options(server_config.accept_upper_case_header_names),
         }
     }
@@ -832,7 +833,7 @@ impl IntoFuture for IncomingSession {
         IncomingSessionFuture::handshake(
             connecting,
             accepting.handshake_timeout,
-            accepting.session_receive_window,
+            accepting.session_limits,
             accepting.receive_options,
         )
     }
@@ -947,13 +948,13 @@ impl IncomingSessionFuture {
     /// Completes the QUIC handshake of `connecting`, then waits for the client's SETTINGS and
     /// session request, all within `handshake_timeout` of the future's first poll.
     ///
-    /// Accepting the session raises the connection's receive window to
-    /// `session_receive_window`, if there is one. The request headers are read with
+    /// Accepting the session raises the connection's receive window and stream limits to
+    /// `session_limits`, if there are any. The request headers are read with
     /// `receive_options`.
     fn handshake<C>(
         connecting: C,
         handshake_timeout: Option<Duration>,
-        session_receive_window: Option<VarInt>,
+        session_limits: Option<SessionLimits>,
         receive_options: ReceiveOptions,
     ) -> Self
     where
@@ -968,7 +969,7 @@ impl IncomingSessionFuture {
             let accepting = Self::accept(
                 connecting,
                 handshake_timeout,
-                session_receive_window,
+                session_limits,
                 receive_options,
                 &mut progress,
             );
@@ -986,7 +987,7 @@ impl IncomingSessionFuture {
     async fn accept<C>(
         connecting: C,
         handshake_timeout: Option<Duration>,
-        session_receive_window: Option<VarInt>,
+        session_limits: Option<SessionLimits>,
         receive_options: ReceiveOptions,
         progress: &mut HandshakeProgress,
     ) -> Result<SessionRequest, ConnectionError>
@@ -1020,7 +1021,7 @@ impl IncomingSessionFuture {
             stream_session,
             client_settings: settings,
             handshake_timeout,
-            session_receive_window,
+            session_limits,
         })
     }
 }
@@ -1048,7 +1049,7 @@ pub struct SessionRequest {
     stream_session: StreamSession,
     client_settings: Settings,
     handshake_timeout: Option<Duration>,
-    session_receive_window: Option<VarInt>,
+    session_limits: Option<SessionLimits>,
 }
 
 impl SessionRequest {
@@ -1168,8 +1169,8 @@ impl SessionRequest {
     ///
     /// On a request from an [`Endpoint`], this raises the connection's receive window from
     /// the part granted until now to the whole
-    /// [`receive_window`](crate::config::ServerConfigBuilder::receive_window), so the client
-    /// may send on its streams at full speed.
+    /// [`receive_window`](crate::config::ServerConfigBuilder::receive_window), and its stream
+    /// limits to the configured ones, so the client may send on its streams at full speed.
     ///
     /// # Errors
     ///
@@ -1229,8 +1230,8 @@ impl SessionRequest {
             }
         };
 
-        if let Some(receive_window) = self.session_receive_window {
-            quic_connection.set_receive_window(varint_w2q(receive_window));
+        if let Some(session_limits) = self.session_limits {
+            session_limits.raise(&quic_connection);
         }
 
         match within(self.handshake_timeout, self.respond_ok(response)).await {

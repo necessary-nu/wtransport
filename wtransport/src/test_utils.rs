@@ -10,6 +10,7 @@ use rustls::RootCertStore;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use wtransport_proto::session::SessionRequest;
 use wtransport_proto::settings::Settings;
 use wtransport_proto::stream_header::StreamHeader;
 
@@ -86,6 +87,25 @@ pub(crate) async fn open_client_control_stream(
     let mut control = connection.open_uni().await.unwrap();
     control.write_all(&buffer).await.unwrap();
     control
+}
+
+/// Sends a WebTransport session request for `url` on a new bidirectional stream of
+/// `connection`, returning the stream.
+pub(crate) async fn send_session_request(
+    connection: &quinn::Connection,
+    url: &str,
+) -> (quinn::SendStream, quinn::RecvStream) {
+    let mut buffer = Vec::new();
+    SessionRequest::new(url)
+        .unwrap()
+        .headers()
+        .generate_frame()
+        .write(&mut buffer)
+        .unwrap();
+
+    let (mut request, response) = connection.open_bi().await.unwrap();
+    request.write_all(&buffer).await.unwrap();
+    (request, response)
 }
 
 /// Establishes a WebTransport session between a server [`Endpoint`] and a client

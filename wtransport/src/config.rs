@@ -721,7 +721,8 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
         self
     }
 
-    /// Maximum time a client has to request its WebTransport session.
+    /// Maximum time a client has to request its WebTransport session, and that each answer to
+    /// the request may take.
     ///
     /// The deadline starts when an [`IncomingSession`](crate::endpoint::IncomingSession) is
     /// awaited and ends when it yields the [`SessionRequest`](crate::endpoint::SessionRequest):
@@ -731,6 +732,10 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// future resolves to [`ConnectionError::TimedOut`](crate::error::ConnectionError::TimedOut).
     /// The [`max_idle_timeout`](Self::max_idle_timeout) does not bound this phase: any packet from
     /// the client, a keep-alive included, restarts it.
+    ///
+    /// Each of the [`SessionRequest`](crate::endpoint::SessionRequest) methods that answer the
+    /// request then gets the same time again, counted from its call, to deliver the answer, which
+    /// a client could otherwise hold up by withholding flow control credit or acknowledgements.
     ///
     /// The default is 10 seconds. `None` removes the deadline: a client can then hold a
     /// connection, and the task awaiting it, for as long as it keeps the connection alive.

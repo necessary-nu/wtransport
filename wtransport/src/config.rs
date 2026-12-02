@@ -299,9 +299,13 @@ impl ServerConfig {
 
     /// Sets the handshake timeout, `None` removing it.
     ///
-    /// See [`ServerConfigBuilder::handshake_timeout`]. A configuration from
-    /// [`build_with_quic_config`](ServerConfigBuilder::build_with_quic_config) starts with the
-    /// default of 10 seconds.
+    /// See [`ServerConfigBuilder::handshake_timeout`].
+    #[cfg_attr(
+        feature = "quinn",
+        doc = " A configuration from \
+            [`build_with_quic_config`](ServerConfigBuilder::build_with_quic_config) starts with \
+            the default of 10 seconds."
+    )]
     pub fn set_handshake_timeout(&mut self, timeout: Option<Duration>) {
         self.handshake_timeout = timeout;
     }
@@ -967,9 +971,13 @@ impl ClientConfig {
 
     /// Sets the handshake timeout, `None` removing it.
     ///
-    /// See [`ClientConfigBuilder::handshake_timeout`]. A configuration from
-    /// [`build_with_quic_config`](ClientConfigBuilder::build_with_quic_config) starts with the
-    /// default of 10 seconds.
+    /// See [`ClientConfigBuilder::handshake_timeout`].
+    #[cfg_attr(
+        feature = "quinn",
+        doc = " A configuration from \
+            [`build_with_quic_config`](ClientConfigBuilder::build_with_quic_config) starts with \
+            the default of 10 seconds."
+    )]
     pub fn set_handshake_timeout(&mut self, timeout: Option<Duration>) {
         self.handshake_timeout = timeout;
     }

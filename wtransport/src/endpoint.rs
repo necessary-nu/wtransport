@@ -1246,6 +1246,13 @@ impl SessionRequest {
     /// [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout), counted
     /// from the first poll of the returned future.
     ///
+    /// Returns [`AcceptError::ConnectionError`] with [`ConnectionError::SessionReset`], which
+    /// carries the client's code, and closes the connection with `H3_NO_ERROR`, if the client
+    /// has cancelled its request: it stopped the stream the response goes on before the
+    /// response was written. [`forbidden`](Self::forbidden), [`not_found`](Self::not_found)
+    /// and [`too_many_requests`](Self::too_many_requests) close the connection the same way
+    /// then.
+    ///
     /// Returns [`AcceptError::ResponseTooLarge`], as
     /// [`accept_with_headers`](Self::accept_with_headers) does, if the client advertised a
     /// `SETTINGS_MAX_FIELD_SECTION_SIZE` too small even for `:status` alone.
@@ -1362,13 +1369,16 @@ impl SessionRequest {
             Err(ProtoWriteError::NotConnected) => {
                 Err(self.driver.connection_error(DriverError::NotConnected))
             }
+            // The client cancelled its request (RFC 9114 §4.1.1), which ends the session it
+            // asked for: a request stream is not a critical stream.
             Err(ProtoWriteError::Stopped) => {
-                self.quic_connection
-                    .close(varint_w2q(ErrorCode::ClosedCriticalStream.to_code()), b"");
+                close_with(&self.quic_connection, ErrorCode::NoError);
+                let code = self
+                    .stream_session
+                    .refusal_code()
+                    .unwrap_or(H3_REQUEST_CANCELLED);
 
-                Err(ConnectionError::local_h3_error(
-                    ErrorCode::ClosedCriticalStream,
-                ))
+                Err(ConnectionError::SessionReset(code))
             }
         }
     }
@@ -1476,6 +1486,10 @@ fn section_limit(size: usize) -> HeadersTooLarge {
         limit: MAX_FIELD_SECTION_SIZE,
     }
 }
+
+/// `H3_REQUEST_CANCELLED`, the code RFC 9114 §4.1.1 has a client cancel a request with: the one
+/// reported for a client's stop whose own code cannot be read.
+const H3_REQUEST_CANCELLED: VarInt = VarInt::from_u32(0x010c);
 
 /// The largest HEADERS frame payload sent to a peer that advertises no
 /// `SETTINGS_MAX_FIELD_SECTION_SIZE`.
@@ -3953,6 +3967,45 @@ mod tests {
             quic_connection.close_reason(),
             Some(quinn::ConnectionError::LocallyClosed)
         );
+    }
+
+    #[tokio::test]
+    async fn request_the_client_cancels_ends_as_a_session_reset() {
+        let cancelled = VarInt::from_u32(0x010c);
+        let (server, certificate_chain) = server_with_handshake_timeout(None);
+
+        for reject in [false, true] {
+            let mut handshake =
+                PlainHandshake::start(&server, &certificate_chain, keep_alive()).await;
+            let _control = open_client_control_stream(&handshake.connection).await;
+            let (_request, mut response) =
+                send_session_request(&handshake.connection, "https://localhost/").await;
+            let request = handshake.server_result().await.0.unwrap();
+
+            response.stop(varint_w2q(cancelled)).unwrap();
+            let stopped =
+                tokio::time::timeout(Duration::from_secs(10), request.stream_session.stopped())
+                    .await
+                    .expect("the stop reaches the server");
+            assert_eq!(stopped, Some(cancelled));
+
+            if reject {
+                tokio::time::timeout(Duration::from_secs(10), request.forbidden())
+                    .await
+                    .expect("the rejection ends");
+            } else {
+                let accepted = tokio::time::timeout(Duration::from_secs(10), request.accept())
+                    .await
+                    .expect("accept ends");
+                assert_eq!(
+                    accepted.err(),
+                    Some(AcceptError::ConnectionError(ConnectionError::SessionReset(
+                        cancelled
+                    )))
+                );
+            }
+            assert_closed_with(&handshake.connection, ErrorCode::NoError).await;
+        }
     }
 
     #[tokio::test]

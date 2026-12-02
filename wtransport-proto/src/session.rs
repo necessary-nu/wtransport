@@ -287,7 +287,8 @@ impl SessionRequest {
     /// The request is left as it was, and [`InvalidHeader::PseudoHeader`] if the key starts
     /// with `:` (the pseudo-header fields are set from the URL), or another [`InvalidHeader`]
     /// if the key is not a token, the value contains a control character other than
-    /// horizontal tab, or the request would be larger than [`MAX_FIELD_SECTION_SIZE`].
+    /// horizontal tab, the field is connection-specific (RFC 9114 §4.2), or the request would
+    /// be larger than [`MAX_FIELD_SECTION_SIZE`].
     pub fn insert<K, V>(&mut self, key: K, value: V) -> Result<(), InvalidHeader>
     where
         K: ToString,
@@ -559,8 +560,8 @@ impl SessionResponse {
     /// The response is left as it was, and [`InvalidHeader::PseudoHeader`] if the key starts
     /// with `:`, so that `:status` keeps the status code the response was constructed with;
     /// or another [`InvalidHeader`] if the key is not a token, the value contains a control
-    /// character other than horizontal tab, or the response would be larger than
-    /// [`MAX_FIELD_SECTION_SIZE`].
+    /// character other than horizontal tab, the field is connection-specific (RFC 9114 §4.2),
+    /// or the response would be larger than [`MAX_FIELD_SECTION_SIZE`].
     pub fn add<K, V>(&mut self, key: K, value: V) -> Result<(), InvalidHeader>
     where
         K: ToString,

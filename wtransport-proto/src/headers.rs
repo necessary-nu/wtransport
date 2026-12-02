@@ -60,6 +60,12 @@ pub enum InvalidHeader {
     #[error("header value contains a control character")]
     Value,
 
+    /// The field is connection-specific, which HTTP/3 forbids (RFC 9114 §4.2): `connection`,
+    /// `keep-alive`, `proxy-connection`, `transfer-encoding` or `upgrade`, or `te` with a
+    /// value other than `trailers`.
+    #[error("header field is connection-specific")]
+    ConnectionSpecific,
+
     /// The field would make the headers larger than [`MAX_FIELD_SECTION_SIZE`], as
     /// [`Headers::field_section_size`] counts it.
     #[error("headers larger than {MAX_FIELD_SECTION_SIZE} bytes")]
@@ -97,6 +103,12 @@ pub enum ReceiveError {
     /// 0x20 other than 0x09, or 0x7F (RFC 9110 §5.5).
     #[error("field value contains a control character")]
     InvalidValue,
+
+    /// A field is connection-specific, which makes the message malformed (RFC 9114 §4.2):
+    /// `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding` or `upgrade`, or
+    /// `te` with a value other than `trailers`.
+    #[error("field is connection-specific")]
+    ConnectionSpecificField,
 
     /// A pseudo-header field is not one of HTTP/3 or of extended CONNECT.
     #[error("pseudo-header field is unknown")]
@@ -262,6 +274,9 @@ impl Headers {
     ///   upper-case letters;
     /// - a pseudo-header field that is unknown, repeated, or after a regular field;
     /// - a field value that contains a control character other than horizontal tab;
+    /// - a connection-specific field (RFC 9114 §4.2): `connection`, `keep-alive`,
+    ///   `proxy-connection`, `transfer-encoding` or `upgrade`, or `te` with a value other
+    ///   than `trailers`;
     /// - a field name or value that is not UTF-8;
     ///
     /// or if it is larger than [`MAX_FIELD_SECTION_SIZE`]. Decoding stops there, so a
@@ -396,6 +411,9 @@ impl Headers {
     /// - [`InvalidHeader::Name`] if the key, lower-cased, is empty or is not a token;
     /// - [`InvalidHeader::Value`] if the value contains a control character other than
     ///   horizontal tab;
+    /// - [`InvalidHeader::ConnectionSpecific`] if the field is connection-specific: the key
+    ///   is `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding` or `upgrade`,
+    ///   or it is `te` and the value is not `trailers`;
     /// - [`InvalidHeader::SectionTooLarge`] if the headers would then be larger than
     ///   [`MAX_FIELD_SECTION_SIZE`].
     pub fn insert<K, V>(&mut self, key: K, value: V) -> Result<(), InvalidHeader>
@@ -416,6 +434,10 @@ impl Headers {
 
         if !is_valid_value(&value) {
             return Err(InvalidHeader::Value);
+        }
+
+        if is_connection_specific(&key, &value) {
+            return Err(InvalidHeader::ConnectionSpecific);
         }
 
         let replaced = self
@@ -487,6 +509,10 @@ impl Headers {
                     });
                 }
 
+                if is_connection_specific(&name, &value) {
+                    return Err(ReceiveError::ConnectionSpecificField);
+                }
+
                 regular_seen = true;
 
                 match headers.entry(name) {
@@ -543,6 +569,18 @@ fn is_lower_case_token(name: &str) -> bool {
         && name.bytes().all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"!#$%&'*+-.^_`|~".contains(&byte)
         })
+}
+
+/// Whether the field, its name in lower case, is connection-specific (RFC 9114 §4.2).
+///
+/// Such a field means something to the HTTP/1.1 connection it came from, and would to one it
+/// is forwarded on: `transfer-encoding` there changes where a message ends.
+fn is_connection_specific(name: &str, value: &str) -> bool {
+    match name {
+        "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => true,
+        "te" => value != "trailers",
+        _ => false,
+    }
 }
 
 /// Whether `value` holds no control character other than horizontal tab, as field content
@@ -752,6 +790,77 @@ mod tests {
             refusal(&connect_with(&[(":status", "200\u{7f}")])),
             Some(ReceiveError::InvalidValue)
         );
+    }
+
+    /// Connection-specific fields are refused on insert and on receipt, in a request and in a
+    /// response, upper-case names lower-cased leniently included; `te: trailers` is not.
+    #[test]
+    fn connection_specific_fields() {
+        let lenient = ReceiveOptions::default().lower_case_names(true);
+        let receive = |field_lines: &[(&str, &str)], options| {
+            let payload = Encoder::encode(field_lines.iter().copied());
+            Headers::with_frame_and_options(
+                &Frame::new_headers(Cow::Owned(payload.into_vec())),
+                options,
+            )
+            .err()
+        };
+
+        for (name, value) in [
+            ("connection", "close"),
+            ("Connection", "keep-alive"),
+            ("keep-alive", "timeout=5"),
+            ("proxy-connection", "keep-alive"),
+            ("transfer-encoding", "chunked"),
+            ("Transfer-Encoding", "chunked"),
+            ("upgrade", "websocket"),
+            ("te", "gzip"),
+            ("te", "trailers, gzip"),
+            ("te", ""),
+        ] {
+            let mut headers = Headers::new();
+            assert_eq!(
+                headers.insert(name, value),
+                Err(InvalidHeader::ConnectionSpecific),
+                "{name}: {value}"
+            );
+            assert!(headers.is_empty());
+
+            let lower = name.to_ascii_lowercase();
+            for field_lines in [
+                connect_with(&[(&lower, value)]),
+                vec![(":status", "200"), (&lower, value)],
+            ] {
+                for options in [ReceiveOptions::default(), lenient] {
+                    assert_eq!(
+                        receive(&field_lines, options),
+                        Some(ReceiveError::ConnectionSpecificField),
+                        "{name}: {value}"
+                    );
+                }
+            }
+            assert_eq!(
+                receive(&connect_with(&[(name, value)]), lenient),
+                Some(ReceiveError::ConnectionSpecificField),
+                "{name}: {value}"
+            );
+            assert_eq!(
+                ReceiveError::ConnectionSpecificField.error_code(),
+                ErrorCode::Message
+            );
+        }
+
+        for (name, value) in [
+            ("te", "trailers"),
+            ("upgrade-insecure-requests", "1"),
+            ("x-connection", "close"),
+            ("connection-id", "1"),
+        ] {
+            let headers = Headers::try_from_iter([(name, value)]).unwrap();
+            assert_eq!(headers.get(name), Some(value));
+            let received = parse(&connect_with(&[(name, value)])).unwrap();
+            assert_eq!(received.get(name), Some(value));
+        }
     }
 
     #[test]

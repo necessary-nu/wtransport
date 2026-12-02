@@ -3,6 +3,7 @@ use crate::headers::InvalidHeader;
 use crate::headers::MAX_FIELD_SECTION_SIZE;
 use crate::ids::InvalidStatusCode;
 use crate::ids::StatusCode;
+use std::net::Ipv6Addr;
 use url::Url;
 
 /// Error when parsing URL.
@@ -97,12 +98,21 @@ pub enum HeadersParseError {
     #[error("':authority' field is empty")]
     EmptyAuthority,
 
+    /// Authority field is not a host and an optional port (see
+    /// [`SessionRequest::authority`]).
+    #[error("':authority' field is not a host and an optional port")]
+    InvalidAuthority,
+
+    /// A `host` field differs from `:authority` (RFC 9114 §4.3.1).
+    #[error("'host' field differs from ':authority'")]
+    HostMismatch,
+
     /// Path field is missing.
     #[error("':path' field is missing")]
     MissingPath,
 
-    /// Path field is empty or does not start with '/'.
-    #[error("':path' field does not start with '/'")]
+    /// Path field is not a path in origin form (see [`SessionRequest::path`]).
+    #[error("':path' field is not an origin-form path")]
     InvalidPath,
 
     /// A request carries the response's `:status` field.
@@ -129,10 +139,18 @@ pub struct SessionRequest(Headers);
 impl SessionRequest {
     /// Parses an URL to build a Session request.
     ///
+    /// The request built is always one that `SessionRequest::try_from` accepts on receipt.
+    /// `:authority` is the URL's host and port, without userinfo, and `:path` its path and
+    /// query, without fragment. Where the URL holds a character that `:path` cannot carry as
+    /// it is (a backslash in the query, or a `%` that does not start a percent-encoded
+    /// octet), the character is percent-encoded.
+    ///
     /// # Errors
     ///
+    /// [`UrlParseError::InvalidDomainCharacter`] if the host is a name with a character
+    /// that RFC 3986 does not allow in a host, such as `{`;
     /// [`UrlParseError::RequestTooLarge`] if the request would be larger than
-    /// [`MAX_FIELD_SECTION_SIZE`], or another [`UrlParseError`] if `url` is not a valid
+    /// [`MAX_FIELD_SECTION_SIZE`]; or another [`UrlParseError`] if `url` is not a valid
     /// `https` URL.
     pub fn new<S>(url: S) -> Result<Self, UrlParseError>
     where
@@ -153,11 +171,20 @@ impl SessionRequest {
             None => host.to_string(),
         };
 
-        let path = format!(
-            "{}{}",
-            url.path(),
-            url.query().map(|s| format!("?{s}")).unwrap_or_default()
+        // The URL Standard keeps some characters, such as `{` in a host, that RFC 3986 does not.
+        if !is_valid_authority(&authority) {
+            return Err(UrlParseError::InvalidDomainCharacter);
+        }
+
+        let path = percent_encode_refused(
+            &format!(
+                "{}{}",
+                url.path(),
+                url.query().map(|s| format!("?{s}")).unwrap_or_default()
+            ),
+            is_path_byte,
         );
+        debug_assert!(is_valid_path(&path), "{path:?}");
 
         let mut headers = Headers::new();
         headers.insert_pseudo_header(":method", "CONNECT".to_string());
@@ -174,6 +201,17 @@ impl SessionRequest {
     }
 
     /// Returns the `:authority` field of the request.
+    ///
+    /// It is a host and an optional port (RFC 3986 §3.2.2 and §3.2.3), and nothing else: the
+    /// host is a registered name or an IPv4 address, made of ASCII letters, digits, `-._~`,
+    /// `!$&'()*+,;=` and percent-encoded octets, or an IPv6 address in brackets; the port
+    /// is decimal and at most 65535. A received request whose `:authority` has userinfo
+    /// (`@`), a path, a query, a fragment, a backslash, a space, a control character or a
+    /// non-ASCII character is refused, and so is one with a `host` field that differs from
+    /// `:authority` other than in ASCII case.
+    ///
+    /// The value is as sent: a registered name may be in any case or percent-encoded, so
+    /// compare it case-insensitively, and decode it if it holds a `%`.
     pub fn authority(&self) -> &str {
         self.0
             .get(":authority")
@@ -181,6 +219,18 @@ impl SessionRequest {
     }
 
     /// Returns the `:path` field of the request.
+    ///
+    /// It is in origin form: `/`, then path characters and `/`, then optionally `?` and a
+    /// query. The characters are ASCII letters and digits, `-._~!$&'()*+,;=:@/?`,
+    /// percent-encoded octets, and `[]^{|}` and `` ` ``, which browsers send unencoded. A
+    /// received request whose `:path` has a backslash, a space, `#`, `"`, `<`, `>`, a control
+    /// character, a non-ASCII character or a `%` that does not start a percent-encoded octet
+    /// is refused.
+    ///
+    /// The value is as sent, neither percent-decoded nor normalised: `.` and `..` segments
+    /// stay. It is a path and not a relative reference, so do not resolve it against a base
+    /// URL, for example with `Url::join`. A path may start with `//`, which browsers keep,
+    /// and resolving `//evil.example/x` makes `evil.example` the host.
     pub fn path(&self) -> &str {
         self.0
             .get(":path")
@@ -258,19 +308,25 @@ impl TryFrom<Headers> for SessionRequest {
             return Err(HeadersParseError::ProtocolNotWebTransport);
         }
 
-        if headers
+        let authority = headers
             .get(":authority")
-            .ok_or(HeadersParseError::MissingAuthority)?
-            .is_empty()
-        {
+            .ok_or(HeadersParseError::MissingAuthority)?;
+
+        if authority.is_empty() {
             return Err(HeadersParseError::EmptyAuthority);
         }
 
-        if !headers
-            .get(":path")
-            .ok_or(HeadersParseError::MissingPath)?
-            .starts_with('/')
-        {
+        if !is_valid_authority(authority) {
+            return Err(HeadersParseError::InvalidAuthority);
+        }
+
+        if let Some(host) = headers.get("host") {
+            if !host.eq_ignore_ascii_case(authority) {
+                return Err(HeadersParseError::HostMismatch);
+            }
+        }
+
+        if !is_valid_path(headers.get(":path").ok_or(HeadersParseError::MissingPath)?) {
             return Err(HeadersParseError::InvalidPath);
         }
 
@@ -280,6 +336,103 @@ impl TryFrom<Headers> for SessionRequest {
 
         Ok(Self(headers))
     }
+}
+
+/// Whether `authority` is `host [":" port]` (RFC 3986 §3.2.2 and §3.2.3): a non-empty
+/// reg-name or IPv4 address, or an IPv6 address in brackets, then optionally a decimal port
+/// that fits in 16 bits. With no userinfo, and no `/`, `\`, `?` or `#` to end the host
+/// early, a URL parser cannot find in it a host other than the one it starts with.
+fn is_valid_authority(authority: &str) -> bool {
+    let (is_valid_host, port) = match authority.strip_prefix('[') {
+        Some(literal) => match literal.split_once(']') {
+            Some((address, port)) => (address.parse::<Ipv6Addr>().is_ok(), port),
+            None => return false,
+        },
+        None => {
+            let (host, port) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+            (
+                !host.is_empty()
+                    && is_percent_encoded_over(host, |byte| {
+                        is_unreserved(byte) || is_sub_delim(byte)
+                    }),
+                port,
+            )
+        }
+    };
+
+    is_valid_host
+        && (port.is_empty()
+            || port.strip_prefix(':').is_some_and(|port| {
+                !port.is_empty()
+                    && port.bytes().all(|byte| byte.is_ascii_digit())
+                    && port.parse::<u16>().is_ok()
+            }))
+}
+
+/// Whether `path` is in origin form (RFC 9112 §3.2.1): `/`, then bytes that
+/// [`is_path_byte`] allows and percent-encoded octets.
+fn is_valid_path(path: &str) -> bool {
+    path.starts_with('/') && is_percent_encoded_over(path, is_path_byte)
+}
+
+/// Whether `byte` may stand as it is in an origin-form path and query: a pchar, `/` or `?`
+/// (RFC 3986 §3.3 and §3.4), or one of the characters outside RFC 3986 that browsers send
+/// unencoded.
+///
+/// A backslash is not: the URL Standard reads it as `/`, so that `/\evil.example` resolves
+/// to the host `evil.example`.
+fn is_path_byte(byte: u8) -> bool {
+    is_unreserved(byte) || is_sub_delim(byte) || b":@/?[]^`{|}".contains(&byte)
+}
+
+fn is_unreserved(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"-._~".contains(&byte)
+}
+
+fn is_sub_delim(byte: u8) -> bool {
+    b"!$&'()*+,;=".contains(&byte)
+}
+
+/// Whether every byte of `value` is allowed by `is_allowed` or is part of a percent-encoded
+/// octet: `%` and two hexadecimal digits.
+fn is_percent_encoded_over(value: &str, is_allowed: impl Fn(u8) -> bool) -> bool {
+    let mut bytes = value.bytes();
+
+    while let Some(byte) = bytes.next() {
+        let is_valid = if byte == b'%' {
+            bytes.next().is_some_and(|byte| byte.is_ascii_hexdigit())
+                && bytes.next().is_some_and(|byte| byte.is_ascii_hexdigit())
+        } else {
+            is_allowed(byte)
+        };
+
+        if !is_valid {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// `value` with each byte that `is_allowed` refuses percent-encoded, keeping a `%` that
+/// starts a percent-encoded octet, so that [`is_percent_encoded_over`] accepts the result.
+fn percent_encode_refused(value: &str, is_allowed: impl Fn(u8) -> bool) -> String {
+    let bytes = value.as_bytes();
+    let mut encoded = String::with_capacity(value.len());
+
+    for (index, &byte) in bytes.iter().enumerate() {
+        let starts_octet = byte == b'%'
+            && bytes.get(index + 1).is_some_and(u8::is_ascii_hexdigit)
+            && bytes.get(index + 2).is_some_and(u8::is_ascii_hexdigit);
+
+        if starts_octet || (byte != b'%' && is_allowed(byte)) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+
+    encoded
 }
 
 impl UrlParseError {
@@ -400,6 +553,9 @@ mod tests {
     use super::*;
     use crate::frame::Frame;
     use crate::qpack::Encoder;
+    use rand::rngs::SmallRng;
+    use rand::Rng;
+    use rand::SeedableRng;
     use std::borrow::Cow;
 
     /// `fields` as a peer would send them, pseudo-header fields first, parsed on receipt.
@@ -728,6 +884,285 @@ mod tests {
             let request = SessionRequest::try_from(request_with(":path", Some(path))).unwrap();
             assert_eq!(request.path(), path);
         }
+    }
+
+    #[test]
+    fn authority_syntax() {
+        for authority in [
+            "example.com",
+            "EXAMPLE.com",
+            "example.com:4433",
+            "example.com:00080",
+            "localhost:0",
+            "localhost:65535",
+            "127.0.0.1",
+            "127.0.0.1:4433",
+            "[::1]",
+            "[::1]:4433",
+            "[2001:DB8::ffff:1.2.3.4]:443",
+            "xn--bcher-kva.example",
+            "a%41b",
+            "a_b~c-d.e!$&'()*+,;=f",
+        ] {
+            let request = SessionRequest::try_from(request_with(":authority", Some(authority)))
+                .unwrap_or_else(|error| panic!("{authority:?}: {error}"));
+            assert_eq!(request.authority(), authority);
+        }
+
+        for authority in [
+            "evil.example\\@trusted.example",
+            "trusted.example@evil.example",
+            "user:password@example.com",
+            "example.com evil",
+            "example.com/admin",
+            "example.com?x",
+            "example.com#x",
+            "example.com\\",
+            "\u{1b}[2J",
+            "example.com\t",
+            "caf\u{e9}.example",
+            "a{b}",
+            "a\"b",
+            "a%zz",
+            "a%4",
+            "example.com:",
+            "example.com:65536",
+            "example.com:99999999",
+            "example.com:+80",
+            "example.com:-1",
+            "example.com:8a",
+            "example.com:1:2",
+            ":443",
+            "::1",
+            "[::1",
+            "[::1]x",
+            "[::1]:",
+            "[::1]:99999",
+            "[127.0.0.1]",
+            "[v1.x]",
+            "[fe80::1%25eth0]",
+        ] {
+            assert!(
+                matches!(
+                    SessionRequest::try_from(request_with(":authority", Some(authority))),
+                    Err(HeadersParseError::InvalidAuthority)
+                ),
+                "{authority:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn path_syntax() {
+        for path in [
+            "/",
+            "/a/b/",
+            "//",
+            "//evil.example/x",
+            "/./a/../b",
+            "/a;b=c/~d!$&'()*+,:@e",
+            "/%2F%2e%41",
+            "/?",
+            "/a?b=c&d=e?f/g",
+            "/items?filter[status]=paid",
+            "/a[b]|c",
+            "/?a^b`c{d}|e",
+        ] {
+            let request = SessionRequest::try_from(request_with(":path", Some(path)))
+                .unwrap_or_else(|error| panic!("{path:?}: {error}"));
+            assert_eq!(request.path(), path);
+        }
+
+        for path in [
+            "/\\evil.example",
+            "/a\\b",
+            "/?a\\b",
+            "/a b",
+            "/x#frag",
+            "/?a#b",
+            "/\u{1b}[2Jx",
+            "/\u{202e}txt.exe",
+            "/caf\u{e9}",
+            "/\t",
+            "/\u{7f}",
+            "/a\"b",
+            "/a<b>",
+            "/100%",
+            "/a%zz",
+            "/a%4",
+        ] {
+            assert!(
+                matches!(
+                    SessionRequest::try_from(request_with(":path", Some(path))),
+                    Err(HeadersParseError::InvalidPath)
+                ),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_must_match_authority() {
+        let mut fields = fields_of("https://Localhost:4433/");
+        fields.push(("host".to_string(), "LOCALHOST:4433".to_string()));
+        let fields = fields
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect::<Vec<_>>();
+        let request = SessionRequest::try_from(received(&fields)).unwrap();
+        assert_eq!(request.get("host"), Some("LOCALHOST:4433"));
+
+        for host in [
+            "other.example",
+            "localhost",
+            "localhost:443",
+            "localhost:4433, other.example",
+        ] {
+            assert!(
+                matches!(
+                    SessionRequest::try_from(request_with("host", Some(host))),
+                    Err(HeadersParseError::HostMismatch)
+                ),
+                "{host:?}"
+            );
+        }
+    }
+
+    /// Whatever URL [`SessionRequest::new`] takes, the request it builds is one it accepts
+    /// on receipt, with the same authority and path.
+    #[test]
+    fn request_from_url_is_accepted() {
+        for (url, authority, path) in [
+            (
+                "https://[2001:db8::1]:4433/a/b?c=d",
+                "[2001:db8::1]:4433",
+                "/a/b?c=d",
+            ),
+            ("https://127.1/", "127.0.0.1", "/"),
+            (
+                "https://user:pass@example.com:8443",
+                "example.com:8443",
+                "/",
+            ),
+            (
+                "https://b\u{fc}cher.example/stra\u{df}e?q=\u{fc} x#frag",
+                "xn--bcher-kva.example",
+                "/stra%C3%9Fe?q=%C3%BC%20x",
+            ),
+            ("https://h/caf%C3%A9?q=%20", "h", "/caf%C3%A9?q=%20"),
+            ("https://h/100%?a%zz", "h", "/100%25?a%25zz"),
+            ("https://h/?a\\b", "h", "/?a%5Cb"),
+            ("https://h/a\\b", "h", "/a/b"),
+            (
+                "https://h/a[b]|c^d{e}`f\"g<h>i'j",
+                "h",
+                "/a[b]|c%5Ed%7Be%7D%60f%22g%3Ch%3Ei'j",
+            ),
+            (
+                "https://h/?a[b]|c^d{e}`f\"g<h>i'j",
+                "h",
+                "/?a[b]|c^d{e}`f%22g%3Ch%3Ei%27j",
+            ),
+            ("https://h//evil.example/x", "h", "//evil.example/x"),
+            ("https://h?", "h", "/?"),
+        ] {
+            let request = SessionRequest::new(url).unwrap();
+            assert_eq!(request.authority(), authority, "{url}");
+            assert_eq!(request.path(), path, "{url}");
+
+            let received = SessionRequest::try_from(
+                Headers::with_frame(&request.headers().generate_frame()).unwrap(),
+            )
+            .unwrap_or_else(|error| panic!("{url}: {error}"));
+            assert_eq!(received.authority(), authority, "{url}");
+            assert_eq!(received.path(), path, "{url}");
+        }
+
+        for url in ["https://a{b}/", "https://a\"b/", "https://a`b/"] {
+            assert!(
+                matches!(
+                    SessionRequest::new(url),
+                    Err(UrlParseError::InvalidDomainCharacter)
+                ),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn request_from_random_url_is_accepted() {
+        const PIECES: &[&str] = &[
+            "a",
+            "Z",
+            "0",
+            "/",
+            "//",
+            "?",
+            "#",
+            "%",
+            "%4",
+            "%41",
+            "%zz",
+            "\\",
+            " ",
+            "\t",
+            "\"",
+            "<",
+            ">",
+            "[",
+            "]",
+            "^",
+            "`",
+            "{",
+            "|",
+            "}",
+            "'",
+            "@",
+            ":",
+            ";",
+            "=",
+            "&",
+            ".",
+            "..",
+            "\u{e9}",
+            "\u{202e}",
+            "\u{1F600}",
+            "\u{7f}",
+            "\u{1}",
+        ];
+        const BASES: &[&str] = &[
+            "https://localhost/",
+            "https://example.com:4433/",
+            "https://[::1]:4433/",
+            "https://127.0.0.1?",
+            "https://user:pass@b\u{fc}cher.example/",
+        ];
+
+        let mut rng = SmallRng::seed_from_u64(0x3986);
+        let mut built = 0;
+
+        for _ in 0..2_000 {
+            let mut url = BASES[rng.random_range(0..BASES.len())].to_string();
+            for _ in 0..rng.random_range(0..12) {
+                url.push_str(PIECES[rng.random_range(0..PIECES.len())]);
+            }
+
+            let Ok(request) = SessionRequest::new(&url) else {
+                continue;
+            };
+            built += 1;
+
+            let received = Headers::with_frame(&request.headers().generate_frame())
+                .map_err(|error| format!("{error:?}"))
+                .and_then(|headers| {
+                    SessionRequest::try_from(headers).map_err(|error| error.to_string())
+                })
+                .unwrap_or_else(|error| panic!("{url:?}: {error}"));
+            assert_eq!(received.authority(), request.authority(), "{url:?}");
+            assert_eq!(received.path(), request.path(), "{url:?}");
+        }
+
+        assert!(built > 1_500, "{built}");
     }
 
     #[test]

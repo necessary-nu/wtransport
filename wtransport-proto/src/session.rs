@@ -3,6 +3,7 @@ use crate::headers::InvalidHeader;
 use crate::headers::MAX_FIELD_SECTION_SIZE;
 use crate::ids::InvalidStatusCode;
 use crate::ids::StatusCode;
+use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 use url::Url;
 
@@ -209,15 +210,18 @@ impl SessionRequest {
     /// Returns the `:authority` field of the request.
     ///
     /// It is a host and an optional port (RFC 3986 §3.2.2 and §3.2.3), and nothing else: the
-    /// host is a registered name or an IPv4 address, made of ASCII letters, digits, `-._~`,
-    /// `!$&'()*+,;=` and percent-encoded octets, or an IPv6 address in brackets; the port
-    /// is decimal and at most 65535. A received request whose `:authority` has userinfo
-    /// (`@`), a path, a query, a fragment, a backslash, a space, a control character or a
-    /// non-ASCII character is refused, and so is one with a `host` field that differs from
-    /// `:authority` other than in ASCII case.
+    /// host is a registered name made of ASCII letters, digits, `-._~` and `!$&'()*+,;=`, an
+    /// IPv4 address as four decimal octets without leading zeros, or an IPv6 address in
+    /// brackets; the port is decimal and at most 65535. A received request whose
+    /// `:authority` has userinfo (`@`), a path, a query, a fragment, a `%`, a backslash, a
+    /// space, a control character or a non-ASCII character is refused, and so is one with a
+    /// `host` field that differs from `:authority` other than in ASCII case. So is a
+    /// registered name whose last label is a number, decimal or `0x` and hexadecimal, such as
+    /// `0x7f.1` or `2130706433`: URL parsers read it as an IPv4 address.
     ///
-    /// The value is as sent: a registered name may be in any case or percent-encoded, so
-    /// compare it case-insensitively, and decode it if it holds a `%`.
+    /// The value is as sent: a registered name may be in any case, so compare it
+    /// case-insensitively. It never holds `%`, so there is nothing to decode: a URL parser
+    /// that accepts it finds the same host, but for ASCII case.
     pub fn authority(&self) -> &str {
         self.0
             .get(":authority")
@@ -346,10 +350,10 @@ impl TryFrom<Headers> for SessionRequest {
     }
 }
 
-/// Whether `authority` is `host [":" port]` (RFC 3986 §3.2.2 and §3.2.3): a non-empty
-/// reg-name or IPv4 address, or an IPv6 address in brackets, then optionally a decimal port
-/// that fits in 16 bits. With no userinfo, and no `/`, `\`, `?` or `#` to end the host
-/// early, a URL parser cannot find in it a host other than the one it starts with.
+/// Whether `authority` is `host [":" port]` (RFC 3986 §3.2.2 and §3.2.3): a host that
+/// [`is_valid_name_or_ipv4`] accepts, or an IPv6 address in brackets, then optionally a
+/// decimal port that fits in 16 bits. With no userinfo, and no `/`, `\`, `?` or `#` to end
+/// the host early, a URL parser cannot find in it a host other than the one it starts with.
 fn is_valid_authority(authority: &str) -> bool {
     let (is_valid_host, port) = match authority.strip_prefix('[') {
         Some(literal) => match literal.split_once(']') {
@@ -358,13 +362,7 @@ fn is_valid_authority(authority: &str) -> bool {
         },
         None => {
             let (host, port) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
-            (
-                !host.is_empty()
-                    && is_percent_encoded_over(host, |byte| {
-                        is_unreserved(byte) || is_sub_delim(byte)
-                    }),
-                port,
-            )
+            (is_valid_name_or_ipv4(host), port)
         }
     };
 
@@ -375,6 +373,40 @@ fn is_valid_authority(authority: &str) -> bool {
                     && port.bytes().all(|byte| byte.is_ascii_digit())
                     && port.parse::<u16>().is_ok()
             }))
+}
+
+/// Whether `host` is an IPv4 address in dotted-quad form, or a reg-name (RFC 3986 §3.2.2) of
+/// unreserved characters and sub-delims only, that a URL parser reads as that same name.
+///
+/// A percent-encoded octet would let the name decode to another host: `a%2F.b` to `a/.b`,
+/// whose host is `a`. A name that ends in a number is one the URL Standard parses as an
+/// IPv4 address, so that `0x7f.1`, `127.1` and `2130706433` name 127.0.0.1: only the form
+/// [`Ipv4Addr`] parses, four decimal octets without leading zeros, is taken.
+fn is_valid_name_or_ipv4(host: &str) -> bool {
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|byte| is_unreserved(byte) || is_sub_delim(byte))
+        && (!ends_in_number(host) || host.parse::<Ipv4Addr>().is_ok())
+}
+
+/// Whether the URL Standard parses `host` as an IPv4 address (its "ends in a number
+/// checker"): whether the last label, after dropping one empty label that a final `.` leaves,
+/// is decimal digits, or `0x` or `0X` and hexadecimal digits.
+fn ends_in_number(host: &str) -> bool {
+    let host = host
+        .strip_suffix('.')
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(host);
+    let last = host.rsplit('.').next().unwrap_or(host);
+
+    let is_decimal = !last.is_empty() && last.bytes().all(|byte| byte.is_ascii_digit());
+    let is_hexadecimal = last
+        .strip_prefix("0x")
+        .or_else(|| last.strip_prefix("0X"))
+        .is_some_and(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()));
+
+    is_decimal || is_hexadecimal
 }
 
 /// Whether `path` is in origin form (RFC 9112 §3.2.1): `/`, then bytes that
@@ -933,8 +965,16 @@ mod tests {
             "[::1]:4433",
             "[2001:DB8::ffff:1.2.3.4]:443",
             "xn--bcher-kva.example",
-            "a%41b",
             "a_b~c-d.e!$&'()*+,;=f",
+            "0.0.0.0",
+            "255.255.255.255:443",
+            "example.com.",
+            "123.example",
+            "1.2.3.4a",
+            "0x1g",
+            "a.0xg",
+            "a.x0",
+            ".",
         ] {
             let request = SessionRequest::try_from(request_with(":authority", Some(authority)))
                 .unwrap_or_else(|error| panic!("{authority:?}: {error}"));
@@ -957,6 +997,25 @@ mod tests {
             "a\"b",
             "a%zz",
             "a%4",
+            "a%41b",
+            "evil.example%2F.trusted.example",
+            "trusted.example%40evil.example",
+            "evil.example%3A443%23.trusted.example",
+            "evil.example%5C.trusted.example",
+            "a%00b.trusted.example",
+            "0x7f.1",
+            "0X7F.1",
+            "127.1",
+            "2130706433",
+            "0x7f000001:8443",
+            "0177.0.0.1",
+            "127.0.0.01",
+            "127.0.0.1.",
+            "256.0.0.1",
+            "1.2.3.4.5",
+            "example.123",
+            "example.0x",
+            "example.0x1F.",
             "example.com:",
             "example.com:65536",
             "example.com:99999999",
@@ -982,6 +1041,53 @@ mod tests {
                 "{authority:?}"
             );
         }
+    }
+
+    /// An accepted `:authority` names, to a URL parser, the host that the string names: it
+    /// neither decodes to another host nor parses as an IPv4 address it does not spell out.
+    /// And a host that [`SessionRequest::new`] takes from a URL is one it sends.
+    #[test]
+    fn authority_names_the_host_a_url_parser_finds() {
+        const PIECES: &[&str] = &[
+            "a", "x", "f", "g", "0", "1", "7", "00", "255", "256", "0x", "0X", "7f", ".", "..",
+            "-", "_", "~", "!", "%", "%41", "%2F", "%2e", "%40",
+        ];
+
+        let mut rng = SmallRng::seed_from_u64(0x1034);
+        let mut accepted = 0;
+
+        for _ in 0..20_000 {
+            let host = (0..rng.random_range(1..8))
+                .map(|_| PIECES[rng.random_range(0..PIECES.len())])
+                .collect::<String>();
+            let url = Url::parse(&format!("https://{host}:4433/"));
+
+            if let Ok(request) =
+                SessionRequest::try_from(request_with(":authority", Some(&format!("{host}:4433"))))
+            {
+                accepted += 1;
+                assert!(!request.authority().contains('%'), "{host:?}");
+                if let Ok(url) = &url {
+                    assert_eq!(
+                        url.host_str().map(str::to_ascii_lowercase),
+                        Some(host.to_ascii_lowercase()),
+                        "{host:?}"
+                    );
+                }
+            }
+
+            if let Ok(url) = &url {
+                let request = SessionRequest::new(url.as_str())
+                    .unwrap_or_else(|error| panic!("{host:?} as {url}: {error}"));
+                assert_eq!(
+                    request.authority(),
+                    format!("{}:4433", url.host_str().unwrap()),
+                    "{host:?}"
+                );
+            }
+        }
+
+        assert!(accepted > 1_000, "{accepted}");
     }
 
     #[test]

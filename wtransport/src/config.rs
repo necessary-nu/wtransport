@@ -1107,8 +1107,10 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// the client, a keep-alive included, restarts it.
     ///
     /// Each of the [`SessionRequest`](crate::endpoint::SessionRequest) methods that answer the
-    /// request then gets the same time again, counted from its call, to deliver the answer, which
-    /// a client could otherwise hold up by withholding flow control credit or acknowledgements.
+    /// request then gets the same time again, counted from the first poll of its future, to
+    /// deliver the answer, which a client could otherwise hold up by withholding flow control
+    /// credit or acknowledgements. Between the two the application holds the
+    /// [`SessionRequest`](crate::endpoint::SessionRequest), and no deadline applies.
     ///
     /// The default is 10 seconds. `None` removes the deadline: a client can then hold a
     /// connection, and the task awaiting it, for as long as it keeps the connection alive.

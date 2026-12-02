@@ -1001,7 +1001,12 @@ impl Future for IncomingSessionFuture {
 /// A incoming client session request.
 ///
 /// Server should use methods [`accept`](Self::accept), [`forbidden`](Self::forbidden),
-/// or [`not_found`](Self::not_found) in order to validate or reject the client request.
+/// [`not_found`](Self::not_found) or [`too_many_requests`](Self::too_many_requests) in order
+/// to validate or reject the client request. Each rejection closes the connection.
+///
+/// A connection carries this one session: the server refuses every later request the client
+/// sends on it, before or after this one is answered, by stopping its request stream and
+/// resetting its response stream with `H3_REQUEST_REJECTED`.
 pub struct SessionRequest {
     quic_connection: quinn::Connection,
     driver: Driver,
@@ -1071,6 +1076,11 @@ impl SessionRequest {
     /// RFC 9114 §4.2.2 counts them, an `:authority` or `:path` of the wrong syntax (see
     /// [`authority`](Self::authority) and [`path`](Self::path)), or a `host` field that differs
     /// from `:authority`.
+    ///
+    /// Some requests close the whole connection instead: one whose HEADERS frame is larger than
+    /// [`Frame::MAX_PARSE_PAYLOAD_ALLOWED`](crate::proto::frame::Frame::MAX_PARSE_PAYLOAD_ALLOWED)
+    /// bytes, with `H3_EXCESSIVE_LOAD`, and one whose field section QPACK cannot decode, with
+    /// `QPACK_DECOMPRESSION_FAILED`.
     pub fn headers(&self) -> &Headers {
         self.stream_session.request().headers()
     }
@@ -1125,8 +1135,8 @@ impl SessionRequest {
     ///
     /// Returns [`AcceptError::ConnectionError`] with [`ConnectionError::TimedOut`], and closes
     /// the connection, if the response is not written within the
-    /// [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) of this
-    /// call.
+    /// [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout), counted
+    /// from the first poll of the returned future.
     ///
     /// Returns [`AcceptError::ResponseTooLarge`], as
     /// [`accept_with_headers`](Self::accept_with_headers) does, if the client advertised a
@@ -1135,27 +1145,30 @@ impl SessionRequest {
         self.accept_impl(Headers::new()).await
     }
 
-    /// Rejects the client request by replying with `403` status code.
+    /// Rejects the client request by replying with `403` status code, then closes the
+    /// connection.
     ///
     /// See [`too_many_requests`](Self::too_many_requests) for how the rejection ends.
     pub async fn forbidden(self) {
         self.reject(SessionResponseProto::forbidden()).await;
     }
 
-    /// Rejects the client request by replying with `404` status code.
+    /// Rejects the client request by replying with `404` status code, then closes the
+    /// connection.
     ///
     /// See [`too_many_requests`](Self::too_many_requests) for how the rejection ends.
     pub async fn not_found(self) {
         self.reject(SessionResponseProto::not_found()).await;
     }
 
-    /// Rejects the client request by replying with `429` status code.
+    /// Rejects the client request by replying with `429` status code, then closes the
+    /// connection.
     ///
     /// Waits until the client has acknowledged the response, then closes the connection with
     /// `H3_NO_ERROR`. If that takes longer than the
     /// [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout), counted
-    /// from this call, it stops waiting and closes the connection all the same, so the client
-    /// may not get the response.
+    /// from the first poll of the returned future, it stops waiting and closes the connection
+    /// all the same, so the client may not get the response.
     pub async fn too_many_requests(self) {
         self.reject(SessionResponseProto::too_many_requests()).await;
     }

@@ -540,96 +540,115 @@ impl Endpoint<endpoint_side::Client> {
             .map_err(|connection_error| {
                 ConnectingError::ConnectionError(connection_error.into())
             })?;
-        progress.connected(&quic_connection);
 
-        let driver = Driver::init(quic_connection.clone(), self.side.receive_options);
-        let protocol_error = |error_code| {
-            close_with(&quic_connection, error_code);
-            ConnectingError::ConnectionError(ConnectionError::local_h3_error(error_code))
-        };
-
-        let settings = match driver.accept_settings().await {
-            Ok(settings) => settings,
-            Err(driver_error) => return Err(gone(&driver, driver_error).await),
-        };
-        progress.received_settings();
-
-        if !server_supports_webtransport(&settings) {
-            return Err(ConnectingError::ConnectionError(requirements_not_met(
-                &quic_connection,
-            )));
-        }
-
-        if let Err(too_large) = check_peer_limit(session_request_proto.headers(), &settings) {
-            close_with(&quic_connection, ErrorCode::NoError);
-            return Err(ConnectingError::RequestTooLarge(too_large));
-        }
-
-        let mut stream_session = match driver.open_session(session_request_proto).await {
-            Ok(stream_session) => stream_session,
-            Err(driver_error) => return Err(gone(&driver, driver_error).await),
-        };
-
-        let session_id = stream_session.session_id();
-
-        match stream_session
-            .write_frame(stream_session.request().headers().generate_frame())
-            .await
-        {
-            Ok(()) => {}
-            Err(ProtoWriteError::Stopped)
-                if stream_session.refusal_code() == Some(ErrorCode::NoError.to_code()) => {}
-            Err(ProtoWriteError::Stopped) => return Err(refused(&stream_session)),
-            Err(ProtoWriteError::NotConnected) => {
-                return Err(gone(&driver, DriverError::NotConnected).await);
-            }
-        }
-
-        // The request is written once quinn has buffered it, so a stop that comes later is
-        // seen only while the response is awaited.
-        let stopped = refusing_stop(stream_session.stopped());
-        let response = tokio::select! {
-            biased;
-            code = stopped => {
-                return Err(ConnectingError::SessionRejected(SessionRejection::Refused(code)));
-            }
-            response = read_final_response(&mut stream_session, self.side.receive_options) => {
-                response
-            }
-        };
-        let session_response = match response {
-            Ok(session_response) => session_response,
-            Err(ProtoReadError::H3(error_code)) => return Err(protocol_error(error_code)),
-            // A frame cut short by the end of the stream (RFC 9114 §7.1).
-            Err(ProtoReadError::IO(IoReadError::UnexpectedFin)) => {
-                return Err(protocol_error(ErrorCode::Frame));
-            }
-            // The connection is still open, but the server will not answer on the stream.
-            Err(ProtoReadError::IO(IoReadError::Reset | IoReadError::ImmediateFin)) => {
-                return Err(refused(&stream_session));
-            }
-            Err(ProtoReadError::IO(IoReadError::NotConnected)) => {
-                return Err(gone(&driver, DriverError::NotConnected).await);
-            }
-        };
-
-        if !session_response.code().is_successful() {
-            return Err(ConnectingError::SessionRejected(SessionRejection::Status(
-                session_response.code(),
-            )));
-        }
-
-        if let Err(driver_error) = driver.register_session(stream_session).await {
-            return Err(gone(&driver, driver_error).await);
-        }
-
-        Ok(Connection::new(
+        request_session(
             quic_connection,
-            driver,
-            session_id,
-            Some(session_response),
-        ))
+            session_request_proto,
+            self.side.receive_options,
+            progress,
+        )
+        .await
     }
+}
+
+/// Requests the session of `session_request_proto` on `quic_connection`, a QUIC connection to
+/// the server whose handshake is done, reading the response with `receive_options`, and
+/// reporting how far it got to `progress`.
+async fn request_session(
+    quic_connection: quinn::Connection,
+    session_request_proto: SessionRequestProto,
+    receive_options: ReceiveOptions,
+    progress: &HandshakeProgress,
+) -> Result<Connection, ConnectingError> {
+    progress.connected(&quic_connection);
+
+    let driver = Driver::init(quic_connection.clone(), receive_options);
+    let protocol_error = |error_code| {
+        close_with(&quic_connection, error_code);
+        ConnectingError::ConnectionError(ConnectionError::local_h3_error(error_code))
+    };
+
+    let settings = match driver.accept_settings().await {
+        Ok(settings) => settings,
+        Err(driver_error) => return Err(gone(&driver, driver_error).await),
+    };
+    progress.received_settings();
+
+    if !server_supports_webtransport(&settings) {
+        return Err(ConnectingError::ConnectionError(requirements_not_met(
+            &quic_connection,
+        )));
+    }
+
+    if let Err(too_large) = check_peer_limit(session_request_proto.headers(), &settings) {
+        close_with(&quic_connection, ErrorCode::NoError);
+        return Err(ConnectingError::RequestTooLarge(too_large));
+    }
+
+    let mut stream_session = match driver.open_session(session_request_proto).await {
+        Ok(stream_session) => stream_session,
+        Err(driver_error) => return Err(gone(&driver, driver_error).await),
+    };
+
+    let session_id = stream_session.session_id();
+
+    match stream_session
+        .write_frame(stream_session.request().headers().generate_frame())
+        .await
+    {
+        Ok(()) => {}
+        Err(ProtoWriteError::Stopped)
+            if stream_session.refusal_code() == Some(ErrorCode::NoError.to_code()) => {}
+        Err(ProtoWriteError::Stopped) => return Err(refused(&stream_session)),
+        Err(ProtoWriteError::NotConnected) => {
+            return Err(gone(&driver, DriverError::NotConnected).await);
+        }
+    }
+
+    // The request is written once quinn has buffered it, so a stop that comes later is
+    // seen only while the response is awaited.
+    let stopped = refusing_stop(stream_session.stopped());
+    let response = tokio::select! {
+        biased;
+        code = stopped => {
+            return Err(ConnectingError::SessionRejected(SessionRejection::Refused(code)));
+        }
+        response = read_final_response(&mut stream_session, receive_options) => {
+            response
+        }
+    };
+    let session_response = match response {
+        Ok(session_response) => session_response,
+        Err(ProtoReadError::H3(error_code)) => return Err(protocol_error(error_code)),
+        // A frame cut short by the end of the stream (RFC 9114 §7.1).
+        Err(ProtoReadError::IO(IoReadError::UnexpectedFin)) => {
+            return Err(protocol_error(ErrorCode::Frame));
+        }
+        // The connection is still open, but the server will not answer on the stream.
+        Err(ProtoReadError::IO(IoReadError::Reset | IoReadError::ImmediateFin)) => {
+            return Err(refused(&stream_session));
+        }
+        Err(ProtoReadError::IO(IoReadError::NotConnected)) => {
+            return Err(gone(&driver, DriverError::NotConnected).await);
+        }
+    };
+
+    if !session_response.code().is_successful() {
+        return Err(ConnectingError::SessionRejected(SessionRejection::Status(
+            session_response.code(),
+        )));
+    }
+
+    if let Err(driver_error) = driver.register_session(stream_session).await {
+        return Err(gone(&driver, driver_error).await);
+    }
+
+    Ok(Connection::new(
+        quic_connection,
+        driver,
+        session_id,
+        Some(session_response),
+    ))
 }
 
 /// Options for establishing a client WebTransport connection.
@@ -1778,16 +1797,24 @@ mod tests {
     /// Handshake timeout of the tests that let it pass.
     const DEADLINE: Duration = Duration::from_millis(400);
 
+    /// How long a test waits for something that ends at once, or at [`DEADLINE`], before it
+    /// fails: long enough that a loaded machine does not reach it.
+    const HANG_GUARD: Duration = Duration::from_secs(10);
+
     fn loopback() -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], 0))
     }
 
-    /// The server's handshake for a QUIC connection that is already established, with no
-    /// deadline.
-    fn accept_established(quic_connection: quinn::Connection) -> IncomingSessionFuture {
+    /// The server's handshake for a QUIC connection that is already established, with
+    /// `handshake_timeout`, which then cannot pass during the QUIC handshake, where a
+    /// connection has no HTTP/3 code to close with.
+    fn accept_established(
+        quic_connection: quinn::Connection,
+        handshake_timeout: Option<Duration>,
+    ) -> IncomingSessionFuture {
         IncomingSessionFuture::handshake(
             std::future::ready(Ok(quic_connection)),
-            None,
+            handshake_timeout,
             None,
             ReceiveOptions::default(),
         )
@@ -1820,7 +1847,7 @@ mod tests {
     }
 
     async fn assert_closed_with(connection: &quinn::Connection, error_code: ErrorCode) {
-        let reason = tokio::time::timeout(Duration::from_secs(1), connection.closed())
+        let reason = tokio::time::timeout(HANG_GUARD, connection.closed())
             .await
             .expect("the peer closes the connection");
         assert!(
@@ -1869,7 +1896,7 @@ mod tests {
         /// Waits for the server's side of the handshake, returning its result and how long it
         /// took at least.
         async fn server_result(&mut self) -> (Result<SessionRequest, ConnectionError>, Duration) {
-            let result = tokio::time::timeout(Duration::from_secs(2), &mut self.server_side)
+            let result = tokio::time::timeout(HANG_GUARD, &mut self.server_side)
                 .await
                 .expect("the server's handshake ends")
                 .unwrap();
@@ -1877,29 +1904,63 @@ mod tests {
         }
     }
 
+    /// Runs the server's handshake of `quic_connection`, established, with a deadline of
+    /// [`DEADLINE`], and asserts that it ends there, closing the connection, whose client's
+    /// side is `client_connection`, with `error_code`.
+    async fn assert_server_handshake_times_out(
+        quic_connection: quinn::Connection,
+        client_connection: &quinn::Connection,
+        error_code: ErrorCode,
+    ) {
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            HANG_GUARD,
+            accept_established(quic_connection, Some(DEADLINE)),
+        )
+        .await
+        .expect("the server's handshake ends");
+
+        assert!(
+            matches!(result, Err(ConnectionError::TimedOut)),
+            "{:?}",
+            result.map(|_| ())
+        );
+        assert!(started.elapsed() >= DEADLINE);
+        assert_closed_with(client_connection, error_code).await;
+    }
+
     #[tokio::test]
     async fn server_handshake_times_out_without_settings() {
-        let (server, certificate_chain) = server_with_handshake_timeout(Some(DEADLINE));
-        let mut handshake = PlainHandshake::start(&server, &certificate_chain, keep_alive()).await;
+        let (quic_connection, client_connection) = quic_connection_pair(keep_alive()).await;
 
-        let (result, elapsed) = handshake.server_result().await;
-
-        assert!(matches!(result, Err(ConnectionError::TimedOut)));
-        assert!(elapsed >= DEADLINE, "{elapsed:?}");
-        assert_closed_with(&handshake.connection, ErrorCode::MissingSettings).await;
+        assert_server_handshake_times_out(
+            quic_connection,
+            &client_connection,
+            ErrorCode::MissingSettings,
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn server_handshake_times_out_without_session_request() {
+        let (quic_connection, client_connection) = quic_connection_pair(keep_alive()).await;
+        let _control = open_client_control_stream(&client_connection).await;
+
+        assert_server_handshake_times_out(quic_connection, &client_connection, ErrorCode::NoError)
+            .await;
+    }
+
+    /// The deadline also covers the QUIC handshake, where a connection closed has no HTTP/3
+    /// code: only that the handshake ends there is checked.
+    #[tokio::test]
+    async fn server_handshake_deadline_counts_from_the_first_poll() {
         let (server, certificate_chain) = server_with_handshake_timeout(Some(DEADLINE));
         let mut handshake = PlainHandshake::start(&server, &certificate_chain, keep_alive()).await;
-        let _control = open_client_control_stream(&handshake.connection).await;
 
         let (result, elapsed) = handshake.server_result().await;
 
         assert!(matches!(result, Err(ConnectionError::TimedOut)));
         assert!(elapsed >= DEADLINE, "{elapsed:?}");
-        assert_closed_with(&handshake.connection, ErrorCode::NoError).await;
     }
 
     #[tokio::test]
@@ -1966,7 +2027,7 @@ mod tests {
         ];
 
         let [incoming, connecting] =
-            handshakes.map(|handshake| quic_handshake_of_silent_client(handshake, 4 * DEADLINE));
+            handshakes.map(|handshake| quic_handshake_of_silent_client(handshake, HANG_GUARD));
         let ended = tokio::join!(incoming, connecting);
 
         for ended in [ended.0, ended.1] {
@@ -2083,8 +2144,10 @@ mod tests {
         )
         .unwrap();
 
+        // The deadline also covers the QUIC handshake, where a connection closed has no
+        // HTTP/3 code: the code is checked below, on an established connection.
         let started = Instant::now();
-        let (connected, server_connection) = tokio::time::timeout(Duration::from_secs(2), async {
+        let (connected, _server_connection) = tokio::time::timeout(HANG_GUARD, async {
             tokio::join!(client.connect(url), async {
                 server.accept().await.unwrap().await.unwrap()
             })
@@ -2096,6 +2159,33 @@ mod tests {
             connected,
             Err(ConnectingError::ConnectionError(ConnectionError::TimedOut))
         ));
+        assert!(started.elapsed() >= DEADLINE);
+    }
+
+    #[tokio::test]
+    async fn client_handshake_closes_with_missing_settings_at_its_deadline() {
+        let (server, certificate_chain) = plain_quic_server();
+        let client = plain_quic_client(&certificate_chain, keep_alive());
+        let connecting = client
+            .connect(server.local_addr().unwrap(), "localhost")
+            .unwrap();
+        let server_connection = server.accept().await.unwrap().await.unwrap();
+        let quic_connection = connecting.await.unwrap();
+
+        let progress = HandshakeProgress::default();
+        let request = SessionRequestProto::new("https://localhost/").unwrap();
+        let requesting = request_session(
+            quic_connection,
+            request,
+            ReceiveOptions::default(),
+            &progress,
+        );
+        let started = Instant::now();
+        let result = tokio::time::timeout(HANG_GUARD, progress.within(Some(DEADLINE), requesting))
+            .await
+            .expect("the client's handshake ends");
+
+        assert!(result.is_err(), "the handshake did not time out");
         assert!(started.elapsed() >= DEADLINE);
         assert_closed_with(&server_connection, ErrorCode::MissingSettings).await;
     }
@@ -2285,7 +2375,7 @@ mod tests {
                     return;
                 };
 
-                let connected = tokio::time::timeout(Duration::from_secs(10), client.connect(url))
+                let connected = tokio::time::timeout(HANG_GUARD, client.connect(url))
                     .await
                     .expect("connect ends at once");
                 assert!(
@@ -2672,7 +2762,7 @@ mod tests {
             .add_header("x-trace", "abc")
             .unwrap();
 
-        let (accepted, connected) = tokio::time::timeout(Duration::from_secs(10), async {
+        let (accepted, connected) = tokio::time::timeout(HANG_GUARD, async {
             tokio::join!(
                 async {
                     let request = server.accept().await.unwrap().await.unwrap();
@@ -3452,7 +3542,7 @@ mod tests {
     ) -> Result<Connection, ConnectingError> {
         let url = format!("https://{}/", server.local_addr().unwrap());
 
-        let (connected, _server_side) = tokio::time::timeout(Duration::from_secs(10), async {
+        let (connected, _server_side) = tokio::time::timeout(HANG_GUARD, async {
             tokio::join!(client.connect(url), async {
                 let connection = server.accept().await.unwrap().await.unwrap();
                 let control =
@@ -3786,7 +3876,7 @@ mod tests {
         let (quic_connection, client_connection) =
             quic_connection_pair(quinn::TransportConfig::default()).await;
 
-        let server = tokio::spawn(accept_established(quic_connection));
+        let server = tokio::spawn(accept_established(quic_connection, None));
 
         // SETTINGS without SETTINGS_H3_DATAGRAM, then a CONNECT request.
         let mut control = client_connection.open_uni().await.unwrap();
@@ -3838,11 +3928,13 @@ mod tests {
             .unwrap();
         request.write_all(&buffer).await.unwrap();
 
-        let session_request =
-            tokio::time::timeout(Duration::from_secs(5), accept_established(quic_connection))
-                .await
-                .unwrap()
-                .unwrap();
+        let session_request = tokio::time::timeout(
+            Duration::from_secs(5),
+            accept_established(quic_connection, None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(session_request.path(), "/session");
     }
 
@@ -3985,7 +4077,8 @@ mod tests {
 
     #[tokio::test]
     async fn rejection_ends_within_handshake_timeout_when_client_stops_acknowledging() {
-        let (server, certificate_chain) = server_with_handshake_timeout(Some(DEADLINE));
+        // No deadline until the request is taken, so the one under test is the rejection's.
+        let (server, certificate_chain) = server_with_handshake_timeout(None);
         let server_address = server.local_addr().unwrap();
 
         let (requested, freeze) = tokio::sync::oneshot::channel::<()>();
@@ -4013,12 +4106,12 @@ mod tests {
             client
         });
 
-        let request = tokio::time::timeout(Duration::from_secs(2), async {
-            server.accept().await.unwrap().await
-        })
-        .await
-        .expect("the server's handshake ends")
-        .unwrap();
+        let mut request =
+            tokio::time::timeout(HANG_GUARD, async { server.accept().await.unwrap().await })
+                .await
+                .expect("the server's handshake ends")
+                .unwrap();
+        request.handshake_timeout = Some(DEADLINE);
         requested.send(()).unwrap();
         let _client = tokio::task::spawn_blocking(move || client.join().unwrap())
             .await
@@ -4026,7 +4119,7 @@ mod tests {
 
         let quic_connection = request.quic_connection.clone();
         let rejecting = Instant::now();
-        tokio::time::timeout(Duration::from_secs(2), request.forbidden())
+        tokio::time::timeout(HANG_GUARD, request.forbidden())
             .await
             .expect("the rejection ends");
 
@@ -4039,7 +4132,8 @@ mod tests {
 
     #[tokio::test]
     async fn accept_times_out_when_client_withholds_flow_control_credit() {
-        let (server, certificate_chain) = server_with_handshake_timeout(Some(DEADLINE));
+        // No deadline until the request is taken, so the one under test is accept's alone.
+        let (server, certificate_chain) = server_with_handshake_timeout(None);
         // Room for the server's SETTINGS but not for the response below. Nothing reads the
         // response, so the room never grows.
         let mut transport_config = keep_alive();
@@ -4048,14 +4142,14 @@ mod tests {
             PlainHandshake::start(&server, &certificate_chain, transport_config).await;
         let _control = open_client_control_stream(&handshake.connection).await;
         let _request = send_session_request(&handshake.connection, "https://localhost/").await;
-        let request = handshake.server_result().await.0.unwrap();
+        let mut request = handshake.server_result().await.0.unwrap();
+        request.handshake_timeout = Some(DEADLINE);
 
         let accepting = Instant::now();
         let padding = Headers::try_from_iter([("x-padding", "x".repeat(4096))]).unwrap();
-        let accepted =
-            tokio::time::timeout(Duration::from_secs(2), request.accept_with_headers(padding))
-                .await
-                .expect("accept ends");
+        let accepted = tokio::time::timeout(HANG_GUARD, request.accept_with_headers(padding))
+            .await
+            .expect("accept ends");
 
         assert!(matches!(
             accepted,
@@ -4125,18 +4219,17 @@ mod tests {
             let request = handshake.server_result().await.0.unwrap();
 
             response.stop(varint_w2q(cancelled)).unwrap();
-            let stopped =
-                tokio::time::timeout(Duration::from_secs(10), request.stream_session.stopped())
-                    .await
-                    .expect("the stop reaches the server");
+            let stopped = tokio::time::timeout(HANG_GUARD, request.stream_session.stopped())
+                .await
+                .expect("the stop reaches the server");
             assert_eq!(stopped, Some(cancelled));
 
             if reject {
-                tokio::time::timeout(Duration::from_secs(10), request.forbidden())
+                tokio::time::timeout(HANG_GUARD, request.forbidden())
                     .await
                     .expect("the rejection ends");
             } else {
-                let accepted = tokio::time::timeout(Duration::from_secs(10), request.accept())
+                let accepted = tokio::time::timeout(HANG_GUARD, request.accept())
                     .await
                     .expect("accept ends");
                 assert_eq!(
@@ -4164,7 +4257,7 @@ mod tests {
 
         let client = pinning_client(&certificate_chain);
         let url = format!("https://{}/", server.local_addr().unwrap());
-        let (connected, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        let (connected, ()) = tokio::time::timeout(HANG_GUARD, async {
             tokio::join!(client.connect(url), async {
                 drop(server.accept().await.unwrap().await.unwrap());
             })
@@ -4183,13 +4276,13 @@ mod tests {
 
     #[tokio::test]
     async fn rejection_closes_the_connection_with_no_error() {
-        let (server, certificate_chain) = server_with_handshake_timeout(Some(DEADLINE));
+        let (server, certificate_chain) = server_with_handshake_timeout(None);
         let mut handshake = PlainHandshake::start(&server, &certificate_chain, keep_alive()).await;
         let _control = open_client_control_stream(&handshake.connection).await;
         let _request = send_session_request(&handshake.connection, "https://localhost/").await;
         let request = handshake.server_result().await.0.unwrap();
 
-        tokio::time::timeout(Duration::from_secs(2), request.not_found())
+        tokio::time::timeout(HANG_GUARD, request.not_found())
             .await
             .expect("the rejection ends");
 

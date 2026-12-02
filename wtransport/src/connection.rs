@@ -161,7 +161,8 @@ impl Connection {
 
     /// Returns the CONNECT response headers received by a client connection.
     ///
-    /// The headers include `:status`. Server-side connections return `None`.
+    /// The headers are those of the final response, `:status` included: interim (`1xx`)
+    /// responses are dropped. Server-side connections return `None`.
     ///
     /// Field names are lower case, as HTTP/3 sends them (RFC 9114 §4.2), and
     /// [`Headers::get`] finds a name in any case: `get("X-Session-Id")` gives the

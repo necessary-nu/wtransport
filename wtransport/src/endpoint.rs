@@ -331,6 +331,10 @@ impl Endpoint<endpoint_side::Client> {
     /// arrived, it returns [`ConnectingError::RequestTooLarge`], and closes the connection, if
     /// the request is larger than the `SETTINGS_MAX_FIELD_SECTION_SIZE` they carry. No request
     /// is sent in any of these cases.
+    ///
+    /// Interim (`1xx`) responses to the request are read and dropped, all within the handshake
+    /// timeout, until the final one. A `101` response, which HTTP/3 does not support, closes
+    /// the connection with `H3_MESSAGE_ERROR`, and so does a malformed response.
     pub async fn connect<O>(&self, options: O) -> Result<Connection, ConnectingError>
     where
         O: IntoConnectOptions,
@@ -446,49 +450,17 @@ impl Endpoint<endpoint_side::Client> {
             }
         }
 
-        let frame = loop {
-            let frame = match stream_session.read_frame().await {
-                Ok(frame) => frame,
-                Err(ProtoReadError::H3(error_code)) => {
-                    quic_connection.close(varint_w2q(error_code.to_code()), b"");
-                    return Err(ConnectingError::ConnectionError(
-                        ConnectionError::local_h3_error(error_code),
-                    ));
+        let session_response = read_final_response(&mut stream_session)
+            .await
+            .map_err(|error| match error {
+                ProtoReadError::H3(error_code) => {
+                    close_with(&quic_connection, error_code);
+                    ConnectingError::ConnectionError(ConnectionError::local_h3_error(error_code))
                 }
-                Err(ProtoReadError::IO(_io_error)) => {
-                    return Err(ConnectingError::with_no_connection(&quic_connection));
+                ProtoReadError::IO(_io_error) => {
+                    ConnectingError::with_no_connection(&quic_connection)
                 }
-            };
-
-            if let FrameKind::Exercise(_) = frame.kind() {
-                continue;
-            }
-            break frame;
-        };
-
-        if !matches!(frame.kind(), FrameKind::Headers) {
-            quic_connection.close(varint_w2q(ErrorCode::FrameUnexpected.to_code()), b"");
-            return Err(ConnectingError::ConnectionError(
-                ConnectionError::local_h3_error(ErrorCode::FrameUnexpected),
-            ));
-        }
-
-        let headers = match Headers::with_frame(&frame) {
-            Ok(headers) => headers,
-            Err(error_code) => {
-                quic_connection.close(varint_w2q(error_code.to_code()), b"");
-                return Err(ConnectingError::ConnectionError(
-                    ConnectionError::local_h3_error(error_code),
-                ));
-            }
-        };
-
-        let Ok(session_response) = SessionResponseProto::try_from(headers) else {
-            quic_connection.close(varint_w2q(ErrorCode::Message.to_code()), b"");
-            return Err(ConnectingError::ConnectionError(
-                ConnectionError::local_h3_error(ErrorCode::Message),
-            ));
-        };
+            })?;
 
         if session_response.code().is_successful() {
             match driver.register_session(stream_session).await {
@@ -1124,6 +1096,41 @@ impl SessionRequest {
     }
 }
 
+/// Reads the response to the session request on `stream_session`, skipping interim (`1xx`)
+/// responses (RFC 9114 §4.1).
+///
+/// A peer can send interim responses without end, but each is dropped once read, and the
+/// task yields after each so that a deadline around this future is checked even while more
+/// are already buffered.
+async fn read_final_response(
+    stream_session: &mut StreamSession,
+) -> Result<SessionResponseProto, ProtoReadError> {
+    loop {
+        let frame = loop {
+            let frame = stream_session.read_frame().await?;
+
+            if !matches!(frame.kind(), FrameKind::Exercise(_)) {
+                break frame;
+            }
+        };
+
+        if !matches!(frame.kind(), FrameKind::Headers) {
+            return Err(ProtoReadError::H3(ErrorCode::FrameUnexpected));
+        }
+
+        let headers = Headers::with_frame(&frame).map_err(ProtoReadError::H3)?;
+        let response = SessionResponseProto::try_from(headers)
+            .map_err(|_| ProtoReadError::H3(ErrorCode::Message))?;
+
+        match response.code().into_inner() {
+            // HTTP/3 does not support it (RFC 9114 §4.5).
+            101 => return Err(ProtoReadError::H3(ErrorCode::Message)),
+            100..=199 => tokio::task::yield_now().await,
+            _ => return Ok(response),
+        }
+    }
+}
+
 /// The session request for `url`, with `additional_headers`.
 fn session_request(
     url: &Url,
@@ -1309,6 +1316,8 @@ mod tests {
     use tokio::task::JoinHandle;
     use wtransport_proto::bytes::BufferReader;
     use wtransport_proto::bytes::BytesWriter;
+    use wtransport_proto::qpack::Encoder;
+    use wtransport_proto::settings::SettingsBuilder;
     use wtransport_proto::stream_header::StreamHeader;
     use wtransport_proto::stream_header::StreamKind;
 
@@ -1963,16 +1972,140 @@ mod tests {
         assert_eq!(client_settings.max_field_section_size(), advertised);
     }
 
-    /// SETTINGS that let a client open a WebTransport session, with the given
-    /// `SETTINGS_MAX_FIELD_SECTION_SIZE`.
-    fn settings_with_limit(max_field_section_size: u32) -> Settings {
+    /// The SETTINGS of a server that lets a client open a WebTransport session.
+    fn webtransport_settings() -> SettingsBuilder {
         Settings::builder()
             .enable_webtransport()
             .enable_connect_protocol()
             .enable_h3_datagrams()
             .webtransport_max_sessions(VarInt::from_u32(1))
+    }
+
+    /// SETTINGS that let a client open a WebTransport session, with the given
+    /// `SETTINGS_MAX_FIELD_SECTION_SIZE`.
+    fn settings_with_limit(max_field_section_size: u32) -> Settings {
+        webtransport_settings()
             .max_field_section_size(VarInt::from_u32(max_field_section_size))
             .build()
+    }
+
+    /// A HEADERS frame of `field_lines`, encoded as they are.
+    fn headers_frame(field_lines: &[(&str, &str)]) -> Vec<u8> {
+        let payload = Encoder::encode(field_lines.iter().copied()).into_vec();
+        let mut buffer = Vec::new();
+        Frame::new_headers(payload.into())
+            .write(&mut buffer)
+            .unwrap();
+        buffer
+    }
+
+    /// A plain QUIC server's side of a session request: it sends SETTINGS that let the client
+    /// open a session, then takes the request stream. Returns the connection, the control
+    /// stream, which has to be kept open, and the stream to respond on.
+    async fn accept_request_stream(
+        server: &quinn::Endpoint,
+    ) -> (quinn::Connection, quinn::SendStream, quinn::SendStream) {
+        let connection = server.accept().await.unwrap().await.unwrap();
+        let control = open_control_stream(&connection, webtransport_settings().build()).await;
+        let (response, _request) = connection.accept_bi().await.unwrap();
+        (connection, control, response)
+    }
+
+    #[tokio::test]
+    async fn client_skips_interim_responses() {
+        let (server, certificate_chain) = plain_quic_server();
+        let client = pinning_client(&certificate_chain);
+        let url = format!("https://{}/", server.local_addr().unwrap());
+
+        let (connected, _server_side) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(client.connect(url), async {
+                let (connection, control, mut response) = accept_request_stream(&server).await;
+                let responses = [
+                    headers_frame(&[(":status", "100")]),
+                    headers_frame(&[(":status", "103"), ("link", "</style.css>")]),
+                    headers_frame(&[(":status", "200"), ("x-final", "1")]),
+                ]
+                .concat();
+                response.write_all(&responses).await.unwrap();
+                (connection, control, response)
+            })
+        })
+        .await
+        .expect("the session request ends");
+
+        let connection = connected.unwrap();
+        let headers = connection.response_headers().unwrap();
+        assert_eq!(headers.get(":status"), Some("200"));
+        assert_eq!(headers.get("x-final"), Some("1"));
+        assert_eq!(headers.get("link"), None);
+    }
+
+    #[tokio::test]
+    async fn status_101_closes_the_connection() {
+        let (server, certificate_chain) = plain_quic_server();
+        let client = pinning_client(&certificate_chain);
+        let url = format!("https://{}/", server.local_addr().unwrap());
+
+        let (connected, (connection, _control, _response)) =
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(client.connect(url), async {
+                    let (connection, control, mut response) = accept_request_stream(&server).await;
+                    let switching = headers_frame(&[(":status", "101")]);
+                    response.write_all(&switching).await.unwrap();
+                    (connection, control, response)
+                })
+            })
+            .await
+            .expect("the session request ends");
+
+        assert!(
+            matches!(
+                &connected,
+                Err(ConnectingError::ConnectionError(error))
+                    if *error == ConnectionError::local_h3_error(ErrorCode::Message)
+            ),
+            "{connected:?}"
+        );
+        assert_closed_with(&connection, ErrorCode::Message).await;
+    }
+
+    #[tokio::test]
+    async fn endless_interim_responses_end_at_the_handshake_timeout() {
+        let (server, certificate_chain) = plain_quic_server();
+        let client = Endpoint::client(
+            ClientConfig::builder()
+                .with_bind_address(loopback())
+                .with_server_certificate_hashes([certificate_chain.as_slice()[0].hash()])
+                .handshake_timeout(Some(DEADLINE))
+                .build(),
+        )
+        .unwrap();
+        let url = format!("https://{}/", server.local_addr().unwrap());
+        let interim = headers_frame(&[(":status", "103"), ("link", "</style.css>")]).repeat(64);
+
+        let started = Instant::now();
+        let (connected, sent) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(client.connect(url), async {
+                let (_connection, _control, mut response) = accept_request_stream(&server).await;
+                let mut sent = 0;
+                while response.write_all(&interim).await.is_ok() {
+                    sent += 64;
+                }
+                sent
+            })
+        })
+        .await
+        .expect("connect ends at the handshake timeout");
+
+        assert!(
+            matches!(
+                connected,
+                Err(ConnectingError::ConnectionError(ConnectionError::TimedOut))
+            ),
+            "{connected:?}"
+        );
+        assert!(started.elapsed() >= DEADLINE);
+        assert!(sent > 64, "only {sent} interim responses were sent");
     }
 
     #[tokio::test]

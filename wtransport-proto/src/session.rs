@@ -86,9 +86,21 @@ pub enum HeadersParseError {
     #[error("':authority' field is missing")]
     MissingAuthority,
 
+    /// Authority field is empty.
+    #[error("':authority' field is empty")]
+    EmptyAuthority,
+
     /// Path field is missing.
     #[error("':path' field is missing")]
     MissingPath,
+
+    /// Path field is empty or does not start with '/'.
+    #[error("':path' field does not start with '/'")]
+    InvalidPath,
+
+    /// A request carries the response's `:status` field.
+    #[error("':status' field in a request")]
+    StatusInRequest,
 
     /// Status field is missing.
     #[error("':status' field is missing")]
@@ -97,6 +109,10 @@ pub enum HeadersParseError {
     /// The status code value is not valid.
     #[error("invalid HTTP status code")]
     InvalidStatusCode,
+
+    /// A response carries a pseudo-header field other than `:status`.
+    #[error("pseudo-header field other than ':status' in a response")]
+    PseudoHeaderInResponse,
 }
 
 /// An error when attempting to insert a value for a reserved header.
@@ -201,20 +217,21 @@ impl SessionRequest {
     /// Inserts a key-value pair into the header map, checking for reserved headers.
     ///
     /// This method inserts a key-value pair into the header map after ensuring that
-    /// the specified key is not one of the [reserved headers](Self::RESERVED_HEADERS).
-    /// If the key is reserved, the method returns an `Err(ReservedHeader)` indicating
-    /// the attempt to insert a value for a reserved header.
+    /// the specified key is neither one of the [reserved headers](Self::RESERVED_HEADERS)
+    /// nor any other pseudo-header (a key starting with `:`). If it is, the method
+    /// returns an `Err(ReservedHeader)` indicating the attempt to insert a value for a
+    /// reserved header.
     ///
-    /// If the key already exists in the header map, the corresponding value is updated with
-    /// the new value.
+    /// The key is lower-cased, as HTTP/3 requires. If the key already exists in the
+    /// header map, the corresponding value is updated with the new value.
     pub fn insert<K, V>(&mut self, key: K, value: V) -> Result<(), ReservedHeader>
     where
         K: ToString,
         V: ToString,
     {
-        let key = key.to_string();
+        let key = key.to_string().to_ascii_lowercase();
 
-        if Self::RESERVED_HEADERS.iter().any(|rh| rh == &key) {
+        if key.starts_with(':') || Self::RESERVED_HEADERS.contains(&key.as_str()) {
             return Err(ReservedHeader);
         }
 
@@ -256,11 +273,25 @@ impl TryFrom<Headers> for SessionRequest {
             return Err(HeadersParseError::ProtocolNotWebTransport);
         }
 
-        headers
+        if headers
             .get(":authority")
-            .ok_or(HeadersParseError::MissingAuthority)?;
+            .ok_or(HeadersParseError::MissingAuthority)?
+            .is_empty()
+        {
+            return Err(HeadersParseError::EmptyAuthority);
+        }
 
-        headers.get(":path").ok_or(HeadersParseError::MissingPath)?;
+        if !headers
+            .get(":path")
+            .ok_or(HeadersParseError::MissingPath)?
+            .starts_with('/')
+        {
+            return Err(HeadersParseError::InvalidPath);
+        }
+
+        if headers.get(":status").is_some() {
+            return Err(HeadersParseError::StatusInRequest);
+        }
 
         Ok(Self(headers))
     }
@@ -351,6 +382,14 @@ impl TryFrom<Headers> for SessionResponse {
             .ok_or(HeadersParseError::MissingStatusCode)?
             .parse::<StatusCode>()
             .map_err(|InvalidStatusCode| HeadersParseError::InvalidStatusCode)?;
+
+        if headers
+            .as_ref()
+            .keys()
+            .any(|name| name.starts_with(':') && name != ":status")
+        {
+            return Err(HeadersParseError::PseudoHeaderInResponse);
+        }
 
         Ok(Self(headers))
     }
@@ -530,5 +569,108 @@ mod tests {
             request.insert(":path", "example"),
             Err(ReservedHeader)
         ));
+
+        for key in [":METHOD", ":Path", ":status", ":bogus", ":"] {
+            assert!(
+                matches!(request.insert(key, "value"), Err(ReservedHeader)),
+                "{key}"
+            );
+        }
+
+        assert_eq!(request.get(":method"), Some("CONNECT"));
+        assert_eq!(request.path(), "/");
+        assert_eq!(request.get(":status"), None);
+    }
+
+    #[test]
+    fn insert_lower_cases() {
+        let mut request = SessionRequest::new("https://example.com").unwrap();
+        request.insert("Authorization", "token").unwrap();
+
+        assert_eq!(request.get("Authorization"), Some("token"));
+        assert_eq!(request.get("authorization"), Some("token"));
+        assert!(request.headers().as_ref().contains_key("authorization"));
+        assert!(!request.headers().as_ref().contains_key("Authorization"));
+
+        let frame = request.headers().generate_frame();
+        let request = SessionRequest::try_from(Headers::with_frame(&frame).unwrap()).unwrap();
+        assert_eq!(request.get("Authorization"), Some("token"));
+    }
+
+    /// A well-formed CONNECT request with `name` set to `value`, or left out if `None`.
+    fn request_with(name: &str, value: Option<&str>) -> Headers {
+        let mut headers = SessionRequest::new("https://localhost:4433/")
+            .unwrap()
+            .headers()
+            .as_ref()
+            .clone();
+
+        match value {
+            Some(value) => headers.insert(name.to_string(), value.to_string()),
+            None => headers.remove(name),
+        };
+
+        headers.into_iter().collect()
+    }
+
+    #[test]
+    fn parse_headers_error_authority() {
+        assert!(matches!(
+            SessionRequest::try_from(request_with(":authority", None)),
+            Err(HeadersParseError::MissingAuthority),
+        ));
+
+        assert!(matches!(
+            SessionRequest::try_from(request_with(":authority", Some(""))),
+            Err(HeadersParseError::EmptyAuthority),
+        ));
+    }
+
+    #[test]
+    fn parse_headers_error_path() {
+        assert!(matches!(
+            SessionRequest::try_from(request_with(":path", None)),
+            Err(HeadersParseError::MissingPath),
+        ));
+
+        for path in ["", "admin", "*", "https://localhost:4433/", "?query"] {
+            assert!(
+                matches!(
+                    SessionRequest::try_from(request_with(":path", Some(path))),
+                    Err(HeadersParseError::InvalidPath),
+                ),
+                "{path:?}"
+            );
+        }
+
+        for path in ["/", "/admin", "/a?b=c", "//"] {
+            let request = SessionRequest::try_from(request_with(":path", Some(path))).unwrap();
+            assert_eq!(request.path(), path);
+        }
+    }
+
+    #[test]
+    fn parse_headers_error_status() {
+        assert!(matches!(
+            SessionRequest::try_from(request_with(":status", Some("200"))),
+            Err(HeadersParseError::StatusInRequest),
+        ));
+    }
+
+    #[test]
+    fn parse_session_response_error_request_field() {
+        for name in [":method", ":scheme", ":authority", ":path", ":protocol"] {
+            assert!(
+                matches!(
+                    SessionResponse::try_from(
+                        [(":status", "200"), (name, "value")]
+                            .into_iter()
+                            .collect::<Headers>()
+                    ),
+                    Err(HeadersParseError::PseudoHeaderInResponse)
+                ),
+                "{name}"
+            );
+        }
     }
 }

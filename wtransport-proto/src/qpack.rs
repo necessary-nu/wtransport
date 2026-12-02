@@ -2,7 +2,6 @@ use crate::bytes::BufferReader;
 use crate::bytes::BytesReader;
 use crate::bytes::BytesWriter;
 use crate::bytes::EndOfBuffer;
-use std::collections::HashMap;
 
 /// Usage: `const_assert!(Var1: Ty, Var2: Ty, ... => expression)`
 macro_rules! const_assert {
@@ -60,10 +59,11 @@ enum FieldLineType {
 pub struct Decoder;
 
 impl Decoder {
-    /// Decodes data stream.
+    /// Decodes an encoded field section.
     ///
-    /// Result is an hash-map of headers.
-    pub fn decode<D>(data: D) -> Result<HashMap<String, String>, DecodingError>
+    /// Result is the field lines, as `(name, value)` pairs, in the order they were
+    /// encoded. Repeated names are kept, and names and values are not validated.
+    pub fn decode<D>(data: D) -> Result<Vec<(String, String)>, DecodingError>
     where
         D: AsRef<[u8]>,
     {
@@ -72,7 +72,7 @@ impl Decoder {
         Self::decode_integer::<8, _>(&mut buffer_reader)?;
         Self::decode_integer::<7, _>(&mut buffer_reader)?;
 
-        let mut headers = HashMap::new();
+        let mut headers = Vec::new();
 
         while buffer_reader.capacity() > 0 {
             let field = buffer_reader.buffer_remaining()[0];
@@ -87,7 +87,7 @@ impl Decoder {
                     let index = Self::decode_integer::<6, _>(&mut buffer_reader)?.1;
                     let (key, value) =
                         StaticTable::lookup_field(index).ok_or(DecodingError::IndexNotfound)?;
-                    headers.insert(key.to_string(), value.to_string());
+                    headers.push((key.to_string(), value.to_string()));
                 }
                 FieldLineType::IndexedPost => {
                     return Err(DecodingError::DynamicNotSupported);
@@ -104,7 +104,7 @@ impl Decoder {
                         .0;
                     let value = Self::decode_string::<7, _>(&mut buffer_reader)?;
 
-                    headers.insert(key.to_string(), value);
+                    headers.push((key.to_string(), value));
                 }
                 FieldLineType::LiteralPostRefName => {
                     return Err(DecodingError::DynamicNotSupported);
@@ -113,7 +113,7 @@ impl Decoder {
                     let key = Self::decode_string::<3, _>(&mut buffer_reader)?;
                     let value = Self::decode_string::<7, _>(&mut buffer_reader)?;
 
-                    headers.insert(key, value);
+                    headers.push((key, value));
                 }
             }
         }
@@ -492,21 +492,22 @@ mod tests {
 
     #[test]
     fn encode_decode() {
-        let headers = HashMap::from([
+        let headers = [
             ("key1", "value1"),
             (":status", "200"),
             ("key2", "value2"),
             (":status", "not_found"),
-        ]);
+            ("key1", "value1bis"),
+        ];
 
-        let enc_data = Encoder::encode(&headers);
+        let enc_data = Encoder::encode(headers);
         let headers_dec = Decoder::decode(enc_data).unwrap();
         let headers_dec = headers_dec
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
+            .collect::<Vec<_>>();
 
-        assert_eq!(headers, headers_dec);
+        assert_eq!(headers.as_slice(), headers_dec);
     }
 
     #[test]

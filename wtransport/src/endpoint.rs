@@ -16,6 +16,7 @@ use crate::error::ConnectionError;
 use crate::error::HeadersTooLarge;
 use crate::VarInt;
 use quinn::TokioRuntime;
+use std::fmt;
 use std::future::Future;
 use std::future::IntoFuture;
 use std::net::SocketAddr;
@@ -507,10 +508,40 @@ impl Endpoint<endpoint_side::Client> {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug, Clone)]
+///
+/// [`Debug`](fmt::Debug) leaves out what may be credentials: the URL's userinfo, and the values
+/// of the additional headers.
+#[derive(Clone)]
 pub struct ConnectOptions {
     url: String,
     additional_headers: Headers,
+}
+
+impl fmt::Debug for ConnectOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectOptions")
+            .field("url", &UrlWithoutUserinfo(&self.url))
+            .field("additional_headers", &self.additional_headers)
+            .finish()
+    }
+}
+
+/// A URL printed without its userinfo, or not at all if it does not parse, since the text
+/// that would have been userinfo cannot then be told apart.
+struct UrlWithoutUserinfo<'a>(&'a str);
+
+impl fmt::Debug for UrlWithoutUserinfo<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Ok(mut url) = Url::parse(self.0) else {
+            return f.write_str("<unparsable URL>");
+        };
+
+        if url.set_username("").is_err() || url.set_password(None).is_err() {
+            return f.write_str("<URL without a host>");
+        }
+
+        fmt::Debug::fmt(url.as_str(), f)
+    }
 }
 
 impl ConnectOptions {
@@ -1762,6 +1793,34 @@ mod tests {
             [("x-token", "second")]
         );
         assert_eq!(options.additional_headers().get("X-Token"), Some("second"));
+    }
+
+    #[test]
+    fn connect_options_debug_leaves_out_credentials() {
+        let options = ConnectOptions::builder("https://alice:s3cret@example.com:4433/s?room=1")
+            .add_header("Authorization", "Bearer TOKEN-123")
+            .unwrap()
+            .build();
+        for printed in [format!("{options:?}"), format!("{options:#?}")] {
+            assert!(
+                printed.contains("\"https://example.com:4433/s?room=1\""),
+                "{printed}"
+            );
+            assert!(printed.contains("authorization"), "{printed}");
+            for secret in ["alice", "s3cret", "TOKEN-123"] {
+                assert!(!printed.contains(secret), "{secret} printed: {printed}");
+            }
+        }
+
+        for url in [
+            "https://alice@example.com/",
+            "https://alice:s3cret@exa mple.com/",
+            "mailto:alice:s3cret@example.com",
+        ] {
+            let printed = format!("{:?}", ConnectOptions::builder(url).build());
+            assert!(!printed.contains("alice"), "{printed}");
+            assert!(!printed.contains("s3cret"), "{printed}");
+        }
     }
 
     #[test]

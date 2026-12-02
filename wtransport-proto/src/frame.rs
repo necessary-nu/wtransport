@@ -119,11 +119,23 @@ impl FrameKind {
 }
 
 /// An HTTP3 frame.
-#[derive(Debug)]
+///
+/// [`Debug`](std::fmt::Debug) shows the length of the payload, not its bytes: the payload of a
+/// HEADERS frame carries field values, credentials such as `authorization` among them.
 pub struct Frame<'a> {
     kind: FrameKind,
     payload: Cow<'a, [u8]>,
     session_id: Option<SessionId>,
+}
+
+impl std::fmt::Debug for Frame<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Frame")
+            .field("kind", &self.kind)
+            .field("payload_len", &self.payload.len())
+            .field("session_id", &self.session_id)
+            .finish()
+    }
 }
 
 impl<'a> Frame<'a> {
@@ -777,6 +789,28 @@ mod tests {
 
         let frame = utils::assert_serde(frame);
         Headers::with_frame(&frame).unwrap();
+    }
+
+    #[test]
+    fn debug_shows_no_payload() {
+        let secret = "zzsecrettoken";
+        let headers = Headers::try_from_iter([("authorization", secret)]).unwrap();
+        let frame = headers.generate_frame();
+
+        let printed = format!("{frame:?}");
+        assert!(printed.contains("Headers"), "{printed}");
+        assert!(
+            printed.contains(&format!("payload_len: {}", frame.payload().len())),
+            "{printed}"
+        );
+        assert!(!printed.contains(secret), "{printed}");
+        let tail = &frame.payload()[frame.payload().len() - 4..];
+        for bytes in [format!("{tail:?}"), format!("{tail:x?}")] {
+            assert!(
+                !printed.contains(bytes.trim_matches(['[', ']'])),
+                "{printed}"
+            );
+        }
     }
 
     #[tokio::test]

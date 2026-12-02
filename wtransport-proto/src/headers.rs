@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::collections::hash_map;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::fmt;
 use std::iter::FusedIterator;
 
 /// The largest field section, in bytes, that [`Headers::with_frame`] accepts.
@@ -152,14 +153,34 @@ impl ReceiveOptions {
 /// Every field is checked as it is inserted, with the rules [`Headers::with_frame`] applies
 /// on receipt (see [`InvalidHeader`]), and pseudo-header fields cannot be inserted at all: a
 /// [`Frame`] generated from any `Headers` decodes back to the same fields.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// [`Debug`](fmt::Debug) shows the names only, never the values, which carry credentials such
+/// as `authorization` and `cookie`.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Headers(HashMap<String, String>);
+
+impl fmt::Debug for Headers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut names = self.0.keys().map(String::as_str).collect::<Vec<_>>();
+        names.sort_unstable();
+        f.debug_struct("Headers").field("names", &names).finish()
+    }
+}
 
 /// An iterator over the fields of [`Headers`], as `(name, value)` pairs.
 ///
-/// Made by [`Headers::iter`].
-#[derive(Clone, Debug)]
+/// Made by [`Headers::iter`]. Like that of [`Headers`], its [`Debug`](fmt::Debug) shows the
+/// names only.
+#[derive(Clone)]
 pub struct Iter<'a>(hash_map::Iter<'a, String, String>);
+
+impl fmt::Debug for Iter<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.0.clone().map(|(name, _)| name))
+            .finish()
+    }
+}
 
 impl<'a> Iterator for Iter<'a> {
     type Item = (&'a str, &'a str);
@@ -589,7 +610,29 @@ mod tests {
 
         let copy = headers.clone();
         assert_eq!(copy, headers);
-        assert!(format!("{copy:?}").contains("x-request-id"));
+    }
+
+    /// Values carry credentials, so neither the headers nor an iterator over them print any.
+    #[test]
+    fn debug_shows_names_only() {
+        let headers = parse(&connect_with(&[
+            ("authorization", "Bearer zzsecret"),
+            ("cookie", "session=zzcookie"),
+        ]))
+        .unwrap();
+
+        for printed in [
+            format!("{headers:?}"),
+            format!("{headers:#?}"),
+            format!("{:?}", headers.iter()),
+        ] {
+            for name in ["authorization", "cookie", ":path", ":authority"] {
+                assert!(printed.contains(name), "{name} missing: {printed}");
+            }
+            for value in ["zzsecret", "zzcookie", "example.com", "CONNECT"] {
+                assert!(!printed.contains(value), "{value} printed: {printed}");
+            }
+        }
     }
 
     #[test]

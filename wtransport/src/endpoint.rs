@@ -385,6 +385,13 @@ impl Endpoint<endpoint_side::Client> {
     ///   and connect to the first address of a family the client's socket can send to (see
     ///   [`DnsResolver`]).
     ///
+    /// Only that one address is tried. If it does not answer, as an address that drops what
+    /// is sent to it does not, this waits out the whole
+    /// [`handshake_timeout`](crate::config::ClientConfigBuilder::handshake_timeout) and fails
+    /// with [`ConnectionError::TimedOut`], whatever the other addresses would do. A socket
+    /// bound to the unspecified IPv6 address and open to IPv4 too, as the default binding is,
+    /// sends to both families, so it tries the first address the resolver gives.
+    ///
     /// # Examples
     ///
     /// Connect using a URL with a hostname (DNS resolution is performed):
@@ -431,6 +438,11 @@ impl Endpoint<endpoint_side::Client> {
     /// Returns [`ConnectingError::ConnectionError`] with [`ConnectionError::TimedOut`] if the
     /// connection is not established within the
     /// [`handshake_timeout`](crate::config::ClientConfigBuilder::handshake_timeout).
+    ///
+    /// Returns [`ConnectingError::InvalidRemoteAddress`] at once if the client's socket cannot
+    /// send to the URL's IP address, or to any address its host resolves to: an IPv4 socket
+    /// sends to no IPv6 address, and an IPv6 socket that is IPv6-only, or bound to a given
+    /// IPv6 address, to no IPv4 or IPv4-mapped one.
     ///
     /// Before it resolves the server name, it returns [`ConnectingError::InvalidUrl`] if the
     /// URL is not an `https` URL, if its host has a character that RFC 3986 does not allow in
@@ -490,7 +502,7 @@ impl Endpoint<endpoint_side::Client> {
         let host = url.host().expect("https scheme must have an host");
         let port = url.port().unwrap_or(443);
 
-        let (socket_address, server_name) = match host {
+        let (socket_addresses, server_name) = match host {
             Host::Domain(domain) => {
                 let socket_addresses = self
                     .side
@@ -498,22 +510,26 @@ impl Endpoint<endpoint_side::Client> {
                     .resolve_all(&format!("{domain}:{port}"))
                     .await
                     .map_err(ConnectingError::DnsLookup)?;
-                let socket_address = self
-                    .side
-                    .reach
-                    .choose(&socket_addresses)
-                    .ok_or(ConnectingError::DnsNotFound)?;
 
-                (socket_address, domain.to_string())
+                (socket_addresses, domain.to_string())
             }
             Host::Ipv4(address) => {
                 let socket_address = SocketAddr::V4(SocketAddrV4::new(address, port));
-                (socket_address, address.to_string())
+                (vec![socket_address], address.to_string())
             }
             Host::Ipv6(address) => {
                 let socket_address = SocketAddr::V6(SocketAddrV6::new(address, port, 0, 0));
-                (socket_address, address.to_string())
+                (vec![socket_address], address.to_string())
             }
+        };
+
+        // quinn takes an address the socket cannot send to, and the handshake then waits out
+        // its deadline.
+        let Some(socket_address) = self.side.reach.choose(&socket_addresses) else {
+            return Err(match socket_addresses.first() {
+                Some(&unreachable) => ConnectingError::InvalidRemoteAddress(unreachable),
+                None => ConnectingError::DnsNotFound,
+            });
         };
 
         let quic_connection = self
@@ -696,8 +712,8 @@ impl ConnectOptions {
     ///   When specifying a hostname, the method will internally perform DNS resolution,
     ///   configured with
     ///   [`ClientConfigBuilder::dns_resolver`](crate::config::ClientConfigBuilder::dns_resolver),
-    ///   and connect to the first address of a family the client's socket can send to (see
-    ///   [`DnsResolver`]).
+    ///   and connect to the first address of a family the client's socket can send to, and
+    ///   to no other (see [`DnsResolver`]).
     pub fn builder<S>(url: S) -> ConnectRequestBuilder
     where
         S: ToString,
@@ -1613,31 +1629,37 @@ enum Reach {
 }
 
 impl Reach {
-    /// The families `socket` can send to: those of its address, and IPv4 too for an IPv6
-    /// socket that is not IPv6-only, through IPv4-mapped addresses.
+    /// The families `socket` can send to: those of its address, and IPv4 too, through
+    /// IPv4-mapped addresses, for an IPv6 socket that is not IPv6-only and is bound to the
+    /// unspecified address. One bound to a given IPv6 address sends from it, so not to IPv4.
     fn of(socket: &std::net::UdpSocket) -> std::io::Result<Self> {
         Ok(match socket.local_addr()? {
             SocketAddr::V4(_) => Reach::Ipv4,
             SocketAddr::V6(_) if socket2::SockRef::from(socket).only_v6()? => Reach::Ipv6,
+            SocketAddr::V6(address)
+                if !address.ip().is_unspecified() && address.ip().to_ipv4_mapped().is_none() =>
+            {
+                Reach::Ipv6
+            }
             SocketAddr::V6(_) => Reach::Both,
         })
     }
 
+    /// Whether this reaches `socket_address`. An IPv4-mapped IPv6 address is IPv4 on the wire.
     fn reaches(self, socket_address: &SocketAddr) -> bool {
-        match self {
-            Reach::Ipv4 => socket_address.is_ipv4(),
-            Reach::Ipv6 => socket_address.is_ipv6(),
-            Reach::Both => true,
+        match (self, socket_address) {
+            (Reach::Both, _) => true,
+            (Reach::Ipv4, socket_address) => socket_address.is_ipv4(),
+            (Reach::Ipv6, SocketAddr::V4(_)) => false,
+            (Reach::Ipv6, SocketAddr::V6(address)) => address.ip().to_ipv4_mapped().is_none(),
         }
     }
 
-    /// The first of `socket_addresses` this reaches, or else the first, which quinn then
-    /// refuses or fails to reach.
+    /// The first of `socket_addresses` this reaches, if any.
     fn choose(self, socket_addresses: &[SocketAddr]) -> Option<SocketAddr> {
         socket_addresses
             .iter()
             .find(|socket_address| self.reaches(socket_address))
-            .or(socket_addresses.first())
             .copied()
     }
 }
@@ -2119,13 +2141,18 @@ mod tests {
     fn address_chosen_is_the_first_the_socket_reaches() {
         let ipv4 = SocketAddr::from(([127, 0, 0, 1], 4433));
         let ipv6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 4433));
+        let mapped = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped(), 4433));
 
         for (reach, addresses, expected) in [
             (Reach::Ipv4, vec![ipv6, ipv4], Some(ipv4)),
             (Reach::Ipv6, vec![ipv4, ipv6], Some(ipv6)),
+            (Reach::Ipv6, vec![mapped, ipv6], Some(ipv6)),
             (Reach::Both, vec![ipv6, ipv4], Some(ipv6)),
             (Reach::Both, vec![ipv4, ipv6], Some(ipv4)),
-            (Reach::Ipv4, vec![ipv6], Some(ipv6)),
+            (Reach::Both, vec![mapped], Some(mapped)),
+            (Reach::Ipv4, vec![ipv6], None),
+            (Reach::Ipv6, vec![ipv4], None),
+            (Reach::Ipv6, vec![mapped], None),
             (Reach::Ipv4, vec![], None),
         ] {
             assert_eq!(
@@ -2147,16 +2174,93 @@ mod tests {
         assert_eq!(Reach::of(&socket).unwrap(), Reach::Ipv4);
 
         let unspecified_v6 = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0);
-        for (dual_stack, expected) in [
-            (Ipv6DualStackConfig::Deny, Reach::Ipv6),
-            (Ipv6DualStackConfig::Allow, Reach::Both),
+        let loopback_v6 = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0);
+        for (address, dual_stack, expected) in [
+            (unspecified_v6, Ipv6DualStackConfig::Deny, Reach::Ipv6),
+            (unspecified_v6, Ipv6DualStackConfig::Allow, Reach::Both),
+            (loopback_v6, Ipv6DualStackConfig::Deny, Reach::Ipv6),
+            (loopback_v6, Ipv6DualStackConfig::Allow, Reach::Ipv6),
         ] {
             // A host without IPv6 has nothing to check.
-            let Ok(socket) = BindAddressConfig::AddressV6(unspecified_v6, dual_stack).bind_socket()
-            else {
+            let Ok(socket) = BindAddressConfig::AddressV6(address, dual_stack).bind_socket() else {
                 return;
             };
-            assert_eq!(Reach::of(&socket).unwrap(), expected);
+            assert_eq!(
+                Reach::of(&socket).unwrap(),
+                expected,
+                "{address} {dual_stack:?}"
+            );
+        }
+    }
+
+    /// Resolves every name to the addresses it holds.
+    #[derive(Debug)]
+    struct FixedResolver(Vec<std::net::IpAddr>);
+
+    impl DnsResolver for FixedResolver {
+        fn resolve(&self, host: &str) -> Pin<Box<dyn DnsLookupFuture>> {
+            let lookup = self.resolve_all(host);
+            Box::pin(async move { Ok(lookup.await?.into_iter().next()) })
+        }
+
+        fn resolve_all(&self, host: &str) -> Pin<Box<dyn DnsLookupAllFuture>> {
+            let port = host
+                .rsplit_once(':')
+                .and_then(|(_, port)| port.parse::<u16>().ok());
+            let addresses = self.0.clone();
+            Box::pin(async move {
+                let port = port.ok_or_else(|| std::io::Error::other("no port"))?;
+                Ok(addresses
+                    .into_iter()
+                    .map(|address| SocketAddr::new(address, port))
+                    .collect())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn address_the_socket_cannot_send_to_is_refused_at_once() {
+        use crate::config::Ipv6DualStackConfig;
+        use std::net::IpAddr;
+        use std::net::Ipv4Addr;
+        use std::net::Ipv6Addr;
+
+        let ipv4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mapped = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+        let unspecified = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0);
+        let loopback_v6 = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0);
+
+        // A socket bound to a given IPv6 address, or IPv6-only; with no handshake deadline, a
+        // client that tried the address would never end.
+        for (bind, dual_stack) in [
+            (loopback_v6, Ipv6DualStackConfig::Allow),
+            (unspecified, Ipv6DualStackConfig::Deny),
+        ] {
+            for (url, resolved) in [
+                ("https://127.0.0.1:4433/", vec![]),
+                ("https://[::ffff:127.0.0.1]:4433/", vec![]),
+                ("https://localhost:4433/", vec![ipv4]),
+                ("https://localhost:4433/", vec![mapped, ipv4]),
+            ] {
+                let config = ClientConfig::builder()
+                    .with_bind_address_v6(bind, dual_stack)
+                    .with_server_certificate_hashes([])
+                    .handshake_timeout(None)
+                    .dns_resolver(FixedResolver(resolved.clone()))
+                    .build();
+                // A host without IPv6 has nothing to check.
+                let Ok(client) = Endpoint::client(config) else {
+                    return;
+                };
+
+                let connected = tokio::time::timeout(Duration::from_secs(10), client.connect(url))
+                    .await
+                    .expect("connect ends at once");
+                assert!(
+                    matches!(connected, Err(ConnectingError::InvalidRemoteAddress(_))),
+                    "{bind} {dual_stack:?} {url} {resolved:?}: {connected:?}"
+                );
+            }
         }
     }
 

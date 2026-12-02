@@ -2520,8 +2520,17 @@ impl<F> DnsLookupAllFuture for F where F: Future<Output = std::io::Result<Vec<So
 /// [`Endpoint::connect`](crate::Endpoint::connect) calls
 /// [`resolve_all`](Self::resolve_all), and connects to the first address it returns of an
 /// address family the client's socket can send to: an IPv4 socket cannot send to IPv6
-/// addresses, nor an IPv6 socket that is IPv6-only to IPv4 ones. If none is, it uses the first
-/// address, and the connection fails.
+/// addresses, nor an IPv6 socket that is IPv6-only, or bound to a given IPv6 address, to IPv4
+/// or IPv4-mapped ones. If none is of such a family, `connect` fails at once with
+/// [`ConnectingError::InvalidRemoteAddress`](crate::error::ConnectingError::InvalidRemoteAddress).
+///
+/// Only that one address is tried, never the next. If it does not answer, as an address
+/// that drops what is sent to it does not, `connect` waits out the whole
+/// [`handshake_timeout`](ClientConfigBuilder::handshake_timeout) and fails with
+/// [`ConnectionError::TimedOut`](crate::error::ConnectionError::TimedOut). A socket bound to
+/// the unspecified IPv6 address and open to IPv4 too, as the default binding is, sends to
+/// both families, so it tries the first address resolved. Order the addresses accordingly,
+/// or bind the client to the family that reaches the server.
 pub trait DnsResolver: Debug {
     /// Resolves a domain name to one IP address.
     fn resolve(&self, host: &str) -> Pin<Box<dyn DnsLookupFuture>>;

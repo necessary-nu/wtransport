@@ -73,15 +73,10 @@ impl Certificate {
 
     /// Stores the certificate in PEM format into a file asynchronously.
     ///
-    /// If the file does not exist, it will be created. If the file exists, its contents
-    /// will be truncated before writing.
+    /// If the file does not exist, it will be created. If the file exists, it is replaced
+    /// as described in [`CertificateChain::store_pemfile`].
     pub async fn store_pemfile(&self, filepath: impl AsRef<Path>) -> std::io::Result<()> {
-        use tokio::io::AsyncWriteExt;
-
-        let mut file = tokio::fs::File::create(filepath).await?;
-        file.write_all(self.to_pem().as_bytes()).await?;
-
-        Ok(())
+        store_file(filepath.as_ref(), self.to_pem(), NewFileMode::Default).await
     }
 
     /// Returns a reference to the DER-encoded binary data of the certificate.
@@ -191,20 +186,12 @@ impl PrivateKey {
     ///
     /// On other platforms the file is truncated and written in place.
     pub async fn store_secret_pemfile(&self, filepath: impl AsRef<Path>) -> std::io::Result<()> {
-        #[cfg(unix)]
-        {
-            let filepath = filepath.as_ref().to_path_buf();
-            let pem = self.to_secret_pem();
-
-            tokio::task::spawn_blocking(move || replace_owner_only(&filepath, pem.as_bytes()))
-                .await
-                .map_err(std::io::Error::other)?
-        }
-
-        #[cfg(not(unix))]
-        {
-            tokio::fs::write(filepath, self.to_secret_pem()).await
-        }
+        store_file(
+            filepath.as_ref(),
+            self.to_secret_pem(),
+            NewFileMode::OwnerOnly,
+        )
+        .await
     }
 
     /// Returns a reference to the DER-encoded binary data of the private key.
@@ -241,20 +228,59 @@ impl PrivateKey {
     }
 }
 
-/// Replaces the file at `filepath` with a new file holding `contents` that only its owner
-/// can read and write, as described in [`PrivateKey::store_secret_pemfile`].
+/// The permissions of a file written by [`store_file`].
+#[derive(Clone, Copy, Debug)]
+enum NewFileMode {
+    /// Readable and writable by its owner only, whatever the umask.
+    OwnerOnly,
+    /// The permissions [`std::fs::File::create`] gives a new file.
+    Default,
+}
+
 #[cfg(unix)]
-fn replace_owner_only(filepath: &Path, contents: &[u8]) -> std::io::Result<()> {
+impl NewFileMode {
+    /// The mode the file is created with, before the umask applies.
+    fn creation_mode(self) -> u32 {
+        match self {
+            Self::OwnerOnly => 0o600,
+            Self::Default => 0o666,
+        }
+    }
+}
+
+/// Writes `contents` into the file at `filepath`, as described in
+/// [`CertificateChain::store_pemfile`] and, for the mode, [`PrivateKey::store_secret_pemfile`].
+async fn store_file(filepath: &Path, contents: String, mode: NewFileMode) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let filepath = filepath.to_path_buf();
+
+        tokio::task::spawn_blocking(move || replace_file(&filepath, contents.as_bytes(), mode))
+            .await
+            .map_err(std::io::Error::other)?
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+        tokio::fs::write(filepath, contents).await
+    }
+}
+
+/// Replaces the file at `filepath` with a new file holding `contents` and the permissions
+/// `mode` describes.
+#[cfg(unix)]
+fn replace_file(filepath: &Path, contents: &[u8], mode: NewFileMode) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
-    const OWNER_ONLY: u32 = 0o600;
-
-    let (path, mut file) = create_sibling(filepath, OWNER_ONLY)?;
+    let (path, mut file) = create_sibling(filepath, mode)?;
     let mut pending = PendingFile { path, kept: false };
 
-    // The umask may have narrowed the creation mode further.
-    file.set_permissions(std::fs::Permissions::from_mode(OWNER_ONLY))?;
+    if let NewFileMode::OwnerOnly = mode {
+        // The umask may have narrowed the creation mode further.
+        file.set_permissions(std::fs::Permissions::from_mode(mode.creation_mode()))?;
+    }
     file.write_all(contents)?;
     file.sync_all()?;
     drop(file);
@@ -290,7 +316,7 @@ impl Drop for PendingFile {
 #[cfg(unix)]
 fn create_sibling(
     filepath: &Path,
-    mode: u32,
+    mode: NewFileMode,
 ) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
     use std::hash::BuildHasher;
     use std::io::ErrorKind;
@@ -317,7 +343,7 @@ fn create_sibling(
         let created = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(mode)
+            .mode(mode.creation_mode())
             .open(&temp_path);
 
         match created {
@@ -381,18 +407,34 @@ impl CertificateChain {
 
     /// Stores the certificate chain in PEM format into a file asynchronously.
     ///
-    /// If the file does not exist, it will be created. If the file exists, its contents
-    /// will be truncated before writing.
+    /// If the file does not exist, it will be created. If the file exists, it is replaced.
+    ///
+    /// On Unix `filepath` names either its previous file or the complete chain, even if the
+    /// process or the system stops midway, so a concurrent reader never loads part of the
+    /// chain. The chain is written to a new file in the same directory, created with the
+    /// default permissions (mode `0666` narrowed by the umask) and synced to disk, which is
+    /// then renamed over `filepath`. Therefore:
+    ///
+    /// - the directory has to be writable, and the new file belongs to the calling user and
+    ///   has the default permissions, whatever the owner and permissions of the file it
+    ///   replaces;
+    /// - a handle already open on the previous file, and any hard link to it, keep the
+    ///   previous contents;
+    /// - if `filepath` is a symbolic link, the link itself is replaced and the file it
+    ///   points to is not written.
+    ///
+    /// If any step fails, the new file is removed and `filepath` is left as it was. The steps
+    /// run on a blocking thread that dropping the returned future does not stop, so a
+    /// cancelled call still either completes the replacement or leaves `filepath` as it was.
+    ///
+    /// On other platforms the file is truncated and written in place.
+    ///
+    /// On every platform the call returns once the whole chain is written, and reports an
+    /// error if any part of it could not be.
     pub async fn store_pemfile(&self, filepath: impl AsRef<Path>) -> std::io::Result<()> {
-        use tokio::io::AsyncWriteExt;
+        let pem = self.0.iter().map(Certificate::to_pem).collect::<String>();
 
-        let mut file = tokio::fs::File::create(filepath).await?;
-
-        for cert in self.0.iter() {
-            file.write_all(cert.to_pem().as_bytes()).await?;
-        }
-
-        Ok(())
+        store_file(filepath.as_ref(), pem, NewFileMode::Default).await
     }
 
     /// Returns a slice containing references to the certificates in the chain.
@@ -1843,14 +1885,187 @@ mod tests {
         }
     }
 
+    /// Creates a directory of its own under the system temporary directory.
+    #[cfg(unix)]
+    fn temp_dir(name: &str) -> TempPath {
+        let directory = TempPath::new(name);
+        std::fs::create_dir(&directory.0).unwrap();
+        directory
+    }
+
+    #[cfg(unix)]
+    fn entries(directory: &Path) -> Vec<String> {
+        let mut names = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    fn file_mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    mod certificate_pemfile {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        /// A certificate whose DER encoding is `byte` repeated. Storing a certificate does not
+        /// parse it.
+        fn certificate(byte: u8) -> Certificate {
+            Certificate::from_rustls_pki(CertificateDer::from(vec![byte; 600]))
+        }
+
+        fn chain(bytes: &[u8]) -> CertificateChain {
+            bytes.iter().map(|&byte| certificate(byte)).collect()
+        }
+
+        fn pem(chain: &CertificateChain) -> String {
+            chain.as_slice().iter().map(Certificate::to_pem).collect()
+        }
+
+        /// The mode [`std::fs::File::create`] gives a new file in `directory`.
+        fn default_mode(directory: &Path) -> u32 {
+            let reference = directory.join("reference");
+            std::fs::File::create(&reference).unwrap();
+            let mode = file_mode(&reference);
+            std::fs::remove_file(&reference).unwrap();
+            mode
+        }
+
+        #[tokio::test]
+        async fn handle_on_existing_file_keeps_previous_contents() {
+            use std::io::Read;
+
+            let directory = temp_dir("cert-replaced");
+            let path = directory.0.join("cert.pem");
+            let previous = "x".repeat(4096);
+            std::fs::write(&path, &previous).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let mut previous_handle = std::fs::File::open(&path).unwrap();
+
+            let stored = chain(&[1, 2]);
+            stored.store_pemfile(&path).await.unwrap();
+
+            let mut through_previous_handle = String::new();
+            previous_handle
+                .read_to_string(&mut through_previous_handle)
+                .unwrap();
+            assert_eq!(through_previous_handle, previous);
+
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), pem(&stored));
+            assert_eq!(file_mode(&path), default_mode(&directory.0));
+            assert_eq!(entries(&directory.0), ["cert.pem"]);
+        }
+
+        #[tokio::test]
+        async fn symbolic_link_is_replaced_not_written_through() {
+            let directory = temp_dir("cert-symlink");
+            let target = directory.0.join("target.pem");
+            std::fs::write(&target, "previous").unwrap();
+            let chain_link = directory.0.join("chain.pem");
+            std::os::unix::fs::symlink(&target, &chain_link).unwrap();
+            let certificate_link = directory.0.join("certificate.pem");
+            std::os::unix::fs::symlink(&target, &certificate_link).unwrap();
+
+            let stored = chain(&[1, 2]);
+            stored.store_pemfile(&chain_link).await.unwrap();
+            stored.as_slice()[0]
+                .store_pemfile(&certificate_link)
+                .await
+                .unwrap();
+
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "previous");
+            assert!(std::fs::symlink_metadata(&chain_link).unwrap().is_file());
+            assert!(std::fs::symlink_metadata(&certificate_link)
+                .unwrap()
+                .is_file());
+            assert_eq!(std::fs::read_to_string(&chain_link).unwrap(), pem(&stored));
+            assert_eq!(
+                std::fs::read_to_string(&certificate_link).unwrap(),
+                stored.as_slice()[0].to_pem()
+            );
+            assert_eq!(
+                entries(&directory.0),
+                ["certificate.pem", "chain.pem", "target.pem"]
+            );
+        }
+
+        #[tokio::test]
+        async fn readers_see_the_previous_or_the_complete_chain() {
+            use std::sync::atomic::AtomicBool;
+            use std::sync::atomic::Ordering;
+
+            let directory = temp_dir("cert-readers");
+            let path = directory.0.join("cert.pem");
+            let chains = [chain(&[1, 2]), chain(&[3, 4, 5])];
+            let pems = [pem(&chains[0]), pem(&chains[1])];
+            chains[0].store_pemfile(&path).await.unwrap();
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let reader = std::thread::spawn({
+                let path = path.clone();
+                let pems = pems.clone();
+                let stop = stop.clone();
+                move || {
+                    let mut partial_lengths = Vec::new();
+                    loop {
+                        let contents = std::fs::read_to_string(&path).unwrap();
+                        if !pems.contains(&contents) {
+                            partial_lengths.push(contents.len());
+                        }
+                        if stop.load(Ordering::Relaxed) {
+                            return partial_lengths;
+                        }
+                    }
+                }
+            });
+
+            for round in 0..40 {
+                let index = round % 2;
+                chains[index].store_pemfile(&path).await.unwrap();
+                assert_eq!(
+                    std::fs::read_to_string(&path).unwrap(),
+                    pems[index],
+                    "round {round}"
+                );
+            }
+
+            stop.store(true, Ordering::Relaxed);
+            let partial_lengths = reader.join().unwrap();
+            assert!(
+                partial_lengths.is_empty(),
+                "lengths of partial chains read: {partial_lengths:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn failed_replace_removes_the_new_file() {
+            let directory = temp_dir("cert-failed");
+            // A file cannot be renamed over a directory.
+            let path = directory.0.join("cert.pem");
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("inside"), "kept").unwrap();
+
+            assert!(chain(&[1]).store_pemfile(&path).await.is_err());
+
+            assert_eq!(entries(&directory.0), ["cert.pem"]);
+            assert_eq!(
+                std::fs::read_to_string(path.join("inside")).unwrap(),
+                "kept"
+            );
+        }
+    }
+
     #[cfg(unix)]
     mod secret_pemfile {
         use super::*;
         use std::os::unix::fs::PermissionsExt;
-
-        fn file_mode(path: &Path) -> u32 {
-            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
-        }
 
         #[tokio::test]
         async fn new_file_is_owner_only() {
@@ -1883,22 +2098,6 @@ mod tests {
                 std::fs::read_to_string(&path.0).unwrap(),
                 key.to_secret_pem()
             );
-        }
-
-        /// Creates a directory of its own under the system temporary directory.
-        fn temp_dir(name: &str) -> TempPath {
-            let directory = TempPath::new(name);
-            std::fs::create_dir(&directory.0).unwrap();
-            directory
-        }
-
-        fn entries(directory: &Path) -> Vec<String> {
-            let mut names = std::fs::read_dir(directory)
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-                .collect::<Vec<_>>();
-            names.sort();
-            names
         }
 
         #[tokio::test]

@@ -623,6 +623,15 @@ mod worker {
                 FrameKind::Headers => {
                     let headers = match Headers::with_frame(&first_frame) {
                         Ok(headers) => headers,
+                        // A malformed message is a stream error (RFC 9114 §4.1.2); a field
+                        // section that QPACK fails to decode stays a connection error.
+                        Err(ErrorCode::Message) => {
+                            debug!("Malformed request headers: stream rejected");
+                            stream
+                                .stop(ErrorCode::Message.to_code())
+                                .expect("Stream not already stopped");
+                            return Ok(());
+                        }
                         Err(error_code) => return Err(DriverError::Proto(error_code)),
                     };
 
@@ -725,9 +734,13 @@ pub(crate) mod utils;
 mod tests {
     use super::worker::H3_INTERNAL_ERROR;
     use super::*;
+    use crate::driver::utils::varint_w2q;
+    use crate::test_utils::open_client_control_stream;
     use crate::test_utils::quic_connection_pair;
     use crate::test_utils::session_pair;
+    use std::borrow::Cow;
     use std::time::Duration;
+    use wtransport_proto::qpack::Encoder;
 
     /// Checks that a driver whose worker is gone reports an error, and that both ends of
     /// the QUIC connection see it closed.
@@ -813,5 +826,86 @@ mod tests {
             Err(SendDatagramError::UnsupportedByPeer)
         );
         assert_eq!(client_connection.max_datagram_size(), None);
+    }
+
+    /// Opens a bidirectional stream on `connection` and writes on it a HEADERS frame of
+    /// `field_lines`, encoded as they are.
+    async fn send_headers(
+        connection: &quinn::Connection,
+        field_lines: &[(&str, &str)],
+    ) -> (quinn::SendStream, quinn::RecvStream) {
+        let payload = Encoder::encode(field_lines.iter().copied());
+        send_headers_payload(connection, payload.into_vec()).await
+    }
+
+    /// Opens a bidirectional stream on `connection` and writes on it a HEADERS frame of
+    /// `payload`.
+    async fn send_headers_payload(
+        connection: &quinn::Connection,
+        payload: Vec<u8>,
+    ) -> (quinn::SendStream, quinn::RecvStream) {
+        let mut buffer = Vec::new();
+        Frame::new_headers(Cow::Owned(payload))
+            .write(&mut buffer)
+            .unwrap();
+
+        let (mut send, recv) = connection.open_bi().await.unwrap();
+        send.write_all(&buffer).await.unwrap();
+        (send, recv)
+    }
+
+    #[tokio::test]
+    async fn undecodable_request_headers_close_the_connection() {
+        let (quic_connection, client_connection) =
+            quic_connection_pair(quinn::TransportConfig::default()).await;
+        let _driver = Driver::init(quic_connection);
+        let _control = open_client_control_stream(&client_connection).await;
+
+        // A field line that refers to the dynamic table, which the decoder does not support.
+        let _streams = send_headers_payload(&client_connection, vec![0x00, 0x00, 0x80]).await;
+
+        let reason = tokio::time::timeout(Duration::from_secs(2), client_connection.closed())
+            .await
+            .unwrap();
+        assert!(matches!(
+            reason,
+            quinn::ConnectionError::ApplicationClosed(close)
+                if close.error_code == varint_w2q(ErrorCode::Decompression.to_code())
+        ));
+    }
+
+    #[tokio::test]
+    async fn malformed_request_headers_stop_only_their_stream() {
+        let (quic_connection, client_connection) =
+            quic_connection_pair(quinn::TransportConfig::default()).await;
+        let driver = Driver::init(quic_connection.clone());
+        let _control = open_client_control_stream(&client_connection).await;
+
+        let connect = [
+            (":method", "CONNECT"),
+            (":scheme", "https"),
+            (":protocol", "webtransport"),
+            (":authority", "localhost"),
+            (":path", "/session"),
+        ];
+        let duplicated_path = [connect.as_slice(), &[(":path", "/admin")]].concat();
+
+        let (malformed, _malformed_response) =
+            send_headers(&client_connection, &duplicated_path).await;
+        let code = tokio::time::timeout(Duration::from_secs(2), malformed.stopped())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(code, Some(varint_w2q(ErrorCode::Message.to_code())));
+        assert_eq!(client_connection.close_reason(), None);
+
+        let (_request, _response) = send_headers(&client_connection, &connect).await;
+        let session = tokio::time::timeout(Duration::from_secs(2), driver.accept_session())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.request().path(), "/session");
+        assert_eq!(quic_connection.close_reason(), None);
+        assert_eq!(client_connection.close_reason(), None);
     }
 }

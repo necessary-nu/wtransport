@@ -103,6 +103,7 @@ mod tests {
     use crate::Endpoint;
     use std::borrow::Cow;
     use std::net::SocketAddr;
+    use std::sync::Arc;
     use std::time::Duration;
     use wtransport_proto::bytes::BytesWriter;
     use wtransport_proto::error::ErrorCode;
@@ -303,16 +304,19 @@ mod tests {
     async fn uni_stream_ended_inside_its_header_is_ignored() {
         let identity = Identity::self_signed(["localhost"]).unwrap();
         let client = plain_quic_client(identity.certificate_chain(), Default::default());
-        // Room for the client's control stream and one more.
-        let server = Endpoint::server(
-            ServerConfig::builder()
-                .with_bind_address(SocketAddr::from(([127, 0, 0, 1], 0)))
-                .with_identity(identity)
-                .unwrap()
-                .max_concurrent_uni_streams(2)
-                .build(),
-        )
-        .unwrap();
+        // Room for the client's control stream and one more. The builder raises a limit below
+        // the three streams HTTP/3 needs, so the transport is set directly.
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_concurrent_uni_streams(2u32.into());
+        let mut server_config = ServerConfig::builder()
+            .with_bind_address(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .with_identity(identity)
+            .unwrap()
+            .build();
+        server_config
+            .quic_config
+            .transport_config(Arc::new(transport));
+        let server = Endpoint::server(server_config).unwrap();
         let address = server.local_addr().unwrap();
 
         // Inside the stream type; right after the WebTransport type; inside the session ID.

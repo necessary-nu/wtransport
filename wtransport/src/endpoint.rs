@@ -1721,6 +1721,43 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "quinn")]
+    #[tokio::test]
+    async fn unsupported_quic_version_is_an_error() {
+        let (server, certificate_chain) = server_with_handshake_timeout(None);
+        let url = format!("https://{}/", server.local_addr().unwrap());
+        let config = || {
+            ClientConfig::builder()
+                .with_bind_address(loopback())
+                .with_server_certificate_hashes([certificate_chain.as_slice()[0].hash()])
+                .build()
+        };
+
+        // QUIC version 2, which quinn does not support; then a list of supported versions
+        // without the client's version.
+        let mut version_2 = config();
+        version_2.quic_config_mut().version(0x6b33_43cf);
+        let mut draft_29_only = config();
+        draft_29_only
+            .quic_endpoint_config_mut()
+            .supported_versions(vec![0xff00_001d]);
+
+        for config in [version_2, draft_29_only] {
+            let client = Endpoint::client(config).unwrap();
+            let url = url.clone();
+            let connected = tokio::spawn(async move { client.connect(url).await });
+            let connected = tokio::time::timeout(Duration::from_secs(2), connected)
+                .await
+                .expect("connect ends at once")
+                .expect("connect does not panic");
+
+            assert!(
+                matches!(connected, Err(ConnectingError::InvalidQuicConfig(_))),
+                "{connected:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn client_can_read_connect_response_headers() {
         let identity = Identity::self_signed(["localhost"]).unwrap();

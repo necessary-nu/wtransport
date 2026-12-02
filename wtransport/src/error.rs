@@ -123,6 +123,14 @@ pub enum ConnectingError {
     /// Examples include attempting to connect to port 0, or using an inappropriate address family.
     #[error("invalid remote address: {0}")]
     InvalidRemoteAddress(SocketAddr),
+
+    /// The client's QUIC configuration cannot open a connection, for the reason given, such as
+    /// a QUIC version that is not among those its endpoint configuration supports.
+    ///
+    /// Only a configuration changed through the `quinn` feature, with `quic_config_mut`,
+    /// `quic_endpoint_config_mut` or `build_with_quic_config`, gets here.
+    #[error("invalid QUIC configuration: {0}")]
+    InvalidQuicConfig(String),
 }
 
 impl ConnectingError {
@@ -148,11 +156,9 @@ impl ConnectingError {
             quinn::ConnectError::InvalidRemoteAddress(socket_addr) => {
                 ConnectingError::InvalidRemoteAddress(socket_addr)
             }
-            quinn::ConnectError::NoDefaultClientConfig => {
-                unreachable!("quic client config is internally provided")
-            }
-            quinn::ConnectError::UnsupportedVersion => {
-                unreachable!("quic version is internally configured")
+            error @ (quinn::ConnectError::NoDefaultClientConfig
+            | quinn::ConnectError::UnsupportedVersion) => {
+                ConnectingError::InvalidQuicConfig(error.to_string())
             }
         }
     }
@@ -549,6 +555,20 @@ mod tests {
             for rendered in render_reason_everywhere(&format!("a{c}b")) {
                 assert_eq!(rendered, format!("a{c}b"), "U+{:04X}", u32::from(c));
             }
+        }
+    }
+
+    #[test]
+    fn quic_configuration_errors_are_errors() {
+        for error in [
+            quinn::ConnectError::UnsupportedVersion,
+            quinn::ConnectError::NoDefaultClientConfig,
+        ] {
+            let message = error.to_string();
+            assert!(matches!(
+                ConnectingError::with_connect_error(error),
+                ConnectingError::InvalidQuicConfig(reason) if reason == message
+            ));
         }
     }
 

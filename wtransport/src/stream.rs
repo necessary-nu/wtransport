@@ -70,7 +70,9 @@ pub const RESET_ON_DROP_CODE: VarInt = match VarInt::try_from_u64(0x52e4_a40f_a8
 /// A `SendStream` dropped before that is [reset](Self::reset), discarding any data not yet
 /// delivered, and the peer reads [`StreamReadError::Reset`] instead of a clean end. A writer that
 /// is cancelled part way through a message (a timeout, an aborted task, an early return through
-/// `?`) therefore cannot pass a truncated message off as a complete one.
+/// `?`) therefore cannot pass a truncated message off as a complete one, provided that its
+/// stream is then dropped or reset, not written to again or finished (see
+/// [Cancel safety](Self#cancel-safety)).
 ///
 /// That reset carries [`RESET_ON_DROP_CODE`], which is WebTransport application error code 0:
 /// a browser or another WebTransport implementation reads it as a stream error with code 0, and
@@ -133,6 +135,20 @@ pub const RESET_ON_DROP_CODE: VarInt = match VarInt::try_from_u64(0x52e4_a40f_a8
 /// # }
 /// ```
 ///
+/// # Cancel safety
+///
+/// [`write`](Self::write) is cancel safe: if its future is dropped before it completes, it has
+/// written nothing. [`write_all`](Self::write_all) is not: a future dropped part way may have
+/// written any prefix of the buffer, and nothing says how long a prefix. Writing the message
+/// again would send that prefix twice, and finishing the stream would end it cleanly after a
+/// truncated message. A stream whose `write_all` was cancelled should be [reset](Self::reset)
+/// or dropped, which resets it, and not reused. The same holds through
+/// [`AsyncWriteExt`](tokio::io::AsyncWriteExt): its `write` is cancel safe and its `write_all`
+/// is not.
+///
+/// [`finish`](Self::finish) finishes the stream when its future is first polled, whether or not
+/// the future is then dropped, and calling it again waits for the peer's acknowledgement anew.
+///
 /// # Writing through `AsyncWrite`
 ///
 /// The [`AsyncWrite`](tokio::io::AsyncWrite) implementation, which [`BiStream`] shares, fails
@@ -180,6 +196,8 @@ impl SendStream {
     /// Returns [`StreamWriteError::Closed`] once the stream has been [finished](Self::finish) or
     /// [reset](Self::reset), [`StreamWriteError::Stopped`] once the peer has stopped it, and
     /// [`StreamWriteError::NotConnected`] only if the connection is lost.
+    ///
+    /// This method is cancel safe (see [Cancel safety](Self#cancel-safety)).
     #[inline(always)]
     pub async fn write(&mut self, buf: &[u8]) -> Result<usize, StreamWriteError> {
         self.stream.write(buf).await
@@ -193,6 +211,9 @@ impl SendStream {
     /// Fails as [`write`](Self::write) does: with [`StreamWriteError::Closed`] once the stream has
     /// been finished or reset, [`StreamWriteError::Stopped`] once the peer has stopped it, and
     /// [`StreamWriteError::NotConnected`] only if the connection is lost.
+    ///
+    /// This method is not cancel safe: reset or drop a stream whose `write_all` was cancelled
+    /// rather than reuse it (see [Cancel safety](Self#cancel-safety)).
     #[inline(always)]
     pub async fn write_all(&mut self, buf: &[u8]) -> Result<(), StreamWriteError> {
         self.stream.write_all(buf).await
@@ -337,6 +358,17 @@ impl SendStream {
 /// QUIC stream reached through `quic_stream_mut` are not covered: quinn reports a reset to one
 /// read and a clean end of the stream to the reads after it.
 ///
+/// # Cancel safety
+///
+/// [`read`](Self::read) is cancel safe: if its future is dropped before it completes, it has
+/// taken nothing from the stream, so a deadline such as [`tokio::time::timeout`] on a read
+/// loses no data. [`read_exact`](Self::read_exact) is not: a future dropped part way may have
+/// taken bytes from the stream into the buffer, and nothing says how many. The next read starts
+/// after them, part way through whatever they belonged to. A stream whose `read_exact` was
+/// cancelled should be [stopped](Self::stop) or dropped, which stops it, and not reused. The
+/// same holds through [`AsyncReadExt`](tokio::io::AsyncReadExt): its `read` is cancel safe and
+/// its `read_exact` is not.
+///
 /// # Dropping
 ///
 /// A `RecvStream` dropped before a read has returned the end of the stream, or the peer's
@@ -359,6 +391,8 @@ impl RecvStream {
     /// On success, returns the number of bytes read into `buf`, or `None` once the peer has
     /// finished the stream and every byte has been read. A failed read is final (see
     /// [Errors are final](Self#errors-are-final)).
+    ///
+    /// This method is cancel safe (see [Cancel safety](Self#cancel-safety)).
     #[inline(always)]
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>, StreamReadError> {
         self.0.read(buf).await
@@ -369,6 +403,9 @@ impl RecvStream {
     /// If the stream terminates before the entire length has been read, it
     /// returns [`StreamReadExactError::FinishedEarly`]. A failed read is final (see
     /// [Errors are final](Self#errors-are-final)).
+    ///
+    /// This method is not cancel safe: stop or drop a stream whose `read_exact` was cancelled
+    /// rather than reuse it (see [Cancel safety](Self#cancel-safety)).
     pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), StreamReadExactError> {
         self.0.read_exact(buf).await
     }
@@ -413,7 +450,10 @@ impl RecvStream {
 /// [`AsyncWrite`](tokio::io::AsyncWrite) or [finished](SendStream::finish), dropping the
 /// `BiStream` resets it (see [Ending the stream](SendStream#ending-the-stream)). Writing to it
 /// fails as writing to a `SendStream` does (see
-/// [Writing through `AsyncWrite`](SendStream#writing-through-asyncwrite)).
+/// [Writing through `AsyncWrite`](SendStream#writing-through-asyncwrite)), and its reads and
+/// writes are as cancel safe as its halves' are (see
+/// [`SendStream`'s cancel safety](SendStream#cancel-safety) and
+/// [`RecvStream`'s](RecvStream#cancel-safety)).
 ///
 /// # Examples
 ///

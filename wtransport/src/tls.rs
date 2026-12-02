@@ -1029,6 +1029,18 @@ pub mod client {
         config
     }
 
+    /// Without the `dangerous-configuration` feature, `NoServerVerification`, which turns
+    /// certificate verification off, does not exist:
+    ///
+    /// ```compile_fail,E0432
+    /// use wtransport::tls::client::NoServerVerification;
+    /// ```
+    ///
+    /// This test exists only in runs without the feature, such as `cargo test` with the
+    /// default features.
+    #[cfg(all(doctest, not(feature = "dangerous-configuration")))]
+    pub struct NoServerVerificationNeedsTheFeature;
+
     /// A custom **insecure** [`ServerCertVerifier`] implementation.
     ///
     /// This verifier is configured to skip all server's certificate validation.

@@ -80,6 +80,9 @@ impl ConnectionError {
 #[derive(thiserror::Error, Debug)]
 pub enum ConnectingError {
     /// URL provided for connection is not valid.
+    ///
+    /// The message says what is wrong with the URL and never quotes it, so a token in its
+    /// query or userinfo stays out of it.
     #[error("invalid URL: {0}")]
     InvalidUrl(String),
 

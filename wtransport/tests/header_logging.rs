@@ -1,6 +1,7 @@
-//! Header values carry credentials such as Authorization and Cookie, so none may reach the
-//! log: not as text, and not inside a frame or a byte buffer printed with `{:?}`. What the log
-//! does say about a refused request is the rule it broke.
+//! Header values carry credentials such as Authorization and Cookie, and the query of the URL
+//! often carries a token, as browsers cannot set headers on a WebTransport session, so none
+//! may reach the log: not as text, and not inside a frame or a byte buffer printed with `{:?}`.
+//! What the log does say about a refused request is the rule it broke.
 //!
 //! A test binary of its own, because the subscriber has to be the global default: one set for
 //! a single thread misses events on callsites that other tests' threads registered first. The
@@ -35,6 +36,9 @@ const HEADERS: [(&str, &str, &str); 2] = [
     ("authorization", "Bearer zzsecrettoken", "zzsecrettoken"),
     ("cookie", "session=zzsessioncookie", "zzsessioncookie"),
 ];
+
+/// The path and query of the URL, and the part of it that must not be logged in any form.
+const PATH: (&str, &str, &str) = (":path", "/ledger?access_token=zzquerytoken", "zzquerytoken");
 
 /// Writes the fields of every span and event, at every level, to `log`.
 struct Capture {
@@ -121,28 +125,36 @@ async fn header_values_never_reach_the_log() {
     )
     .unwrap();
 
-    let mut options = ConnectOptions::builder(format!("https://{}/", server.local_addr().unwrap()));
+    let url = format!("https://{}{}", server.local_addr().unwrap(), PATH.1);
+    let mut options = ConnectOptions::builder(url);
     for (name, value, _) in HEADERS {
         options = options.add_header(name, value).unwrap();
     }
+    let options = options.build();
+    // As an application might, for its own log.
+    tracing::debug!(?options, "connecting");
+
     let server_side = async {
         let request = server.accept().await.unwrap().await.unwrap();
         assert_eq!(request.headers().get("Authorization"), Some(HEADERS[0].1));
+        assert_eq!(request.path(), PATH.1);
         request.accept().await.unwrap()
     };
     let (_server_connection, client_connection) =
         tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(server_side, client.connect(options.build()))
+            tokio::join!(server_side, client.connect(options))
         })
         .await
         .unwrap();
     client_connection.unwrap();
 
     let log = log.lock().unwrap().clone();
-    // The names are logged, so the log did capture the request.
+    // The names are logged, and so is the URL without its query, so the log did capture the
+    // request and the options.
     assert!(log.contains("authorization"), "{log}");
+    assert!(log.contains("/ledger?<redacted>"), "{log}");
 
-    for (name, value, secret) in HEADERS {
+    for (name, value, secret) in HEADERS.into_iter().chain([PATH]) {
         assert!(!log.contains(secret), "{secret} logged:\n{log}");
 
         // The end of the value as QPACK encodes it in the request, which a logged HEADERS

@@ -7,6 +7,9 @@ use std::net::Ipv6Addr;
 use url::Url;
 
 /// Error when parsing URL.
+///
+/// It names what is wrong with the URL and never quotes it, so a token in its query or
+/// userinfo stays out of the message.
 #[derive(Debug, thiserror::Error)]
 pub enum UrlParseError {
     /// Missing host part in the URL.
@@ -133,6 +136,9 @@ pub enum HeadersParseError {
 }
 
 /// A CONNECT WebTransport request.
+///
+/// [`Debug`](std::fmt::Debug) shows the field names only, as that of [`Headers`] does, so
+/// neither credentials in the fields nor a token in the query of `:path` are printed.
 #[derive(Debug)]
 pub struct SessionRequest(Headers);
 
@@ -628,6 +634,30 @@ mod tests {
     fn not_https() {
         let error = SessionRequest::new("http://localhost:4433");
         assert!(matches!(error, Err(UrlParseError::SchemeNotHttps)));
+    }
+
+    /// A query may carry a token, so neither a request nor a refusal of its URL prints it.
+    #[test]
+    fn query_is_not_printed() {
+        let request = SessionRequest::new("https://localhost/s?access_token=zzsecret").unwrap();
+        assert_eq!(request.path(), "/s?access_token=zzsecret");
+        for printed in [format!("{request:?}"), format!("{request:#?}")] {
+            assert!(printed.contains(":path"), "{printed}");
+            assert!(!printed.contains("zzsecret"), "{printed}");
+        }
+
+        let long_path = "a".repeat(MAX_FIELD_SECTION_SIZE);
+        for url in [
+            "http://localhost/?access_token=zzsecret".to_string(),
+            "https://localhost:99999/?access_token=zzsecret".to_string(),
+            "https://a{b}/?access_token=zzsecret".to_string(),
+            format!("https://localhost/{long_path}?access_token=zzsecret"),
+        ] {
+            let error = SessionRequest::new(&url).unwrap_err();
+            for printed in [error.to_string(), format!("{error:?}")] {
+                assert!(!printed.contains("zzsecret"), "{url}: {printed}");
+            }
+        }
     }
 
     #[test]

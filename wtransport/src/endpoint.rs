@@ -606,9 +606,11 @@ impl Endpoint<endpoint_side::Client> {
 /// # }
 /// ```
 ///
-/// [`Debug`](fmt::Debug) leaves out what may be credentials: the URL's userinfo, and the values
-/// of the additional headers. It prints the URL's path and query as they are, so a token
-/// carried in the query, such as `?access_token=...`, reaches whatever logs the options.
+/// [`Debug`](fmt::Debug) leaves out what may be credentials: the URL's userinfo, its query and
+/// its fragment, and the values of the additional headers. A query is printed as
+/// `?<redacted>`, so a token carried in it, such as `?access_token=...`, stays out of whatever
+/// logs the options: browsers cannot set headers on a WebTransport session, so servers often
+/// take tokens there. The path is printed as it is. [`url`](Self::url) returns the URL whole.
 #[derive(Clone)]
 pub struct ConnectOptions {
     url: String,
@@ -618,17 +620,20 @@ pub struct ConnectOptions {
 impl fmt::Debug for ConnectOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConnectOptions")
-            .field("url", &UrlWithoutUserinfo(&self.url))
+            .field("url", &RedactedUrl(&self.url))
             .field("additional_headers", &self.additional_headers)
             .finish()
     }
 }
 
-/// A URL printed without its userinfo, or not at all if it does not parse, since the text
-/// that would have been userinfo cannot then be told apart.
-struct UrlWithoutUserinfo<'a>(&'a str);
+/// A URL printed without its userinfo, query or fragment, with [`REDACTED_QUERY`] in place of
+/// a query; or not at all if it does not parse, since the text that would have been userinfo
+/// or query cannot then be told apart.
+struct RedactedUrl<'a>(&'a str);
 
-impl fmt::Debug for UrlWithoutUserinfo<'_> {
+const REDACTED_QUERY: &str = "?<redacted>";
+
+impl fmt::Debug for RedactedUrl<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Ok(mut url) = Url::parse(self.0) else {
             return f.write_str("<unparsable URL>");
@@ -638,7 +643,16 @@ impl fmt::Debug for UrlWithoutUserinfo<'_> {
             return f.write_str("<URL without a host>");
         }
 
-        fmt::Debug::fmt(url.as_str(), f)
+        let has_query = url.query().is_some();
+        url.set_query(None);
+        url.set_fragment(None);
+
+        let mut printed = String::from(url);
+        if has_query {
+            printed.push_str(REDACTED_QUERY);
+        }
+
+        fmt::Debug::fmt(printed.as_str(), f)
     }
 }
 
@@ -1040,6 +1054,9 @@ impl SessionRequest {
     }
 
     /// Returns the `:path` field of the request.
+    ///
+    /// It holds the query too, where clients that cannot set headers, such as browsers, put
+    /// tokens, so it may carry a credential: this crate never logs it.
     ///
     /// It is as the client sent it, neither percent-decoded nor normalised, and it may start
     /// with `//`. Do not resolve it against a base URL, for example with `Url::join`:
@@ -2130,29 +2147,76 @@ mod tests {
 
     #[test]
     fn connect_options_debug_leaves_out_credentials() {
-        let options = ConnectOptions::builder("https://alice:s3cret@example.com:4433/s?room=1")
-            .add_header("Authorization", "Bearer TOKEN-123")
-            .unwrap()
-            .build();
+        let options = ConnectOptions::builder(
+            "https://alice:s3cret@example.com:4433/s?access_token=QUERY-456#frag-789",
+        )
+        .add_header("Authorization", "Bearer TOKEN-123")
+        .unwrap()
+        .build();
         for printed in [format!("{options:?}"), format!("{options:#?}")] {
             assert!(
-                printed.contains("\"https://example.com:4433/s?room=1\""),
+                printed.contains("\"https://example.com:4433/s?<redacted>\""),
                 "{printed}"
             );
             assert!(printed.contains("authorization"), "{printed}");
-            for secret in ["alice", "s3cret", "TOKEN-123"] {
+            for secret in [
+                "alice",
+                "s3cret",
+                "TOKEN-123",
+                "access_token",
+                "QUERY-456",
+                "789",
+            ] {
                 assert!(!printed.contains(secret), "{secret} printed: {printed}");
             }
         }
 
-        for url in [
-            "https://alice@example.com/",
-            "https://alice:s3cret@exa mple.com/",
-            "mailto:alice:s3cret@example.com",
+        for (url, expected) in [
+            ("https://example.com/s", "\"https://example.com/s\""),
+            (
+                "https://example.com/s?",
+                "\"https://example.com/s?<redacted>\"",
+            ),
+            ("https://example.com/s#zz", "\"https://example.com/s\""),
+            ("https://example.com/s#?zz", "\"https://example.com/s\""),
+            (
+                "https://example.com/s?a#zz?b",
+                "\"https://example.com/s?<redacted>\"",
+            ),
+            (
+                "https://alice@example.com/?zz",
+                "\"https://example.com/?<redacted>\"",
+            ),
+            ("https://alice:s3cret@exa mple.com/?zz", "<unparsable URL>"),
+            ("mailto:alice:s3cret@example.com?zz", "<URL without a host>"),
         ] {
             let printed = format!("{:?}", ConnectOptions::builder(url).build());
-            assert!(!printed.contains("alice"), "{printed}");
-            assert!(!printed.contains("s3cret"), "{printed}");
+            assert!(printed.contains(expected), "{url}: {printed}");
+            for secret in ["alice", "s3cret", "zz"] {
+                assert!(!printed.contains(secret), "{url}: {printed}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_errors_leave_out_the_query() {
+        let client = client_that_never_resolves();
+        let long_path = "a".repeat(MAX_FIELD_SECTION_SIZE);
+
+        for url in [
+            "http://localhost/?access_token=zzsecret".to_string(),
+            "https://localhost:99999/?access_token=zzsecret".to_string(),
+            "https://a{b}/?access_token=zzsecret".to_string(),
+            format!("https://localhost/{long_path}?access_token=zzsecret"),
+        ] {
+            let connected = tokio::time::timeout(Duration::from_secs(2), client.connect(&url))
+                .await
+                .expect("the URL is refused at once");
+            let error = connected.expect_err("the URL is refused");
+
+            for printed in [error.to_string(), format!("{error:?}")] {
+                assert!(!printed.contains("zzsecret"), "{url}: {printed}");
+            }
         }
     }
 

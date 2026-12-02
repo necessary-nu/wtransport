@@ -1,8 +1,12 @@
 use error::InvalidCertificate;
 use error::InvalidDigest;
+use error::InvalidIdentity;
 use error::PemLoadError;
 use pem::encode as pem_encode;
 use pem::Pem;
+use rustls::crypto::CryptoProvider;
+use rustls::sign::CertifiedKey;
+use rustls::InconsistentKeys;
 use rustls::RootCertStore;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::CertificateDer;
@@ -331,14 +335,77 @@ pub struct Identity {
 
 impl Identity {
     /// Constructs a new `Identity` with the given certificate chain and private key.
-    pub fn new(certificate_chain: CertificateChain, private_key: PrivateKey) -> Self {
+    ///
+    /// The first certificate of the chain is the end-entity certificate, the one whose
+    /// public key `private_key` belongs to.
+    ///
+    /// Returns an [`InvalidIdentity`] error if the chain is empty, if the crypto provider of
+    /// this crate cannot load the private key, or if the private key does not match the
+    /// end-entity certificate. This is the check rustls applies when it installs a single
+    /// certificate chain and private key, so a server configuration can always be built from
+    /// the returned identity (see
+    /// [`ServerConfigBuilder::with_identity`](crate::config::ServerConfigBuilder::with_identity)).
+    pub fn new(
+        certificate_chain: CertificateChain,
+        private_key: PrivateKey,
+    ) -> Result<Self, InvalidIdentity> {
+        let identity = Self::new_unchecked(certificate_chain, private_key);
+        identity.certified_key(&default_crypto_provider())?;
+        Ok(identity)
+    }
+
+    /// Constructs an `Identity` from a certificate chain and private key already known to
+    /// pass the checks of [`Identity::new`].
+    fn new_unchecked(certificate_chain: CertificateChain, private_key: PrivateKey) -> Self {
         Self {
             certificate_chain,
             private_key,
         }
     }
 
+    /// Pairs the certificate chain with the private key as `provider` loads it.
+    ///
+    /// This is what [`CertifiedKey::from_der`] checks, which rustls runs to install a single
+    /// certificate chain and key, except that an empty chain is refused even when `provider`
+    /// cannot derive the public key of the private key to compare.
+    fn certified_key(&self, provider: &CryptoProvider) -> Result<CertifiedKey, InvalidIdentity> {
+        if self.certificate_chain.0.is_empty() {
+            return Err(InvalidIdentity::EmptyChain);
+        }
+
+        let signing_key = provider
+            .key_provider
+            .load_private_key(self.private_key.0.clone_key())
+            .map_err(|error| InvalidIdentity::InvalidPrivateKey(error.to_string()))?;
+
+        let certified_key = CertifiedKey::new(
+            self.certificate_chain
+                .0
+                .iter()
+                .map(|certificate| certificate.0.clone())
+                .collect(),
+            signing_key,
+        );
+
+        match certified_key.keys_match() {
+            Ok(()) | Err(rustls::Error::InconsistentKeys(InconsistentKeys::Unknown)) => {
+                Ok(certified_key)
+            }
+            Err(rustls::Error::InconsistentKeys(InconsistentKeys::KeyMismatch)) => {
+                Err(InvalidIdentity::KeyMismatch)
+            }
+            Err(error) => Err(InvalidIdentity::InvalidEndEntityCertificate(
+                InvalidCertificate(error.to_string()),
+            )),
+        }
+    }
+
     /// Loads an identity from PEM-encoded certificate and private key files.
+    ///
+    /// The certificate chain and private key are checked as by [`Identity::new`]: if they do
+    /// not form a valid identity, [`PemLoadError::InvalidIdentity`] is returned. A
+    /// certificate file with no certificate section yields an empty chain, which is refused
+    /// with [`InvalidIdentity::EmptyChain`].
     pub async fn load_pemfiles(
         cert_pemfile: impl AsRef<Path>,
         private_key_pemfile: impl AsRef<Path>,
@@ -346,7 +413,7 @@ impl Identity {
         let certificate_chain = CertificateChain::load_pemfile(cert_pemfile).await?;
         let private_key = PrivateKey::load_pemfile(private_key_pemfile).await?;
 
-        Ok(Self::new(certificate_chain, private_key))
+        Ok(Self::new(certificate_chain, private_key)?)
     }
 
     /// Generates a self-signed certificate and private key for new identity.
@@ -446,7 +513,7 @@ impl Identity {
     /// specifically the inner *private key*, is not cloned inadvertently.
     /// Implementing `Clone` directly could potentially lead to unintended cloning of sensitive data.
     pub fn clone_identity(&self) -> Self {
-        Self::new(self.certificate_chain.clone(), self.private_key.clone_key())
+        Self::new_unchecked(self.certificate_chain.clone(), self.private_key.clone_key())
     }
 }
 
@@ -658,7 +725,7 @@ pub fn build_native_cert_store() -> RootCertStore {
     root_store
 }
 
-fn default_crypto_provider() -> rustls::crypto::CryptoProvider {
+fn default_crypto_provider() -> CryptoProvider {
     #[cfg(feature = "ring")]
     {
         rustls::crypto::ring::default_provider()
@@ -673,6 +740,7 @@ fn default_crypto_provider() -> rustls::crypto::CryptoProvider {
 /// TLS configurations and utilities server-side.
 pub mod server {
     use super::*;
+    use rustls::sign::SingleCertAndKey;
     use rustls::ServerConfig as TlsServerConfig;
 
     /// Builds a default TLS server configuration with safe defaults.
@@ -685,29 +753,27 @@ pub mod server {
     ///
     /// # Arguments
     ///
-    /// - `identity`: A reference to the identity containing the certificate chain and private key.
-    pub fn build_default_tls_config(identity: Identity) -> TlsServerConfig {
+    /// - `identity`: The identity containing the certificate chain and private key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`InvalidIdentity`] error if the certificate chain and private key of
+    /// `identity` fail the checks described in [`Identity::new`].
+    pub fn build_default_tls_config(
+        identity: Identity,
+    ) -> Result<TlsServerConfig, InvalidIdentity> {
         let provider = Arc::new(default_crypto_provider());
-
-        let certificates = identity
-            .certificate_chain
-            .0
-            .into_iter()
-            .map(|cert| cert.0)
-            .collect();
-
-        let private_key = identity.private_key.0;
+        let certified_key = identity.certified_key(&provider)?;
 
         let mut tls_config = TlsServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .expect("valid version")
             .with_no_client_auth()
-            .with_single_cert(certificates, private_key)
-            .expect("Certificate and private key should be already validated");
+            .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified_key)));
 
         tls_config.alpn_protocols = [WEBTRANSPORT_ALPN.to_vec()].to_vec();
 
-        tls_config
+        Ok(tls_config)
     }
 }
 
@@ -991,6 +1057,31 @@ pub mod error {
     #[error("cannot parse string as sha256 digest")]
     pub struct InvalidDigest;
 
+    /// A certificate chain and private key that do not form a usable TLS identity.
+    ///
+    /// See [`Identity::new`](super::Identity::new).
+    #[derive(Debug, thiserror::Error)]
+    pub enum InvalidIdentity {
+        /// The certificate chain holds no certificate.
+        #[error("the certificate chain holds no certificate")]
+        EmptyChain,
+
+        /// The crypto provider cannot load the private key: its encoding is malformed, or
+        /// it uses an algorithm the provider does not support.
+        #[error("the private key cannot be loaded: {0}")]
+        InvalidPrivateKey(String),
+
+        /// The private key does not belong to the public key of the end-entity certificate,
+        /// the first certificate of the chain.
+        #[error("the private key does not match the end-entity certificate")]
+        KeyMismatch,
+
+        /// The end-entity certificate cannot be parsed, so its public key cannot be compared
+        /// with the private key.
+        #[error("invalid end-entity certificate: {0}")]
+        InvalidEndEntityCertificate(InvalidCertificate),
+    }
+
     /// Error during PEM load operation.
     #[derive(Debug, thiserror::Error)]
     pub enum PemLoadError {
@@ -1010,6 +1101,12 @@ pub mod error {
         /// Cannot load the certificate as the PEM file does not contain it.
         #[error("no certificate section found in PEM file")]
         NoCertificateSection,
+
+        /// The certificate chain and private key loaded do not form a usable identity.
+        ///
+        /// See [`Identity::load_pemfiles`](super::Identity::load_pemfiles).
+        #[error("invalid identity: {0}")]
+        InvalidIdentity(#[from] InvalidIdentity),
 
         /// I/O operation encoding/decoding PEM file failed.
         #[error("error on file '{}': {}", .file.display(), error)]
@@ -1288,7 +1385,7 @@ pub mod self_signed {
                 .self_signed(&key_pair)
                 .expect("inner params are valid");
 
-            Ok(Identity::new(
+            Ok(Identity::new_unchecked(
                 CertificateChain::single(Certificate(cert.der().clone())),
                 PrivateKey::from_der_pkcs8(key_pair.serialize_der()),
             ))
@@ -1456,36 +1553,206 @@ mod tests {
         ])));
     }
 
+    /// A path under the system temporary directory that no other test uses. The file is
+    /// removed when this is dropped.
+    struct TempPath(std::path::PathBuf);
+
+    impl TempPath {
+        fn new(name: &str) -> Self {
+            use std::sync::atomic::AtomicUsize;
+            use std::sync::atomic::Ordering;
+
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+            let path = std::env::temp_dir().join(format!(
+                "wtransport-tls-{}-{}-{}-{name}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            let _ = std::fs::remove_file(&path);
+            Self(path)
+        }
+    }
+
+    impl Drop for TempPath {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[cfg(feature = "self-signed")]
+    mod identity {
+        use super::*;
+        use crate::config::ServerConfig;
+        use std::net::SocketAddr;
+
+        /// The certificate chain of one self-signed identity with the private key of another.
+        fn mismatched() -> (CertificateChain, PrivateKey) {
+            let first = Identity::self_signed(["localhost"]).unwrap();
+            let second = Identity::self_signed(["localhost"]).unwrap();
+            (
+                first.certificate_chain().clone(),
+                second.private_key().clone_key(),
+            )
+        }
+
+        /// Stores `certificate_chain` and `private_key` into PEM files and loads them back
+        /// with [`Identity::load_pemfiles`].
+        async fn store_and_load(
+            certificate_chain: &CertificateChain,
+            private_key: &PrivateKey,
+        ) -> Result<Identity, PemLoadError> {
+            let cert_file = TempPath::new("identity-cert.pem");
+            let key_file = TempPath::new("identity-key.pem");
+            certificate_chain.store_pemfile(&cert_file.0).await.unwrap();
+            private_key.store_secret_pemfile(&key_file.0).await.unwrap();
+
+            Identity::load_pemfiles(&cert_file.0, &key_file.0).await
+        }
+
+        #[test]
+        fn mismatched_key_is_refused() {
+            let (certificate_chain, private_key) = mismatched();
+
+            assert!(matches!(
+                Identity::new(certificate_chain, private_key),
+                Err(InvalidIdentity::KeyMismatch)
+            ));
+        }
+
+        #[test]
+        fn empty_chain_is_refused() {
+            let identity = Identity::self_signed(["localhost"]).unwrap();
+
+            assert!(matches!(
+                Identity::new(
+                    CertificateChain::new(Vec::new()),
+                    identity.private_key.clone_key()
+                ),
+                Err(InvalidIdentity::EmptyChain)
+            ));
+        }
+
+        #[test]
+        fn key_the_provider_cannot_load_is_refused() {
+            let identity = Identity::self_signed(["localhost"]).unwrap();
+
+            assert!(matches!(
+                Identity::new(
+                    identity.certificate_chain.clone(),
+                    PrivateKey::from_der_pkcs8(b"not-a-real-key".to_vec()),
+                ),
+                Err(InvalidIdentity::InvalidPrivateKey(_))
+            ));
+        }
+
+        #[test]
+        fn unparseable_end_entity_certificate_is_refused() {
+            let identity = Identity::self_signed(["localhost"]).unwrap();
+            let certificate =
+                Certificate::from_rustls_pki(CertificateDer::from(b"not-a-certificate".to_vec()));
+
+            assert!(matches!(
+                Identity::new(
+                    CertificateChain::single(certificate),
+                    identity.private_key.clone_key(),
+                ),
+                Err(InvalidIdentity::InvalidEndEntityCertificate(_))
+            ));
+        }
+
+        #[test]
+        fn matching_pair_builds_a_server_config() {
+            let generated = Identity::self_signed(["localhost"]).unwrap();
+            let identity = Identity::new(
+                generated.certificate_chain.clone(),
+                generated.private_key.clone_key(),
+            )
+            .unwrap();
+
+            let _config = ServerConfig::builder()
+                .with_bind_address(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .with_identity(identity)
+                .unwrap()
+                .build();
+        }
+
+        #[test]
+        fn server_config_from_invalid_identity_is_an_error() {
+            let (certificate_chain, private_key) = mismatched();
+            let invalid =
+                || Identity::new_unchecked(certificate_chain.clone(), private_key.clone_key());
+            let builder =
+                || ServerConfig::builder().with_bind_address(SocketAddr::from(([127, 0, 0, 1], 0)));
+
+            assert!(matches!(
+                server::build_default_tls_config(invalid()),
+                Err(InvalidIdentity::KeyMismatch)
+            ));
+            assert!(matches!(
+                builder().with_identity(invalid()),
+                Err(InvalidIdentity::KeyMismatch)
+            ));
+            #[cfg(feature = "quinn")]
+            assert!(matches!(
+                builder().with_custom_transport(invalid(), quinn::TransportConfig::default()),
+                Err(InvalidIdentity::KeyMismatch)
+            ));
+
+            let empty = Identity::new_unchecked(CertificateChain::new(Vec::new()), private_key);
+            assert!(matches!(
+                builder().with_identity(empty),
+                Err(InvalidIdentity::EmptyChain)
+            ));
+        }
+
+        #[tokio::test]
+        async fn load_pemfiles_refuses_mismatched_key() {
+            let (certificate_chain, private_key) = mismatched();
+
+            assert!(matches!(
+                store_and_load(&certificate_chain, &private_key).await,
+                Err(PemLoadError::InvalidIdentity(InvalidIdentity::KeyMismatch))
+            ));
+        }
+
+        #[tokio::test]
+        async fn load_pemfiles_refuses_file_without_certificate() {
+            let identity = Identity::self_signed(["localhost"]).unwrap();
+
+            assert!(matches!(
+                store_and_load(&CertificateChain::new(Vec::new()), identity.private_key()).await,
+                Err(PemLoadError::InvalidIdentity(InvalidIdentity::EmptyChain))
+            ));
+        }
+
+        #[tokio::test]
+        async fn load_pemfiles_takes_matching_pair() {
+            let identity = Identity::self_signed(["localhost"]).unwrap();
+
+            let loaded = store_and_load(identity.certificate_chain(), identity.private_key())
+                .await
+                .unwrap();
+
+            assert_eq!(
+                loaded.certificate_chain().as_slice()[0].der(),
+                identity.certificate_chain().as_slice()[0].der()
+            );
+            assert_eq!(
+                loaded.private_key().secret_der(),
+                identity.private_key().secret_der()
+            );
+        }
+    }
+
     #[cfg(unix)]
     mod secret_pemfile {
         use super::*;
         use std::os::unix::fs::PermissionsExt;
-        use std::path::PathBuf;
-
-        /// A path under the system temporary directory that no other test uses. The file
-        /// is removed when this is dropped.
-        struct TempPath(PathBuf);
-
-        impl TempPath {
-            fn new(name: &str) -> Self {
-                let path = std::env::temp_dir().join(format!(
-                    "wtransport-tls-{}-{}-{name}",
-                    std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_nanos(),
-                ));
-                let _ = std::fs::remove_file(&path);
-                Self(path)
-            }
-        }
-
-        impl Drop for TempPath {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
 
         fn file_mode(path: &Path) -> u32 {
             std::fs::metadata(path).unwrap().permissions().mode() & 0o777

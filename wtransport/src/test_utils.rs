@@ -30,6 +30,7 @@ pub(crate) async fn quic_connection_pair(
         ServerConfig::builder()
             .with_bind_address(SocketAddr::from(([127, 0, 0, 1], 0)))
             .with_identity(identity)
+            .unwrap()
             .build(),
     )
     .unwrap();
@@ -89,6 +90,7 @@ pub(crate) async fn session_pair(
     let mut server_config = ServerConfig::builder()
         .with_bind_address(SocketAddr::from(([127, 0, 0, 1], 0)))
         .with_identity(identity)
+        .unwrap()
         .build();
     if let Some(transport) = server_transport {
         server_config

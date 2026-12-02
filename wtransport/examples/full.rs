@@ -53,7 +53,7 @@ mod webtransport {
         pub fn new(identity: Identity) -> Result<Self> {
             let config = ServerConfig::builder()
                 .with_bind_default(0)
-                .with_identity(identity)
+                .with_identity(identity)?
                 .keep_alive_interval(Some(Duration::from_secs(3)))
                 .build();
 

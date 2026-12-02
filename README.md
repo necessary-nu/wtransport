@@ -43,9 +43,11 @@ It should be used with caution and may undergo changes as the WebTransport speci
 ```rust
 #[tokio::main]
 async fn main() -> Result<()> {
+    let identity = Identity::load_pemfiles("cert.pem", "key.pem").await?;
+
     let config = ServerConfig::builder()
         .with_bind_default(4433)
-        .with_identity(&identity)
+        .with_identity(identity)?
         .build();
 
     let connection = Endpoint::server(config)?

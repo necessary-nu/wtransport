@@ -16,7 +16,7 @@
 //!
 //! let server_config = ServerConfig::builder()
 //!     .with_bind_default(443)
-//!     .with_identity(Identity::load_pemfiles("cert.pem", "key.pem").await?)
+//!     .with_identity(Identity::load_pemfiles("cert.pem", "key.pem").await?)?
 //!     .build();
 //!
 //! # Ok(())
@@ -36,6 +36,7 @@
 
 use crate::driver::utils::varint_w2q;
 use crate::tls::build_native_cert_store;
+use crate::tls::error::InvalidIdentity;
 use crate::tls::Identity;
 use crate::VarInt;
 use socket2::Domain as SocketDomain;
@@ -233,7 +234,7 @@ fn default_alpn(alpn_protocols: &mut Vec<Vec<u8>>) {
 /// # async fn run() -> Result<()> {
 /// ServerConfig::builder()
 ///     .with_bind_default(443)
-///     .with_identity(Identity::load_pemfiles("cert.pem", "key.pem").await?);
+///     .with_identity(Identity::load_pemfiles("cert.pem", "key.pem").await?)?;
 /// # Ok(())
 /// # }
 /// ```
@@ -264,7 +265,7 @@ fn default_alpn(alpn_protocols: &mut Vec<Vec<u8>>) {
 /// # async fn run() -> Result<()> {
 /// let server_config = ServerConfig::builder()
 ///     .with_bind_default(443)
-///     .with_identity(Identity::load_pemfiles("cert.pem", "key.pem").await?)
+///     .with_identity(Identity::load_pemfiles("cert.pem", "key.pem").await?)?
 ///     .keep_alive_interval(Some(Duration::from_secs(3)))
 ///     .build();
 /// # Ok(())
@@ -326,7 +327,7 @@ impl ServerConfig {
 /// # use wtransport::ServerConfig;
 /// let config = ServerConfig::builder()
 ///     .with_bind_default(4433)
-///     .with_identity(Identity::load_pemfiles("cert.pem", "key.pem").await?);
+///     .with_identity(Identity::load_pemfiles("cert.pem", "key.pem").await?)?;
 /// # Ok(())
 /// # }
 /// ```
@@ -402,6 +403,11 @@ impl ServerConfigBuilder<states::WantsBindAddress> {
 impl ServerConfigBuilder<states::WantsIdentity> {
     /// Configures TLS with safe defaults and a TLS [`Identity`].
     ///
+    /// # Errors
+    ///
+    /// Returns an [`InvalidIdentity`] error if the certificate chain and private key of
+    /// `identity` fail the checks described in [`Identity::new`].
+    ///
     /// # Example
     /// ```no_run
     /// use wtransport::Identity;
@@ -413,7 +419,7 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     ///
     /// let server_config = ServerConfig::builder()
     ///     .with_bind_default(4433)
-    ///     .with_identity(identity)
+    ///     .with_identity(identity)?
     ///     .build();
     /// # Ok(())
     /// # }
@@ -421,14 +427,14 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     pub fn with_identity(
         self,
         identity: Identity,
-    ) -> ServerConfigBuilder<states::WantsTransportConfigServer> {
+    ) -> Result<ServerConfigBuilder<states::WantsTransportConfigServer>, InvalidIdentity> {
         use crate::tls::server::build_default_tls_config;
 
-        let tls_config = build_default_tls_config(identity);
+        let tls_config = build_default_tls_config(identity)?;
         let quic_endpoint_config = quinn::EndpointConfig::default();
         let quic_transport_config = default_transport_config();
 
-        self.with(tls_config, quic_endpoint_config, quic_transport_config)
+        Ok(self.with(tls_config, quic_endpoint_config, quic_transport_config))
     }
 
     /// Allows for manual configuration of a custom TLS setup using a provided
@@ -506,6 +512,11 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     /// anything. Bound it with [`QuicTransportConfig::receive_window`] or
     /// [`receive_window`](ServerConfigBuilder::receive_window).
     ///
+    /// # Errors
+    ///
+    /// Returns an [`InvalidIdentity`] error if the certificate chain and private key of
+    /// `identity` fail the checks described in [`Identity::new`].
+    ///
     /// # Example
     ///
     /// ```
@@ -524,6 +535,7 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     /// let server_config = ServerConfig::builder()
     ///     .with_bind_default(4433)
     ///     .with_custom_transport(identity, custom_transport_config)
+    ///     .unwrap()
     ///     .build();
     /// ```
     #[cfg(feature = "quinn")]
@@ -532,13 +544,13 @@ impl ServerConfigBuilder<states::WantsIdentity> {
         self,
         identity: Identity,
         quic_transport_config: QuicTransportConfig,
-    ) -> ServerConfigBuilder<states::WantsTransportConfigServer> {
+    ) -> Result<ServerConfigBuilder<states::WantsTransportConfigServer>, InvalidIdentity> {
         use crate::tls::server::build_default_tls_config;
 
-        let tls_config = build_default_tls_config(identity);
+        let tls_config = build_default_tls_config(identity)?;
         let quic_endpoint_config = quinn::EndpointConfig::default();
 
-        self.with(tls_config, quic_endpoint_config, quic_transport_config)
+        Ok(self.with(tls_config, quic_endpoint_config, quic_transport_config))
     }
 
     /// Configures the server with both a custom TLS configuration and a custom QUIC transport
@@ -1572,7 +1584,8 @@ mod tests {
         let hash = identity.certificate_chain().as_slice()[0].hash();
         let builder = ServerConfig::builder()
             .with_bind_address(localhost())
-            .with_identity(identity);
+            .with_identity(identity)
+            .unwrap();
         (builder, hash)
     }
 
@@ -1635,7 +1648,7 @@ mod tests {
     }
 
     fn server_tls(identity: Identity, alpn_protocols: &[&[u8]]) -> TlsServerConfig {
-        let mut tls_config = crate::tls::server::build_default_tls_config(identity);
+        let mut tls_config = crate::tls::server::build_default_tls_config(identity).unwrap();
         tls_config.alpn_protocols = alpn_protocols.iter().map(|p| p.to_vec()).collect();
         tls_config
     }
@@ -1741,10 +1754,16 @@ mod tests {
             assert_eq!(format!("{transport:?}"), expected);
         };
 
-        assert_default(server().with_identity(identity()).0.transport_config);
         assert_default(
             server()
-                .with_custom_tls(crate::tls::server::build_default_tls_config(identity()))
+                .with_identity(identity())
+                .unwrap()
+                .0
+                .transport_config,
+        );
+        assert_default(
+            server()
+                .with_custom_tls(crate::tls::server::build_default_tls_config(identity()).unwrap())
                 .0
                 .transport_config,
         );

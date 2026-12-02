@@ -129,25 +129,36 @@ pub mod endpoint_side {
 ///
 /// - Before the application accepts its session: up to 65,536 bytes of stream data, the part
 ///   of the [`receive_window`](crate::config::ServerConfigBuilder::receive_window) granted
-///   until then, and, once the client's session request has arrived, up to 1,250,000 bytes of
-///   datagrams that wait for [`Connection::receive_datagram`]. Awaiting the [`IncomingSession`]
-///   fails once the [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout)
-///   has passed, 10 seconds by default, but the [`SessionRequest`] it yields keeps the
-///   connection until the application answers it or drops it.
-/// - Once its session is accepted: up to the whole `receive_window`, 10,000,000 bytes by
-///   default, of stream data the application has not read, and up to the same 1,250,000 bytes
-///   of datagrams, for as long as the client keeps the connection alive.
-/// - From the start: state for every stream that
+///   until then, on at most 8 unidirectional and 3 bidirectional streams, fewer if the stream
+///   limits below are lower, and the packets that carried it, which quinn keeps whole while
+///   any of their data is unread: about 0.4 MB (see `receive_window`). Once the client's
+///   session request has arrived, up to 1,250,000 bytes of datagrams, with their bookkeeping,
+///   wait for [`Connection::receive_datagram`]. Awaiting the [`IncomingSession`] fails once
+///   the [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) has
+///   passed, 10 seconds by default, but the [`SessionRequest`] it yields keeps the connection
+///   until the application answers it or drops it.
+/// - Once its session is accepted: up to the whole `receive_window`, 11,428,572 bytes by
+///   default, of stream data the application has not read, and the packets that carried it,
+///   and up to the same 1,250,000 bytes of datagrams, for as long as the client keeps the
+///   connection alive and the application a [`Connection`] handle: dropping the last one
+///   closes the connection.
+/// - State for every stream that
 ///   [`max_concurrent_bidi_streams`](crate::config::ServerConfigBuilder::max_concurrent_bidi_streams)
 ///   and
 ///   [`max_concurrent_uni_streams`](crate::config::ServerConfigBuilder::max_concurrent_uni_streams)
-///   let the client open, 100 of each by default.
+///   let the client open, 100 of each by default, once its session is accepted, and for at
+///   most the 8 and 3 above until then.
 /// - From the start: a HEADERS frame of up to [`MAX_FIELD_SECTION_SIZE`] (16,384) bytes, which
 ///   it reads whole before it parses the request, one request stream at a time; and, once the
 ///   session is accepted, one more for trailers on its CONNECT stream.
 ///
 /// A transport configuration the caller supplies through the `quinn` feature sets its own
-/// limits instead, and its connections get its whole receive window from the start.
+/// limits instead, and its connections get its whole receive window and its stream limits from
+/// the start.
+///
+/// A client can also hold a task: a write waits for as long as the client withholds
+/// flow-control credit and keeps the connection alive. Bound such writes with a deadline, as
+/// [`SendStream`](crate::stream::SendStream#waiting-on-the-peer) shows.
 ///
 /// Nothing but the application bounds the number of connections, and so the total. Check
 /// [`open_connections`](Endpoint::open_connections) before taking in an attempt, and
@@ -880,10 +891,10 @@ impl IncomingSessionFuture {
     ///
     /// Header names with upper-case letters are always refused:
     /// [`accept_upper_case_header_names`](crate::config::ServerConfigBuilder::accept_upper_case_header_names)
-    /// does not apply, and cannot be set here. The connection keeps whatever windows the
-    /// caller's quinn configuration set, from the start, with no staging: it does not start at
-    /// the small receive window an [`Endpoint`] grants until the session is accepted, and
-    /// [`SessionRequest::accept`] does not raise it.
+    /// does not apply, and cannot be set here. The connection keeps whatever windows and stream
+    /// limits the caller's quinn configuration set, from the start, with no staging: it does
+    /// not start at the small receive window and stream limits an [`Endpoint`] grants until
+    /// the session is accepted, and [`SessionRequest::accept`] does not raise them.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_quic_incoming(quic_incoming: quinn::Incoming) -> Self {
@@ -900,8 +911,8 @@ impl IncomingSessionFuture {
     ///
     /// As with `with_quic_incoming`, header names with upper-case letters are always refused
     /// ([`accept_upper_case_header_names`](crate::config::ServerConfigBuilder::accept_upper_case_header_names)
-    /// does not apply), and the connection keeps whatever windows the caller's quinn
-    /// configuration set, with no staging.
+    /// does not apply), and the connection keeps whatever windows and stream limits the
+    /// caller's quinn configuration set, with no staging.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_quic_incoming_and_timeout(
@@ -932,10 +943,10 @@ impl IncomingSessionFuture {
     ///
     /// Header names with upper-case letters are always refused:
     /// [`accept_upper_case_header_names`](crate::config::ServerConfigBuilder::accept_upper_case_header_names)
-    /// does not apply, and cannot be set here. The connection keeps whatever windows the
-    /// caller's quinn configuration set, from the start, with no staging: it does not start at
-    /// the small receive window an [`Endpoint`] grants until the session is accepted, and
-    /// [`SessionRequest::accept`] does not raise it.
+    /// does not apply, and cannot be set here. The connection keeps whatever windows and stream
+    /// limits the caller's quinn configuration set, from the start, with no staging: it does
+    /// not start at the small receive window and stream limits an [`Endpoint`] grants until
+    /// the session is accepted, and [`SessionRequest::accept`] does not raise them.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_quic_connecting(quic_connecting: quinn::Connecting) -> Self {
@@ -952,8 +963,8 @@ impl IncomingSessionFuture {
     ///
     /// As with `with_quic_connecting`, header names with upper-case letters are always refused
     /// ([`accept_upper_case_header_names`](crate::config::ServerConfigBuilder::accept_upper_case_header_names)
-    /// does not apply), and the connection keeps whatever windows the caller's quinn
-    /// configuration set, with no staging.
+    /// does not apply), and the connection keeps whatever windows and stream limits the
+    /// caller's quinn configuration set, with no staging.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_quic_connecting_and_timeout(

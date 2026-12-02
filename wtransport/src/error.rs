@@ -93,11 +93,10 @@ pub enum ConnectingError {
     #[error("server rejected WebTransport session request")]
     SessionRejected,
 
-    /// An additional header was refused: its name starts with `:` or is not a token, its
-    /// value contains NUL, CR or LF, or it makes the request too large (see
-    /// [`ConnectRequestBuilder::add_header`](crate::endpoint::ConnectRequestBuilder::add_header)).
-    #[error("additional header '{0}' is refused")]
-    ReservedHeader(String),
+    /// The session request is too large to send. It is refused before the server name is
+    /// resolved, so nothing is sent.
+    #[error("session request too large: {0}")]
+    RequestTooLarge(HeadersTooLarge),
 
     /// The endpoint can no longer create new connections
     ///
@@ -153,6 +152,45 @@ impl ConnectingError {
             }
         }
     }
+}
+
+/// An error accepting a session request with
+/// [`SessionRequest::accept`](crate::endpoint::SessionRequest::accept) or
+/// [`SessionRequest::accept_with_headers`](crate::endpoint::SessionRequest::accept_with_headers).
+#[derive(thiserror::Error, Debug, Clone, Eq, PartialEq)]
+pub enum AcceptError {
+    /// The response is too large to send. No response was sent: the server closed the
+    /// connection with `H3_INTERNAL_ERROR`, so the client is not left waiting for one.
+    #[error("session response too large: {0}")]
+    ResponseTooLarge(HeadersTooLarge),
+
+    /// The connection failed or timed out.
+    #[error(transparent)]
+    ConnectionError(ConnectionError),
+}
+
+impl From<ConnectionError> for AcceptError {
+    fn from(error: ConnectionError) -> Self {
+        AcceptError::ConnectionError(error)
+    }
+}
+
+/// Why a request or response is too large to send.
+///
+/// Field sections are counted as RFC 9114 §4.2.2 counts them: for each field, the length of
+/// its name and of its value, plus 32.
+#[derive(thiserror::Error, Debug, Clone, Copy, Eq, PartialEq)]
+pub enum HeadersTooLarge {
+    /// The field section is larger than
+    /// [`MAX_FIELD_SECTION_SIZE`](crate::proto::headers::MAX_FIELD_SECTION_SIZE), the most
+    /// that this crate sends or accepts.
+    #[error("{size}-byte field section exceeds this crate's limit of {limit} bytes")]
+    SectionLimit {
+        /// The size of the field section.
+        size: usize,
+        /// The limit it exceeds.
+        limit: usize,
+    },
 }
 
 /// Error indicating that a stream has been already finished or reset.

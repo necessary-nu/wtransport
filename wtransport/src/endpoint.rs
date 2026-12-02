@@ -9,8 +9,11 @@ use crate::driver::streams::ProtoReadError;
 use crate::driver::streams::ProtoWriteError;
 use crate::driver::utils::varint_w2q;
 use crate::driver::Driver;
+use crate::driver::H3_INTERNAL_ERROR;
+use crate::error::AcceptError;
 use crate::error::ConnectingError;
 use crate::error::ConnectionError;
+use crate::error::HeadersTooLarge;
 use crate::VarInt;
 use quinn::TokioRuntime;
 use std::collections::HashMap;
@@ -33,6 +36,8 @@ use url::Url;
 use wtransport_proto::error::ErrorCode;
 use wtransport_proto::frame::FrameKind;
 use wtransport_proto::headers::Headers;
+use wtransport_proto::headers::InvalidHeader;
+use wtransport_proto::headers::MAX_FIELD_SECTION_SIZE;
 use wtransport_proto::session::SessionRequest as SessionRequestProto;
 use wtransport_proto::session::SessionResponse as SessionResponseProto;
 use wtransport_proto::settings::SettingId;
@@ -302,7 +307,7 @@ impl Endpoint<endpoint_side::Client> {
     /// # use wtransport::endpoint::ConnectOptions;
     /// # async fn example(endpoint: wtransport::Endpoint<Client>) -> Result<()> {
     /// let options = ConnectOptions::builder("https://example.com:4433/webtransport")
-    ///     .add_header("Authorization", "AuthToken")
+    ///     .add_header("Authorization", "AuthToken")?
     ///     .build();
     /// let connection = endpoint.connect(options).await?;
     /// # Ok(())
@@ -315,13 +320,11 @@ impl Endpoint<endpoint_side::Client> {
     /// connection is not established within the
     /// [`handshake_timeout`](crate::config::ClientConfigBuilder::handshake_timeout).
     ///
-    /// Returns [`ConnectingError::InvalidUrl`] if the URL is not an `https` URL. Once the QUIC
-    /// connection is up, and before the request is sent, it also returns
-    /// [`ConnectingError::InvalidUrl`] if the host has a character that RFC 3986 does not
-    /// allow in a host, such as `{`, or if the request would be larger than
-    /// [`MAX_FIELD_SECTION_SIZE`](crate::proto::headers::MAX_FIELD_SECTION_SIZE) bytes, and
-    /// [`ConnectingError::ReservedHeader`] if an additional header is refused (see
-    /// [`ConnectRequestBuilder::add_header`]).
+    /// Before it resolves the server name, it returns [`ConnectingError::InvalidUrl`] if the
+    /// URL is not an `https` URL, if its host has a character that RFC 3986 does not allow in
+    /// a host, such as `{`, or if the URL alone makes the request larger than
+    /// [`MAX_FIELD_SECTION_SIZE`](crate::proto::headers::MAX_FIELD_SECTION_SIZE) bytes; and
+    /// [`ConnectingError::RequestTooLarge`] if the URL and the additional headers together do.
     pub async fn connect<O>(&self, options: O) -> Result<Connection, ConnectingError>
     where
         O: IntoConnectOptions,
@@ -337,8 +340,10 @@ impl Endpoint<endpoint_side::Client> {
             ));
         }
 
+        let session_request = session_request(&url, &options.additional_headers)?;
+
         let mut progress = HandshakeProgress::default();
-        let connecting = self.connect_url(url, options.additional_headers, &mut progress);
+        let connecting = self.connect_url(url, session_request, &mut progress);
 
         match within(self.side.handshake_timeout, connecting).await {
             Ok(result) => result,
@@ -352,7 +357,7 @@ impl Endpoint<endpoint_side::Client> {
     async fn connect_url(
         &self,
         url: Url,
-        additional_headers: HashMap<String, String>,
+        session_request_proto: SessionRequestProto,
         progress: &mut HandshakeProgress,
     ) -> Result<Connection, ConnectingError> {
         let host = url.host().expect("https scheme must have an host");
@@ -404,15 +409,6 @@ impl Endpoint<endpoint_side::Client> {
             return Err(ConnectingError::ConnectionError(requirements_not_met(
                 &quic_connection,
             )));
-        }
-
-        let mut session_request_proto = SessionRequestProto::new(url.as_ref())
-            .map_err(|error| ConnectingError::InvalidUrl(error.to_string()))?;
-
-        for (k, v) in additional_headers {
-            session_request_proto
-                .insert(k.clone(), v)
-                .map_err(|_| ConnectingError::ReservedHeader(k))?;
         }
 
         let mut stream_session = match driver.open_session(session_request_proto).await {
@@ -517,7 +513,7 @@ impl Endpoint<endpoint_side::Client> {
 /// # use wtransport::endpoint::ConnectOptions;
 /// # async fn example(endpoint: wtransport::Endpoint<Client>) -> Result<()> {
 /// let options = ConnectOptions::builder("https://example.com:4433/webtransport")
-///     .add_header("Authorization", "AuthToken")
+///     .add_header("Authorization", "AuthToken")?
 ///     .build();
 /// let connection = endpoint.connect(options).await?;
 /// # Ok(())
@@ -526,7 +522,7 @@ impl Endpoint<endpoint_side::Client> {
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
     url: String,
-    additional_headers: HashMap<String, String>,
+    additional_headers: Headers,
 }
 
 impl ConnectOptions {
@@ -560,7 +556,7 @@ impl ConnectOptions {
     ///
     /// See [`ConnectRequestBuilder::add_header`].
     pub fn additional_headers(&self) -> &HashMap<String, String> {
-        &self.additional_headers
+        self.additional_headers.as_ref()
     }
 }
 
@@ -575,7 +571,7 @@ pub trait IntoConnectOptions {
 /// See [`ConnectOptions::builder`].
 pub struct ConnectRequestBuilder {
     url: String,
-    additional_headers: HashMap<String, String>,
+    additional_headers: Headers,
 }
 
 impl ConnectRequestBuilder {
@@ -585,11 +581,12 @@ impl ConnectRequestBuilder {
     /// and kept in [`ConnectOptions::additional_headers`], as `authorization`. Adding a name
     /// again, in any case, replaces the value added before.
     ///
-    /// Nothing is checked here. [`Endpoint::connect`] fails with
-    /// [`ConnectingError::ReservedHeader`], naming the header, before it sends the request if
-    /// the name starts with `:` (pseudo-header fields are set from the URL) or is not a token
-    /// (RFC 9110 §5.6.2), if the value contains NUL, CR or LF, or if the headers make the
-    /// request larger than
+    /// # Errors
+    ///
+    /// Returns the error, and drops the builder, if [`Headers::insert`] refuses the header: if
+    /// the name starts with `:` ([`InvalidHeader::PseudoHeader`]; pseudo-header fields are set
+    /// from the URL) or is not a token (RFC 9110 §5.6.2), if the value contains NUL, CR or LF,
+    /// or if the additional headers would be larger than
     /// [`MAX_FIELD_SECTION_SIZE`](crate::proto::headers::MAX_FIELD_SECTION_SIZE) bytes as
     /// RFC 9114 §4.2.2 counts them.
     ///
@@ -598,19 +595,20 @@ impl ConnectRequestBuilder {
     /// ```rust
     /// use wtransport::endpoint::ConnectOptions;
     ///
+    /// # fn run() -> Result<(), wtransport::proto::headers::InvalidHeader> {
     /// let options = ConnectOptions::builder("https://example.com:4433/webtransport")
-    ///     .add_header("Authorization", "AuthToken")
+    ///     .add_header("Authorization", "AuthToken")?
     ///     .build();
+    /// # Ok(())
+    /// # }
     /// ```
-    pub fn add_header<K, V>(mut self, key: K, value: V) -> Self
+    pub fn add_header<K, V>(mut self, key: K, value: V) -> Result<Self, InvalidHeader>
     where
         K: ToString,
         V: ToString,
     {
-        let mut key = key.to_string();
-        key.make_ascii_lowercase();
-        self.additional_headers.insert(key, value.to_string());
-        self
+        self.additional_headers.insert(key, value)?;
+        Ok(self)
     }
 
     /// Constructs the [`ConnectOptions`] from the builder configuration.
@@ -936,42 +934,37 @@ impl SessionRequest {
         self.stream_session.request().headers().as_ref()
     }
 
-    /// Accepts the client request with headers.
+    /// Accepts the client request, sending `headers` with the response.
     ///
-    /// Header names are lower-cased, as HTTP/3 requires (RFC 9114 §4.2). Of names that are
-    /// then the same, the last one given is sent.
+    /// [`Headers`] checks each field as it is inserted (see [`Headers::insert`]), so an
+    /// invalid name or value is refused there, before this is called and while the request can
+    /// still be answered; and it holds no pseudo-header fields, so `:status` is always the
+    /// `200` this method sets.
+    ///
+    /// ```no_run
+    /// # use anyhow::Result;
+    /// # use wtransport::endpoint::SessionRequest;
+    /// use wtransport::proto::headers::Headers;
+    ///
+    /// # async fn run(request: SessionRequest) -> Result<()> {
+    /// let headers = Headers::try_from_iter([("x-session-id", "42")])?;
+    /// let connection = request.accept_with_headers(headers).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// See [`accept`](Self::accept) for the receive window.
     ///
     /// # Errors
     ///
-    /// Returns [`ConnectionError::LocalH3Error`] with `H3_MESSAGE_ERROR`, and closes the
-    /// connection without sending a response, if a header is refused: a name that starts with
-    /// `:` (`:status` is set by this method) or is not a token (RFC 9110 §5.6.2), a value that
-    /// contains NUL, CR or LF, or headers that make the response larger than
-    /// [`MAX_FIELD_SECTION_SIZE`](crate::proto::headers::MAX_FIELD_SECTION_SIZE) bytes as
-    /// RFC 9114 §4.2.2 counts them.
+    /// Returns [`AcceptError::ResponseTooLarge`] if `headers` and `:status` together are
+    /// larger than [`MAX_FIELD_SECTION_SIZE`](crate::proto::headers::MAX_FIELD_SECTION_SIZE)
+    /// bytes. No response is sent: the connection is closed with `H3_INTERNAL_ERROR`, which
+    /// the client sees in place of the response.
     ///
-    /// Returns [`ConnectionError::TimedOut`], and closes the connection, if the response is not
-    /// written within the
-    /// [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) of this
-    /// call.
-    pub async fn accept_with_headers<I, K, V>(
-        self,
-        headers: I,
-    ) -> Result<Connection, ConnectionError>
-    where
-        I: IntoIterator<Item = (K, V)>,
-        K: Into<String>,
-        V: Into<String>,
-    {
-        self.accept_impl(
-            headers
-                .into_iter()
-                .map(|(k, v)| (k.into(), v.into()))
-                .collect(),
-        )
-        .await
+    /// Otherwise as [`accept`](Self::accept).
+    pub async fn accept_with_headers(self, headers: Headers) -> Result<Connection, AcceptError> {
+        self.accept_impl(headers).await
     }
 
     /// Accepts the client request and it establishes the WebTransport session.
@@ -983,12 +976,12 @@ impl SessionRequest {
     ///
     /// # Errors
     ///
-    /// Returns [`ConnectionError::TimedOut`], and closes the connection, if the response is not
-    /// written within the
+    /// Returns [`AcceptError::ConnectionError`] with [`ConnectionError::TimedOut`], and closes
+    /// the connection, if the response is not written within the
     /// [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) of this
     /// call.
-    pub async fn accept(self) -> Result<Connection, ConnectionError> {
-        self.accept_impl(Vec::new()).await
+    pub async fn accept(self) -> Result<Connection, AcceptError> {
+        self.accept_impl(Headers::new()).await
     }
 
     /// Rejects the client request by replying with `403` status code.
@@ -1016,38 +1009,34 @@ impl SessionRequest {
         self.reject(SessionResponseProto::too_many_requests()).await;
     }
 
-    async fn accept_impl(
-        self,
-        headers: Vec<(String, String)>,
-    ) -> Result<Connection, ConnectionError> {
+    async fn accept_impl(self, headers: Headers) -> Result<Connection, AcceptError> {
         let quic_connection = self.quic_connection.clone();
+
+        let response = match session_response(&headers) {
+            Ok(response) => response,
+            Err(too_large) => {
+                quic_connection.close(H3_INTERNAL_ERROR, b"");
+                return Err(AcceptError::ResponseTooLarge(too_large));
+            }
+        };
 
         if let Some(receive_window) = self.session_receive_window {
             quic_connection.set_receive_window(varint_w2q(receive_window));
         }
 
-        match within(self.handshake_timeout, self.respond_ok(headers)).await {
-            Ok(result) => result,
+        match within(self.handshake_timeout, self.respond_ok(response)).await {
+            Ok(result) => Ok(result?),
             Err(Elapsed { .. }) => {
                 close_with(&quic_connection, ErrorCode::NoError);
-                Err(ConnectionError::TimedOut)
+                Err(ConnectionError::TimedOut.into())
             }
         }
     }
 
     async fn respond_ok(
         mut self,
-        headers: Vec<(String, String)>,
+        response: SessionResponseProto,
     ) -> Result<Connection, ConnectionError> {
-        let mut response = SessionResponseProto::ok();
-
-        for (key, value) in headers {
-            if response.add(key, value).is_err() {
-                close_with(&self.quic_connection, ErrorCode::Message);
-                return Err(ConnectionError::local_h3_error(ErrorCode::Message));
-            }
-        }
-
         self.send_response(response).await?;
 
         let session_id = self.stream_session.session_id();
@@ -1102,6 +1091,66 @@ impl SessionRequest {
                 ))
             }
         }
+    }
+}
+
+/// The session request for `url`, with `additional_headers`.
+fn session_request(
+    url: &Url,
+    additional_headers: &Headers,
+) -> Result<SessionRequestProto, ConnectingError> {
+    let mut request = SessionRequestProto::new(url.as_str())
+        .map_err(|error| ConnectingError::InvalidUrl(error.to_string()))?;
+
+    // The request holds only pseudo-header fields and `additional_headers` none, so no field
+    // replaces another and the sizes add up. Each field was checked as it was added, so once
+    // the size is, inserting cannot fail.
+    let size = request
+        .headers()
+        .field_section_size()
+        .saturating_add(additional_headers.field_section_size());
+    let too_large = section_limit(size);
+
+    if size > MAX_FIELD_SECTION_SIZE {
+        return Err(ConnectingError::RequestTooLarge(too_large));
+    }
+
+    for (name, value) in additional_headers {
+        request
+            .insert(name, value)
+            .map_err(|_: InvalidHeader| ConnectingError::RequestTooLarge(too_large))?;
+    }
+
+    Ok(request)
+}
+
+fn session_response(headers: &Headers) -> Result<SessionResponseProto, HeadersTooLarge> {
+    let mut response = SessionResponseProto::ok();
+
+    // As for the request: `headers` cannot replace `:status`, and the sizes add up.
+    let size = response
+        .headers()
+        .field_section_size()
+        .saturating_add(headers.field_section_size());
+    let too_large = section_limit(size);
+
+    if size > MAX_FIELD_SECTION_SIZE {
+        return Err(too_large);
+    }
+
+    for (name, value) in headers {
+        response
+            .add(name, value)
+            .map_err(|_: InvalidHeader| too_large)?;
+    }
+
+    Ok(response)
+}
+
+fn section_limit(size: usize) -> HeadersTooLarge {
+    HeadersTooLarge::SectionLimit {
+        size,
+        limit: MAX_FIELD_SECTION_SIZE,
     }
 }
 
@@ -1552,7 +1601,10 @@ mod tests {
             let accept = async {
                 let request = server.accept().await.unwrap().await.unwrap();
                 match expected {
-                    Some(value) => request.accept_with_headers([("x-session-id", value)]).await,
+                    Some(value) => {
+                        let headers = Headers::try_from_iter([("x-session-id", value)]).unwrap();
+                        request.accept_with_headers(headers).await
+                    }
                     None => request.accept().await,
                 }
             };
@@ -1585,7 +1637,9 @@ mod tests {
     fn add_header_keeps_the_last_value_of_a_name_in_any_case() {
         let options = ConnectOptions::builder("https://localhost/")
             .add_header("X-Token", "first")
+            .unwrap()
             .add_header("x-TOKEN", "second")
+            .unwrap()
             .build();
 
         assert_eq!(
@@ -1594,19 +1648,156 @@ mod tests {
         );
     }
 
+    #[test]
+    fn add_header_refuses_an_invalid_header() {
+        let builder = || ConnectOptions::builder("https://localhost/");
+        let largest = "a".repeat(MAX_FIELD_SECTION_SIZE - "x-a".len() - 32);
+
+        for (name, value, error) in [
+            (":path", "/admin", InvalidHeader::PseudoHeader),
+            (":Authority", "evil.example", InvalidHeader::PseudoHeader),
+            ("x note", "paid", InvalidHeader::Name),
+            ("", "paid", InvalidHeader::Name),
+            ("x-note", "paid\r\nx-approved: yes", InvalidHeader::Value),
+            ("x-note", "paid\0", InvalidHeader::Value),
+            (
+                "x-a",
+                &format!("{largest}a"),
+                InvalidHeader::SectionTooLarge,
+            ),
+        ] {
+            assert_eq!(
+                builder().add_header(name, value).err(),
+                Some(error),
+                "{name:?}"
+            );
+        }
+
+        let full = builder().add_header("x-a", &largest).unwrap();
+        assert_eq!(
+            full.add_header("x-b", "").err(),
+            Some(InvalidHeader::SectionTooLarge)
+        );
+    }
+
+    /// A client whose server name never resolves, so that a request refused only once the name
+    /// is resolved is never refused.
+    fn client_that_never_resolves() -> Endpoint<endpoint_side::Client> {
+        Endpoint::client(
+            ClientConfig::builder()
+                .with_bind_address(loopback())
+                .with_server_certificate_hashes([])
+                .handshake_timeout(None)
+                .dns_resolver(UnresponsiveResolver)
+                .build(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn request_refused_before_the_server_name_is_resolved() {
+        let client = client_that_never_resolves();
+
+        let url = "https://localhost/";
+        let request_size = SessionRequestProto::new(url)
+            .unwrap()
+            .headers()
+            .field_section_size();
+        let value = "a".repeat(MAX_FIELD_SECTION_SIZE - "x-a".len() - 32);
+        let options = ConnectOptions::builder(url)
+            .add_header("x-a", &value)
+            .unwrap();
+
+        let connected = tokio::time::timeout(Duration::from_secs(2), client.connect(options))
+            .await
+            .expect("the request is refused at once");
+        assert!(
+            matches!(
+                connected,
+                Err(ConnectingError::RequestTooLarge(HeadersTooLarge::SectionLimit {
+                    size,
+                    limit: MAX_FIELD_SECTION_SIZE,
+                })) if size == MAX_FIELD_SECTION_SIZE + request_size
+            ),
+            "{connected:?}"
+        );
+
+        // A host that the URL Standard allows but RFC 3986 does not.
+        let connected =
+            tokio::time::timeout(Duration::from_secs(2), client.connect("https://a{b}/"))
+                .await
+                .expect("the URL is refused at once");
+        assert!(
+            matches!(connected, Err(ConnectingError::InvalidUrl(_))),
+            "{connected:?}"
+        );
+    }
+
+    /// Asserts that the client's attempt to connect ended with the connection closed by the
+    /// server with `H3_INTERNAL_ERROR`, before any response.
+    fn assert_closed_with_internal_error(connected: Result<Connection, ConnectingError>) {
+        assert!(
+            matches!(
+                &connected,
+                Err(ConnectingError::ConnectionError(ConnectionError::ApplicationClosed(close)))
+                    if close.code() == VarInt::from_u32(0x0102)
+            ),
+            "{connected:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn response_larger_than_the_limit_closes_the_connection() {
+        let (server, certificate_chain) = server_with_handshake_timeout(None);
+        let client = pinning_client(&certificate_chain);
+        let url = format!("https://{}/", server.local_addr().unwrap());
+        // As large as headers can be, which leaves no room for `:status`.
+        let value = "a".repeat(MAX_FIELD_SECTION_SIZE - "x-a".len() - 32);
+        let headers = Headers::try_from_iter([("x-a", value)]).unwrap();
+        let status_size = SessionResponseProto::ok().headers().field_section_size();
+
+        let (accepted, connected) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                async {
+                    let request = server.accept().await.unwrap().await.unwrap();
+                    request.accept_with_headers(headers).await
+                },
+                client.connect(url)
+            )
+        })
+        .await
+        .expect("the session request ends");
+
+        assert!(
+            matches!(
+                accepted,
+                Err(AcceptError::ResponseTooLarge(HeadersTooLarge::SectionLimit {
+                    size,
+                    limit: MAX_FIELD_SECTION_SIZE
+                })) if size == MAX_FIELD_SECTION_SIZE + status_size
+            ),
+            "{accepted:?}"
+        );
+        assert_closed_with_internal_error(connected);
+    }
+
     #[tokio::test]
     async fn header_names_reach_the_peer_in_lower_case() {
         let (server, certificate_chain) = server_with_handshake_timeout(None);
         let client = pinning_client(&certificate_chain);
         let options = ConnectOptions::builder(format!("https://{}/", server.local_addr().unwrap()))
             .add_header("Authorization", "token")
+            .unwrap()
             .build();
         // The same name in eight cases, so that the last one is sent by more than chance.
-        let answer = ["X-ANSWER", "X-Answer", "x-Answer", "x-ANSWER"]
-            .into_iter()
-            .chain(["X-aNSWER", "x-aNswer", "X-AnSwEr", "x-answer"])
-            .enumerate()
-            .map(|(index, name)| (name, index.to_string()));
+        let answer = Headers::try_from_iter(
+            ["X-ANSWER", "X-Answer", "x-Answer", "x-ANSWER"]
+                .into_iter()
+                .chain(["X-aNSWER", "x-aNswer", "X-AnSwEr", "x-answer"])
+                .enumerate()
+                .map(|(index, name)| (name, index.to_string())),
+        )
+        .unwrap();
 
         let ((request_headers, server_connection), client_connection) =
             tokio::time::timeout(Duration::from_secs(2), async {
@@ -1637,32 +1828,6 @@ mod tests {
         assert!(response_headers
             .keys()
             .all(|name| !name.bytes().any(|byte| byte.is_ascii_uppercase())));
-    }
-
-    #[tokio::test]
-    async fn header_value_with_line_break_is_refused() {
-        let (server, certificate_chain) = server_with_handshake_timeout(None);
-        let client = pinning_client(&certificate_chain);
-        let options = ConnectOptions::builder(format!("https://{}/", server.local_addr().unwrap()))
-            .add_header("x-note", "paid\r\nx-approved: yes")
-            .build();
-
-        let (requested, connected) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(
-                async { server.accept().await.unwrap().await },
-                client.connect(options)
-            )
-        })
-        .await
-        .expect("the session request ends");
-
-        let error = connected.unwrap_err();
-        assert!(
-            matches!(&error, ConnectingError::ReservedHeader(name) if name == "x-note"),
-            "{error:?}"
-        );
-        assert_eq!(error.to_string(), "additional header 'x-note' is refused");
-        assert!(requested.is_err());
     }
 
     #[tokio::test]
@@ -1992,14 +2157,16 @@ mod tests {
         let request = handshake.server_result().await.0.unwrap();
 
         let accepting = Instant::now();
-        let accepted = tokio::time::timeout(
-            Duration::from_secs(2),
-            request.accept_with_headers([("x-padding", "x".repeat(4096))]),
-        )
-        .await
-        .expect("accept ends");
+        let padding = Headers::try_from_iter([("x-padding", "x".repeat(4096))]).unwrap();
+        let accepted =
+            tokio::time::timeout(Duration::from_secs(2), request.accept_with_headers(padding))
+                .await
+                .expect("accept ends");
 
-        assert!(matches!(accepted, Err(ConnectionError::TimedOut)));
+        assert!(matches!(
+            accepted,
+            Err(AcceptError::ConnectionError(ConnectionError::TimedOut))
+        ));
         assert!(accepting.elapsed() >= DEADLINE);
         assert_closed_with(&handshake.connection, ErrorCode::NoError).await;
     }

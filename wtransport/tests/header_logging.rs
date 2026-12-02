@@ -109,7 +109,7 @@ async fn header_values_never_reach_the_log() {
 
     let mut options = ConnectOptions::builder(format!("https://{}/", server.local_addr().unwrap()));
     for (name, value, _) in HEADERS {
-        options = options.add_header(name, value);
+        options = options.add_header(name, value).unwrap();
     }
     let server_side = async {
         let request = server.accept().await.unwrap().await.unwrap();

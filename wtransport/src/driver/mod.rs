@@ -36,6 +36,8 @@ pub enum DriverError {
     NotConnected,
 }
 
+pub(crate) const H3_INTERNAL_ERROR: quinn::VarInt = quinn::VarInt::from_u32(0x0102);
+
 /// The most bytes of received datagrams, [`DATAGRAM_ENTRY_OVERHEAD`] included for each, that
 /// wait for the application: the size of quinn's default datagram receive buffer. Beyond it
 /// the oldest are dropped.
@@ -256,8 +258,6 @@ mod worker {
     use wtransport_proto::session::HeadersParseError;
     use wtransport_proto::stream_header::StreamHeader;
     use wtransport_proto::stream_header::StreamKind;
-
-    pub(super) const H3_INTERNAL_ERROR: quinn::VarInt = quinn::VarInt::from_u32(0x0102);
 
     /// The most datagrams read at once. Bounded, so that the worker's other work goes on while
     /// quinn, on another thread, keeps adding to them.
@@ -805,7 +805,6 @@ pub(crate) mod utils;
 
 #[cfg(all(test, feature = "self-signed"))]
 mod tests {
-    use super::worker::H3_INTERNAL_ERROR;
     use super::*;
     use crate::config::ServerConfig;
     use crate::driver::utils::varint_w2q;

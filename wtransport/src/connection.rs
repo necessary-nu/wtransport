@@ -203,19 +203,26 @@ impl Connection {
     ///
     /// Data the peer sends on a stream counts against the connection's receive window from the
     /// moment the stream opens, whether or not it has been accepted. The window the
-    /// configuration builders derive by default has room for a full stream receive window on
-    /// every stream the peer may open, so streams may be accepted and read one at a time.
+    /// configuration builders derive by default is 8/7 of the stream limits times the stream
+    /// receive window: (`max_concurrent_bidi_streams` + `max_concurrent_uni_streams`) ×
+    /// `stream_receive_window` × 8/7. That is room for a full stream receive window on every
+    /// stream the peer may open, and a seventh more, as quinn returns the credit the
+    /// application frees to the peer only once it amounts to an eighth of the window. So
+    /// streams may be accepted and read one at a time.
     ///
-    /// A smaller window, set with
+    /// A connection receive window below 8/7 of the stream limits times the stream receive
+    /// window, set with
     /// [`ServerConfigBuilder::receive_window`](crate::config::ServerConfigBuilder::receive_window)
     /// or
     /// [`ClientConfigBuilder::receive_window`](crate::config::ClientConfigBuilder::receive_window)
-    /// or in a transport configuration of the caller's, does not: streams left unaccepted or
-    /// unread can use it up and stall the one being read, until the idle timeout closes the
-    /// connection, or for ever with keep-alive on. With such a window, accept and read every
-    /// stream concurrently, or stop the ones that are not wanted; or raise the window, which
-    /// [`VarInt::MAX`] makes unlimited. Replies to the bidirectional streams this side opens
-    /// count against the same window (see [`open_bi`](Self::open_bi)).
+    /// or in a transport configuration of the caller's, is a hazard: once data on streams the
+    /// application is not reading, those not yet accepted among them, holds more than 7/8 of
+    /// the window, the peer gets no more credit for the stream being read. That stream then
+    /// stalls until the idle timeout closes the connection, or for ever with keep-alive on.
+    /// With such a window, accept and read every stream concurrently, or stop the ones that are
+    /// not wanted; or raise the window, which [`VarInt::MAX`] makes unlimited. Replies to the
+    /// bidirectional streams this side opens count against the same window (see
+    /// [`open_bi`](Self::open_bi)).
     ///
     /// # Cancel safety
     ///
@@ -242,8 +249,10 @@ impl Connection {
     /// # Flow control
     ///
     /// As for [`accept_uni`](Self::accept_uni): with the window the configuration builders
-    /// derive by default, streams may be accepted and read one at a time; with a smaller one,
-    /// accept and read every stream concurrently, or stop the ones that are not wanted.
+    /// derive by default, streams may be accepted and read one at a time. With a connection
+    /// receive window below 8/7 of the stream limits times the stream receive window, data on
+    /// streams not accepted or not read can stall the stream being read, so accept and read
+    /// every stream concurrently, or stop the ones that are not wanted.
     ///
     /// # Cancel safety
     ///

@@ -1230,14 +1230,12 @@ impl SessionRequest {
     /// [accepts upper-case names](crate::config::ServerConfigBuilder::accept_upper_case_header_names)),
     /// a name or value that is not UTF-8, a value that contains a control character other than
     /// horizontal tab (U+0000 to U+001F but U+0009, U+007F, or U+0080 to U+009F), a
-    /// connection-specific field (`connection`, `keep-alive`,
-    /// `proxy-connection`, `transfer-encoding` or `upgrade`, or `te` with a value other than
-    /// `trailers`), a pseudo-header field that is unknown, repeated or after a regular field, a
-    /// field section larger than
-    /// [`MAX_FIELD_SECTION_SIZE`] bytes as
-    /// RFC 9114 §4.2.2 counts them, an `:authority` or `:path` of the wrong syntax (see
-    /// [`authority`](Self::authority) and [`path`](Self::path)), or a `host` field that differs
-    /// from `:authority`.
+    /// connection-specific field (`connection`, `keep-alive`, `proxy-connection`,
+    /// `transfer-encoding` or `upgrade`, or `te` with a value other than `trailers`), a
+    /// pseudo-header field that is unknown, repeated or after a regular field, a field section
+    /// larger than [`MAX_FIELD_SECTION_SIZE`] bytes as RFC 9114 §4.2.2 counts them, an
+    /// `:authority` or `:path` of the wrong syntax (see [`authority`](Self::authority) and
+    /// [`path`](Self::path)), or a `host` field that differs from `:authority`.
     ///
     /// Some requests close the whole connection instead: one whose HEADERS frame has a payload
     /// larger than [`MAX_FIELD_SECTION_SIZE`] bytes, which no field section within that limit

@@ -309,6 +309,12 @@ pub enum StreamWriteError {
     NotConnected,
 
     /// The stream was already finished or reset locally.
+    ///
+    /// The [`AsyncWrite`](tokio::io::AsyncWrite) implementations of
+    /// [`SendStream`](crate::stream::SendStream) and [`BiStream`](crate::stream::BiStream)
+    /// report it as an [`std::io::Error`] of kind
+    /// [`InvalidInput`](std::io::ErrorKind::InvalidInput), whose
+    /// [inner error](std::io::Error::get_ref) is this variant.
     #[error("stream closed")]
     Closed,
 

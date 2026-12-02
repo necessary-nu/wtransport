@@ -92,10 +92,19 @@ pub enum InvalidHeader {
     ///
     /// Of this crate's methods, only
     /// [`SessionRequest::insert`](crate::session::SessionRequest::insert) returns it. The
-    /// `wtransport` crate's `ConnectRequestBuilder::add_header` returns it for a `host` field
-    /// of any value, as the request it builds takes `:authority` from its URL.
+    /// `wtransport` crate's `ConnectRequestBuilder::add_header` refuses a `host` field of any
+    /// value, equal to the authority or not, with [`Host`](Self::Host).
     #[error("'host' field differs from ':authority'")]
     HostMismatch,
+
+    /// The field is `host`, which is not accepted whatever its value, as the request's
+    /// authority comes from the URL it is made for.
+    ///
+    /// None of this crate's methods returns it: the `wtransport` crate's
+    /// `ConnectRequestBuilder::add_header` does, for a `host` field in any case, as the request
+    /// it builds takes `:authority` from its URL.
+    #[error("'host' field not accepted: the request's authority comes from its URL")]
+    Host,
 
     /// The field would make the headers larger than [`MAX_FIELD_SECTION_SIZE`], as
     /// [`Headers::field_section_size`] counts it.

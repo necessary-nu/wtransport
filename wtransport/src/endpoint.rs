@@ -804,8 +804,8 @@ impl ConnectRequestBuilder {
     /// - [`InvalidHeader::ConnectionSpecific`] if the field is one that HTTP/3 forbids (RFC 9114
     ///   §4.2): `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding` or
     ///   `upgrade`, or `te` with a value other than `trailers`;
-    /// - [`InvalidHeader::HostMismatch`] if the name is `host`, whatever its value: the
-    ///   request's `:authority` is the URL's host and port, and a server refuses a request
+    /// - [`InvalidHeader::Host`] if the name is `host`, in any case and whatever its value:
+    ///   the request's `:authority` is the URL's host and port, and a server refuses a request
     ///   whose `host` differs from it (RFC 9114 §4.3.1);
     /// - [`InvalidHeader::SectionTooLarge`] if the additional headers would be larger than
     ///   [`MAX_FIELD_SECTION_SIZE`] bytes as RFC 9114 §4.2.2 counts them.
@@ -831,7 +831,7 @@ impl ConnectRequestBuilder {
 
         // `:authority` comes from the URL, and a server compares `host` with it.
         if key.eq_ignore_ascii_case("host") {
-            return Err(InvalidHeader::HostMismatch);
+            return Err(InvalidHeader::Host);
         }
 
         self.additional_headers.insert(key, value)?;
@@ -2779,7 +2779,7 @@ mod tests {
             ("x-note", "paid\u{85}", InvalidHeader::Value),
             ("Connection", "close", InvalidHeader::ConnectionSpecific),
             ("te", "gzip", InvalidHeader::ConnectionSpecific),
-            ("host", "evil.example", InvalidHeader::HostMismatch),
+            ("host", "evil.example", InvalidHeader::Host),
             (
                 "x-a",
                 &format!("{largest}a"),
@@ -2812,10 +2812,11 @@ mod tests {
             ("https://[::1]:4433/", "host", "[::1]:4433"),
             ("not a url", "host", "example.com"),
         ] {
+            let refused = ConnectOptions::builder(url).add_header(name, host).err();
+            assert_eq!(refused, Some(InvalidHeader::Host), "{url} {name}: {host:?}");
             assert_eq!(
-                ConnectOptions::builder(url).add_header(name, host).err(),
-                Some(InvalidHeader::HostMismatch),
-                "{url} {name}: {host:?}"
+                refused.unwrap().to_string(),
+                "'host' field not accepted: the request's authority comes from its URL"
             );
         }
     }

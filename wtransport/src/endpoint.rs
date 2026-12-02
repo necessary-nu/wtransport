@@ -99,7 +99,7 @@ pub mod endpoint_side {
 /// # async fn run() -> Result<()> {
 /// # let config = ServerConfig::builder()
 /// #       .with_bind_default(4433)
-/// #       .with_identity(Identity::self_signed(["doc"]).unwrap())?
+/// #       .with_identity(Identity::load_pemfiles("cert.pem", "key.pem").await?)?
 /// #       .build();
 /// let server = Endpoint::server(config)?;
 /// while let Some(incoming_session) = server.accept().await {

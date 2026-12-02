@@ -92,12 +92,12 @@ where
     /// will be set.
     #[inline(always)]
     pub fn subscribe(&self) -> SharedResultGet<T> {
-        SharedResultGet(Mutex::new(self.0.subscribe()))
+        SharedResultGet(self.0.subscribe())
     }
 }
 
 #[derive(Debug)]
-pub struct SharedResultGet<T>(Mutex<watch::Receiver<Option<T>>>);
+pub struct SharedResultGet<T>(watch::Receiver<Option<T>>);
 
 impl<T> SharedResultGet<T>
 where
@@ -111,17 +111,22 @@ where
     /// If all setters are dead before setting any result, this will
     /// return `None`. And all successive calls will return `None`.
     pub async fn result(&self) -> Option<T> {
-        let mut lock = self.0.lock().await;
+        let mut receiver = self.0.clone();
 
         loop {
-            if let Some(result) = lock.borrow().clone() {
+            if let Some(result) = receiver.borrow().clone() {
                 return Some(result);
             }
 
-            if lock.changed().await.is_err() {
+            if receiver.changed().await.is_err() {
                 return None;
             }
         }
+    }
+
+    /// The shared result if it is set, without waiting.
+    pub fn peek(&self) -> Option<T> {
+        self.0.borrow().clone()
     }
 }
 
@@ -344,6 +349,22 @@ mod tests {
 
         assert!(matches!(poll_once(get.result()).await.unwrap(), Some(1)));
         assert!(matches!(poll_once(get.result()).await.unwrap(), Some(1)));
+    }
+
+    #[tokio::test]
+    async fn shared_result_peek() {
+        let set = SharedResultSet::new();
+        let get = set.subscribe();
+        assert_eq!(get.peek(), None);
+
+        // While another caller waits for the result.
+        let waiting = get.result();
+        let mut waiting = std::pin::pin!(waiting);
+        assert!(poll_once(waiting.as_mut()).await.is_none());
+
+        set.set(1);
+        assert_eq!(get.peek(), Some(1));
+        assert_eq!(waiting.await, Some(1));
     }
 
     fn session_id(session_stream_id: u32) -> SessionId {

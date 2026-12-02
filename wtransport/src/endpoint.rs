@@ -9,11 +9,13 @@ use crate::driver::streams::ProtoReadError;
 use crate::driver::streams::ProtoWriteError;
 use crate::driver::utils::varint_w2q;
 use crate::driver::Driver;
+use crate::driver::DriverError;
 use crate::driver::H3_INTERNAL_ERROR;
 use crate::error::AcceptError;
 use crate::error::ConnectingError;
 use crate::error::ConnectionError;
 use crate::error::HeadersTooLarge;
+use crate::error::SessionRejection;
 use crate::VarInt;
 use quinn::TokioRuntime;
 use std::fmt;
@@ -33,6 +35,7 @@ use tokio::time::error::Elapsed;
 use tracing::debug;
 use url::Host;
 use url::Url;
+use wtransport_proto::bytes::IoReadError;
 use wtransport_proto::error::ErrorCode;
 use wtransport_proto::frame::Frame;
 use wtransport_proto::frame::FrameKind;
@@ -346,6 +349,12 @@ impl Endpoint<endpoint_side::Client> {
     /// Interim (`1xx`) responses to the request are read and dropped, all within the handshake
     /// timeout, until the final one. A `101` response, which HTTP/3 does not support, closes
     /// the connection with `H3_MESSAGE_ERROR`, and so does a malformed response.
+    ///
+    /// Returns [`ConnectingError::SessionRejected`] if the server answers with a status that is
+    /// not a success, or refuses the request stream without answering (see
+    /// [`SessionRejection`]). If the connection closes first, it returns
+    /// [`ConnectingError::ConnectionError`] with why: with [`ConnectionError::LocalH3Error`]
+    /// if the client closed it because the server broke the protocol.
     pub async fn connect<O>(&self, options: O) -> Result<Connection, ConnectingError>
     where
         O: IntoConnectOptions,
@@ -421,13 +430,14 @@ impl Endpoint<endpoint_side::Client> {
         progress.quic_connection = Some(quic_connection.clone());
 
         let driver = Driver::init(quic_connection.clone(), self.side.receive_options);
+        let connection_error =
+            |driver_error| ConnectingError::ConnectionError(driver.connection_error(driver_error));
+        let protocol_error = |error_code| {
+            close_with(&quic_connection, error_code);
+            ConnectingError::ConnectionError(ConnectionError::local_h3_error(error_code))
+        };
 
-        let settings = driver.accept_settings().await.map_err(|driver_error| {
-            ConnectingError::ConnectionError(ConnectionError::with_driver_error(
-                driver_error,
-                &quic_connection,
-            ))
-        })?;
+        let settings = driver.accept_settings().await.map_err(connection_error)?;
         progress.settings_received = true;
 
         if !server_supports_webtransport(&settings) {
@@ -441,14 +451,10 @@ impl Endpoint<endpoint_side::Client> {
             return Err(ConnectingError::RequestTooLarge(too_large));
         }
 
-        let mut stream_session = match driver.open_session(session_request_proto).await {
-            Ok(stream_session) => stream_session,
-            Err(driver_error) => {
-                return Err(ConnectingError::ConnectionError(
-                    ConnectionError::with_driver_error(driver_error, &quic_connection),
-                ))
-            }
-        };
+        let mut stream_session = driver
+            .open_session(session_request_proto)
+            .await
+            .map_err(connection_error)?;
 
         let session_id = stream_session.session_id();
 
@@ -457,38 +463,39 @@ impl Endpoint<endpoint_side::Client> {
             .await
         {
             Ok(()) => {}
-            Err(ProtoWriteError::Stopped) => {
-                return Err(ConnectingError::SessionRejected);
-            }
+            Err(ProtoWriteError::Stopped) => return Err(refused(&stream_session)),
             Err(ProtoWriteError::NotConnected) => {
-                return Err(ConnectingError::with_no_connection(&quic_connection));
+                return Err(connection_error(DriverError::NotConnected));
             }
         }
 
-        let session_response = read_final_response(&mut stream_session, self.side.receive_options)
+        let response = read_final_response(&mut stream_session, self.side.receive_options).await;
+        let session_response = match response {
+            Ok(session_response) => session_response,
+            Err(ProtoReadError::H3(error_code)) => return Err(protocol_error(error_code)),
+            // A frame cut short by the end of the stream (RFC 9114 §7.1).
+            Err(ProtoReadError::IO(IoReadError::UnexpectedFin)) => {
+                return Err(protocol_error(ErrorCode::Frame));
+            }
+            // The connection is still open, but the server will not answer on the stream.
+            Err(ProtoReadError::IO(IoReadError::Reset | IoReadError::ImmediateFin)) => {
+                return Err(refused(&stream_session));
+            }
+            Err(ProtoReadError::IO(IoReadError::NotConnected)) => {
+                return Err(connection_error(DriverError::NotConnected));
+            }
+        };
+
+        if !session_response.code().is_successful() {
+            return Err(ConnectingError::SessionRejected(SessionRejection::Status(
+                session_response.code(),
+            )));
+        }
+
+        driver
+            .register_session(stream_session)
             .await
-            .map_err(|error| match error {
-                ProtoReadError::H3(error_code) => {
-                    close_with(&quic_connection, error_code);
-                    ConnectingError::ConnectionError(ConnectionError::local_h3_error(error_code))
-                }
-                ProtoReadError::IO(_io_error) => {
-                    ConnectingError::with_no_connection(&quic_connection)
-                }
-            })?;
-
-        if session_response.code().is_successful() {
-            match driver.register_session(stream_session).await {
-                Ok(()) => {}
-                Err(driver_error) => {
-                    return Err(ConnectingError::ConnectionError(
-                        ConnectionError::with_driver_error(driver_error, &quic_connection),
-                    ))
-                }
-            }
-        } else {
-            return Err(ConnectingError::SessionRejected);
-        }
+            .map_err(connection_error)?;
 
         Ok(Connection::new(
             quic_connection,
@@ -876,9 +883,10 @@ impl IncomingSessionFuture {
 
         let driver = Driver::init(quic_connection.clone(), receive_options);
 
-        let settings = driver.accept_settings().await.map_err(|driver_error| {
-            ConnectionError::with_driver_error(driver_error, &quic_connection)
-        })?;
+        let settings = driver
+            .accept_settings()
+            .await
+            .map_err(|driver_error| driver.connection_error(driver_error))?;
         progress.settings_received = true;
 
         // Any session would be malformed, and the connection carries nothing else.
@@ -886,9 +894,10 @@ impl IncomingSessionFuture {
             return Err(requirements_not_met(&quic_connection));
         }
 
-        let stream_session = driver.accept_session().await.map_err(|driver_error| {
-            ConnectionError::with_driver_error(driver_error, &quic_connection)
-        })?;
+        let stream_session = driver
+            .accept_session()
+            .await
+            .map_err(|driver_error| driver.connection_error(driver_error))?;
 
         Ok(SessionRequest {
             quic_connection,
@@ -1111,9 +1120,7 @@ impl SessionRequest {
         self.driver
             .register_session(self.stream_session)
             .await
-            .map_err(|driver_error| {
-                ConnectionError::with_driver_error(driver_error, &self.quic_connection)
-            })?;
+            .map_err(|driver_error| self.driver.connection_error(driver_error))?;
 
         Ok(Connection::new(
             self.quic_connection,
@@ -1147,7 +1154,7 @@ impl SessionRequest {
         match self.stream_session.write_frame(frame).await {
             Ok(()) => Ok(()),
             Err(ProtoWriteError::NotConnected) => {
-                Err(ConnectionError::no_connect(&self.quic_connection))
+                Err(self.driver.connection_error(DriverError::NotConnected))
             }
             Err(ProtoWriteError::Stopped) => {
                 self.quic_connection
@@ -1339,6 +1346,14 @@ fn close_with(quic_connection: &quinn::Connection, error_code: ErrorCode) {
     quic_connection.close(varint_w2q(error_code.to_code()), b"");
 }
 
+/// The error for a session request the server refused on `stream_session` without answering.
+fn refused(stream_session: &StreamSession) -> ConnectingError {
+    ConnectingError::SessionRejected(match stream_session.refusal_code() {
+        Some(code) => SessionRejection::Refused(code),
+        None => SessionRejection::Unanswered,
+    })
+}
+
 /// Runs `future` to completion, or until `timeout` has passed since the first poll.
 async fn within<F>(timeout: Option<Duration>, future: F) -> Result<F::Output, Elapsed>
 where
@@ -1421,6 +1436,8 @@ mod tests {
     use crate::config::DnsLookupAllFuture;
     use crate::config::DnsLookupFuture;
     use crate::config::TokioDnsResolver;
+    use crate::error::ApplicationClose;
+    use crate::test_utils::close_session_frame;
     use crate::test_utils::open_client_control_stream;
     use crate::test_utils::plain_quic_client;
     use crate::test_utils::quic_connection_pair;
@@ -2504,6 +2521,154 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn accept_reports_the_protocol_error_that_closed_the_connection() {
+        let (server, certificate_chain) = server_with_handshake_timeout(None);
+        let mut handshake = PlainHandshake::start(&server, &certificate_chain, keep_alive()).await;
+        let mut control = open_client_control_stream(&handshake.connection).await;
+        let _request = send_session_request(&handshake.connection, "https://localhost/").await;
+        let request = handshake.server_result().await.0.unwrap();
+
+        // Ending its control stream is a connection error (RFC 9114 §6.2.1).
+        control.finish().unwrap();
+        assert_closed_with(&handshake.connection, ErrorCode::ClosedCriticalStream).await;
+
+        let accepted = tokio::time::timeout(Duration::from_secs(2), request.accept())
+            .await
+            .expect("accept ends");
+        assert_eq!(
+            accepted.err(),
+            Some(AcceptError::ConnectionError(
+                ConnectionError::local_h3_error(ErrorCode::ClosedCriticalStream)
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_reports_the_protocol_error_that_closed_the_connection() {
+        let (server, certificate_chain) = plain_quic_server();
+        let client = pinning_client(&certificate_chain);
+        let url = format!("https://{}/", server.local_addr().unwrap());
+
+        let (connected, _server_side) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(client.connect(url), async {
+                let (connection, mut control, response) = accept_request_stream(&server).await;
+                control.finish().unwrap();
+                (connection, response)
+            })
+        })
+        .await
+        .expect("the session request ends");
+
+        assert!(
+            matches!(
+                &connected,
+                Err(ConnectingError::ConnectionError(error))
+                    if *error == ConnectionError::local_h3_error(ErrorCode::ClosedCriticalStream)
+            ),
+            "{connected:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_request_is_rejected_with_the_code_it_was_refused_with() {
+        let (server, certificate_chain) = plain_quic_server();
+        let client = pinning_client(&certificate_chain);
+        let url = format!("https://{}/", server.local_addr().unwrap());
+        let rejected = ErrorCode::RequestRejected.to_code();
+        let malformed = ErrorCode::Message.to_code();
+
+        // The code the server stops the request with, and the one it resets the response with,
+        // or else finishes it with no answer: as this crate's server refuses a request, a
+        // response reset alone, as releases before it refused one, and no answer at all.
+        for (stop, reset, expected) in [
+            (
+                Some(rejected),
+                Some(rejected),
+                SessionRejection::Refused(rejected),
+            ),
+            (None, Some(malformed), SessionRejection::Refused(malformed)),
+            (Some(rejected), None, SessionRejection::Refused(rejected)),
+            (None, None, SessionRejection::Unanswered),
+        ] {
+            let (connected, _server_side) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(client.connect(url.as_str()), async {
+                    let connection = server.accept().await.unwrap().await.unwrap();
+                    let control =
+                        open_control_stream(&connection, webtransport_settings().build()).await;
+                    let (mut response, mut request) = connection.accept_bi().await.unwrap();
+                    if let Some(code) = stop {
+                        request.stop(varint_w2q(code)).unwrap();
+                    }
+                    match reset {
+                        Some(code) => response.reset(varint_w2q(code)).unwrap(),
+                        None => response.finish().unwrap(),
+                    }
+                    (connection, control, response, request)
+                })
+            })
+            .await
+            .expect("the session request ends");
+
+            assert!(
+                matches!(
+                    &connected,
+                    Err(ConnectingError::SessionRejected(rejection)) if *rejection == expected
+                ),
+                "{stop:?} {reset:?}: {connected:?}"
+            );
+        }
+    }
+
+    // On several threads, so that a call waiting for the close can run while the driver
+    // closes the connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn server_closing_the_session_is_reported_to_the_client() {
+        let (server, certificate_chain) = plain_quic_server();
+        let client = pinning_client(&certificate_chain);
+        let url = format!("https://{}/", server.local_addr().unwrap());
+
+        let (connected, (_connection, _control, mut response)) =
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(client.connect(url), async {
+                    let (connection, control, mut response) = accept_request_stream(&server).await;
+                    let ok = headers_frame(&[(":status", "200")]);
+                    response.write_all(&ok).await.unwrap();
+                    (connection, control, response)
+                })
+            })
+            .await
+            .expect("the session is established");
+        let connection = connected.unwrap();
+        let waiting = tokio::spawn({
+            let connection = connection.clone();
+            async move { connection.closed().await }
+        });
+
+        response
+            .write_all(&close_session_frame(42, "ledger locked"))
+            .await
+            .unwrap();
+        response.finish().unwrap();
+
+        let expected = ConnectionError::ApplicationClosed(ApplicationClose::new(
+            VarInt::from_u32(42),
+            b"ledger locked".as_slice().into(),
+        ));
+        let waited = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .expect("closed() ends")
+            .unwrap();
+        assert_eq!(waited, expected);
+        let (opened_uni, opened_bi) = tokio::time::timeout(Duration::from_secs(2), async {
+            (connection.open_uni().await, connection.open_bi().await)
+        })
+        .await
+        .expect("opening ends");
+        assert_eq!(opened_uni.err(), Some(expected.clone()));
+        assert_eq!(opened_bi.err(), Some(expected));
+    }
+
+    #[tokio::test]
     async fn request_larger_than_the_server_accepts_is_not_sent() {
         const LIMIT: u32 = 300;
         let (server, certificate_chain) = plain_quic_server();
@@ -3033,7 +3198,14 @@ mod tests {
         .await
         .expect("the session request ends");
 
-        assert!(matches!(connected, Err(ConnectingError::SessionRejected)));
+        assert!(
+            matches!(
+                connected,
+                Err(ConnectingError::SessionRejected(SessionRejection::Status(status)))
+                    if status.into_inner() == 403
+            ),
+            "{connected:?}"
+        );
         assert_eq!(
             quic_connection.close_reason(),
             Some(quinn::ConnectionError::LocallyClosed)

@@ -5,11 +5,15 @@ use crate::tls::CertificateChain;
 use crate::tls::Identity;
 use crate::Connection;
 use crate::Endpoint;
+use crate::VarInt;
 use rustls::pki_types::CertificateDer;
 use rustls::RootCertStore;
+use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use wtransport_proto::bytes::BytesWriter;
+use wtransport_proto::frame::Frame;
 use wtransport_proto::session::SessionRequest;
 use wtransport_proto::settings::Settings;
 use wtransport_proto::stream_header::StreamHeader;
@@ -106,6 +110,24 @@ pub(crate) async fn send_session_request(
     let (mut request, response) = connection.open_bi().await.unwrap();
     request.write_all(&buffer).await.unwrap();
     (request, response)
+}
+
+/// A DATA frame holding a `CLOSE_WEBTRANSPORT_SESSION` capsule with `code` and `reason`, to
+/// write on a CONNECT stream.
+pub(crate) fn close_session_frame(code: u32, reason: &str) -> Vec<u8> {
+    let mut capsule = Vec::new();
+    capsule.put_varint(VarInt::from_u32(0x2843)).unwrap();
+    capsule
+        .put_varint(VarInt::from_u32(4 + reason.len() as u32))
+        .unwrap();
+    capsule.put_bytes(&code.to_be_bytes()).unwrap();
+    capsule.put_bytes(reason.as_bytes()).unwrap();
+
+    let mut frame = Vec::new();
+    Frame::new_data(Cow::Owned(capsule))
+        .write(&mut frame)
+        .unwrap();
+    frame
 }
 
 /// Establishes a WebTransport session between a server [`Endpoint`] and a client

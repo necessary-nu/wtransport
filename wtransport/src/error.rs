@@ -6,6 +6,7 @@ use std::fmt::Display;
 use std::fmt::Write;
 use std::net::SocketAddr;
 use wtransport_proto::error::ErrorCode;
+use wtransport_proto::ids::StatusCode;
 
 /// An enumeration representing various errors that can occur during a WebTransport connection.
 #[derive(thiserror::Error, Debug, Clone, Eq, PartialEq)]
@@ -14,15 +15,20 @@ pub enum ConnectionError {
     #[error("connection aborted by peer: {0}")]
     ConnectionClosed(ConnectionClose),
 
-    /// The connection was closed by the peer (application level).
+    /// The connection was closed by the peer (application level), or the peer closed the
+    /// WebTransport session: with a `CLOSE_WEBTRANSPORT_SESSION` capsule, whose code and reason
+    /// this carries, or by ending its CONNECT stream, which is code 0 with no reason.
     #[error("connection closed by peer: {0}")]
     ApplicationClosed(ApplicationClose),
 
-    /// The connection was locally closed.
+    /// The connection was closed by this side, and not because of anything the peer did: by
+    /// the application, with [`Connection::close`](crate::Connection::close) or
+    /// [`Endpoint::close`](crate::Endpoint::close), or because the task that serves it ended.
     #[error("connection locally closed")]
     LocallyClosed,
 
-    /// The connection was locally closed because an HTTP3 protocol violation.
+    /// This side closed the connection, with this error code, because of what the peer sent:
+    /// it broke HTTP/3 or WebTransport, or its SETTINGS do not support WebTransport.
     #[error("connection locally aborted: {0}")]
     LocalH3Error(H3Error),
 
@@ -89,9 +95,10 @@ pub enum ConnectingError {
     #[error(transparent)]
     ConnectionError(ConnectionError),
 
-    /// Request rejected.
-    #[error("server rejected WebTransport session request")]
-    SessionRejected,
+    /// The server rejected the session request: it answered with a status that is not a
+    /// success, or refused the request stream without answering.
+    #[error("server rejected WebTransport session request: {0}")]
+    SessionRejected(SessionRejection),
 
     /// The session request is too large to send, and was not sent.
     ///
@@ -134,18 +141,6 @@ pub enum ConnectingError {
 }
 
 impl ConnectingError {
-    pub(crate) fn with_no_connection(quic_connection: &quinn::Connection) -> Self {
-        ConnectingError::ConnectionError(match quic_connection.close_reason() {
-            Some(reason) => reason.into(),
-            None => {
-                // Connection still alive but error reported.
-                // This race condition can occur when driver threads are processing
-                // incoming streams while connection cleanup is triggered.
-                ConnectionError::LocallyClosed
-            }
-        })
-    }
-
     pub(crate) fn with_connect_error(error: quinn::ConnectError) -> Self {
         match error {
             quinn::ConnectError::EndpointStopping => ConnectingError::EndpointStopping,
@@ -162,6 +157,33 @@ impl ConnectingError {
             }
         }
     }
+}
+
+/// How a server rejected a session request, in
+/// [`ConnectingError::SessionRejected`].
+#[derive(thiserror::Error, Debug, Clone, Copy, Eq, PartialEq)]
+pub enum SessionRejection {
+    /// The server answered with this status, which is not a success (`2xx`).
+    ///
+    /// A server built on this crate answers `403`, `404` or `429` when the application calls
+    /// [`forbidden`](crate::endpoint::SessionRequest::forbidden),
+    /// [`not_found`](crate::endpoint::SessionRequest::not_found) or
+    /// [`too_many_requests`](crate::endpoint::SessionRequest::too_many_requests).
+    #[error("status {0}")]
+    Status(StatusCode),
+
+    /// The server refused the request stream without answering: it reset its response, or
+    /// stopped the request, with this HTTP/3 error code.
+    ///
+    /// A server built on this crate refuses a request it does not process, such as a second
+    /// session request on a connection, with `H3_REQUEST_REJECTED` (`0x10b`), and a malformed
+    /// one with `H3_MESSAGE_ERROR` (`0x10e`).
+    #[error("request refused with HTTP/3 error code {:#x}", .0.into_inner())]
+    Refused(VarInt),
+
+    /// The server ended its response without answering, and without an error code.
+    #[error("response ended without a status")]
+    Unanswered,
 }
 
 /// An error accepting a session request with

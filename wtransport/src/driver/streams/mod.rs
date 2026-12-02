@@ -9,10 +9,13 @@ use crate::SessionId;
 use crate::StreamId;
 use crate::VarInt;
 use std::future::poll_fn;
+use std::future::Future;
+use std::pin::pin;
 use std::pin::Pin;
 use std::task::ready;
 use std::task::Context;
 use std::task::Poll;
+use std::task::Waker;
 use tokio::io::ReadBuf;
 use wtransport_proto::error::ErrorCode;
 use wtransport_proto::frame::Frame;
@@ -102,6 +105,15 @@ impl QuicSendStream {
     #[inline(always)]
     pub fn priority(&self) -> Result<i32, ClosedStream> {
         self.stream.priority().map_err(|_| ClosedStream)
+    }
+
+    /// The code the peer stopped the stream with, if it has, without waiting.
+    pub fn stop_code(&self) -> Option<VarInt> {
+        let mut context = Context::from_waker(Waker::noop());
+        match pin!(self.stream.stopped()).poll(&mut context) {
+            Poll::Ready(Ok(Some(code))) => Some(varint_q2w(code)),
+            _ => None,
+        }
     }
 
     pub async fn stopped(&mut self) -> StreamWriteError {
@@ -261,6 +273,14 @@ impl QuicRecvStream {
             Poll::Ready(Ok(()))
         })
         .await
+    }
+
+    /// The code the peer reset the stream with, if a read has failed for that.
+    pub fn reset_code(&self) -> Option<VarInt> {
+        match &self.error {
+            Some(quinn::ReadError::Reset(code)) => Some(varint_q2w(*code)),
+            _ => None,
+        }
     }
 
     #[inline(always)]
@@ -664,6 +684,16 @@ pub mod session {
 
         pub fn reset(&mut self, error_code: VarInt) {
             let _ = self.stream.0.reset(error_code);
+        }
+
+        /// The code the peer refused the stream with, if it has, without waiting: the one it
+        /// reset the receiving half with, as a failed read found, or else the one it stopped
+        /// the sending half with.
+        pub fn refusal_code(&self) -> Option<VarInt> {
+            self.stream
+                .1
+                .reset_code()
+                .or_else(|| self.stream.0.stop_code())
         }
     }
 }

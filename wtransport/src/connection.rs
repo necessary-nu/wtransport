@@ -204,9 +204,7 @@ impl Connection {
             .driver
             .accept_uni(self.session_id)
             .await
-            .map_err(|driver_error| {
-                ConnectionError::with_driver_error(driver_error, &self.quic_connection)
-            })?
+            .map_err(|driver_error| self.driver.connection_error(driver_error))?
             .into_stream();
 
         Ok(RecvStream::new(stream))
@@ -239,9 +237,7 @@ impl Connection {
             .driver
             .accept_bi(self.session_id)
             .await
-            .map_err(|driver_error| {
-                ConnectionError::with_driver_error(driver_error, &self.quic_connection)
-            })?
+            .map_err(|driver_error| self.driver.connection_error(driver_error))?
             .into_stream();
 
         Ok((SendStream::new(stream.0), RecvStream::new(stream.1)))
@@ -278,9 +274,7 @@ impl Connection {
         self.driver
             .open_uni(self.session_id)
             .await
-            .map_err(|driver_error| {
-                ConnectionError::with_driver_error(driver_error, &self.quic_connection)
-            })
+            .map_err(|driver_error| self.driver.connection_error(driver_error))
     }
 
     /// Asynchronously opens a new bidirectional stream.
@@ -320,9 +314,7 @@ impl Connection {
         self.driver
             .open_bi(self.session_id)
             .await
-            .map_err(|driver_error| {
-                ConnectionError::with_driver_error(driver_error, &self.quic_connection)
-            })
+            .map_err(|driver_error| self.driver.connection_error(driver_error))
     }
 
     /// Asynchronously receives an application datagram from the remote peer.
@@ -350,9 +342,7 @@ impl Connection {
         self.driver
             .receive_datagram()
             .await
-            .map_err(|driver_error| {
-                ConnectionError::with_driver_error(driver_error, &self.quic_connection)
-            })
+            .map_err(|driver_error| self.driver.connection_error(driver_error))
     }
 
     /// Sends an application datagram to the remote peer.
@@ -384,8 +374,15 @@ impl Connection {
     }
 
     /// Waits for the connection to be closed for any reason.
+    ///
+    /// When this side closed the connection because of something the peer did, the error says
+    /// what, as it does from the other methods that fail once the connection is closed:
+    /// [`ConnectionError::ApplicationClosed`], with the peer's code and reason, when the peer
+    /// closed the session, and [`ConnectionError::LocalH3Error`] when it broke the protocol.
+    /// [`ConnectionError::LocallyClosed`] is for a close of this side's own, such as
+    /// [`close`](Self::close).
     pub async fn closed(&self) -> ConnectionError {
-        self.quic_connection.closed().await.into()
+        self.driver.closed().await
     }
 
     /// Returns the WebTransport session identifier.
@@ -521,8 +518,164 @@ impl Connection {
 
 #[cfg(all(test, feature = "self-signed"))]
 mod tests {
+    use super::*;
+    use crate::config::ServerConfig;
+    use crate::endpoint::endpoint_side::Server;
+    use crate::error::ApplicationClose;
+    use crate::test_utils::close_session_frame;
+    use crate::test_utils::open_client_control_stream;
+    use crate::test_utils::plain_quic_client;
+    use crate::test_utils::send_session_request;
     use crate::test_utils::session_pair;
-    use std::time::Duration;
+    use crate::tls::Identity;
+    use crate::Endpoint;
+    use wtransport_proto::error::ErrorCode;
+
+    /// A session that a server endpoint accepted from a plain QUIC client.
+    struct PlainClientSession {
+        _server: Endpoint<Server>,
+        _client: quinn::Endpoint,
+        /// The server's side of the session.
+        session: Connection,
+        /// The client's side of the QUIC connection.
+        connection: quinn::Connection,
+        control: quinn::SendStream,
+        request: quinn::SendStream,
+        _response: quinn::RecvStream,
+    }
+
+    async fn session_with_plain_client() -> PlainClientSession {
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+        let client = plain_quic_client(identity.certificate_chain(), Default::default());
+        let server = Endpoint::server(
+            ServerConfig::builder()
+                .with_bind_address(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .with_identity(identity)
+                .unwrap()
+                .build(),
+        )
+        .unwrap();
+        let address = server.local_addr().unwrap();
+
+        let (session, (connection, control, (request, response))) =
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(
+                    async { server.accept().await.unwrap().await.unwrap().accept().await },
+                    async {
+                        let connection = client.connect(address, "localhost").unwrap().await;
+                        let connection = connection.unwrap();
+                        let control = open_client_control_stream(&connection).await;
+                        let streams = send_session_request(&connection, "https://localhost/").await;
+                        (connection, control, streams)
+                    },
+                )
+            })
+            .await
+            .expect("the session is established");
+
+        PlainClientSession {
+            _server: server,
+            _client: client,
+            session: session.unwrap(),
+            connection,
+            control,
+            request,
+            _response: response,
+        }
+    }
+
+    /// The errors each call that reports a closed connection gives on `connection`, once it
+    /// is closed.
+    async fn errors_once_closed(connection: &Connection) -> [ConnectionError; 6] {
+        fn error<T>(result: Result<T, ConnectionError>) -> ConnectionError {
+            result.err().expect("the call fails")
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            [
+                connection.closed().await,
+                error(connection.open_uni().await),
+                error(connection.open_bi().await),
+                error(connection.accept_uni().await),
+                error(connection.accept_bi().await),
+                error(connection.receive_datagram().await),
+            ]
+        })
+        .await
+        .expect("every call ends once the connection is closed")
+    }
+
+    // On several threads, so that a call waiting for the close can run while the driver
+    // closes the connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_closing_the_session_is_reported_by_every_call() {
+        let mut plain = session_with_plain_client().await;
+        let waiting = tokio::spawn({
+            let session = plain.session.clone();
+            async move { session.closed().await }
+        });
+
+        plain
+            .request
+            .write_all(&close_session_frame(42, "ledger locked"))
+            .await
+            .unwrap();
+        plain.request.finish().unwrap();
+
+        let expected = ConnectionError::ApplicationClosed(ApplicationClose::new(
+            VarInt::from_u32(42),
+            b"ledger locked".as_slice().into(),
+        ));
+        let waited = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .expect("closed() ends")
+            .unwrap();
+        assert_eq!(waited, expected);
+        for error in errors_once_closed(&plain.session).await {
+            assert_eq!(error, expected);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_protocol_violation_is_reported_by_every_call() {
+        let mut plain = session_with_plain_client().await;
+        let waiting = tokio::spawn({
+            let session = plain.session.clone();
+            async move { session.closed().await }
+        });
+
+        // Ending its control stream is a connection error (RFC 9114 §6.2.1).
+        plain.control.finish().unwrap();
+
+        let expected = ConnectionError::local_h3_error(ErrorCode::ClosedCriticalStream);
+        let waited = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .expect("closed() ends")
+            .unwrap();
+        assert_eq!(waited, expected);
+        for error in errors_once_closed(&plain.session).await {
+            assert_eq!(error, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn application_close_is_reported_as_local() {
+        let plain = session_with_plain_client().await;
+
+        plain.session.close(VarInt::from_u32(7), b"done");
+
+        for error in errors_once_closed(&plain.session).await {
+            assert_eq!(error, ConnectionError::LocallyClosed);
+        }
+        let reason = tokio::time::timeout(Duration::from_secs(2), plain.connection.closed())
+            .await
+            .unwrap();
+        assert!(
+            matches!(&reason, quinn::ConnectionError::ApplicationClosed(close)
+                if close.error_code == quinn::VarInt::from_u32(7)),
+            "{reason:?}"
+        );
+    }
 
     #[tokio::test]
     async fn datagrams_wait_for_the_application_outside_quinn() {

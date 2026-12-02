@@ -11,6 +11,7 @@ use crate::driver::utils::SendError;
 use crate::driver::utils::SharedResultGet;
 use crate::driver::utils::SharedResultSet;
 use crate::error::ApplicationClose;
+use crate::error::ConnectionError;
 use crate::error::SendDatagramError;
 use crate::stream::OpeningBiStream;
 use crate::stream::OpeningUniStream;
@@ -230,6 +231,38 @@ impl Driver {
         }
     }
 
+    /// The error to report for an operation on the connection that failed with
+    /// `driver_error`.
+    ///
+    /// An operation that failed for want of a connection reports what the driver recorded when
+    /// the driver itself closed the connection, because the peer closed the session or broke
+    /// the protocol, rather than the local close that quinn reports then. Never waits: the
+    /// driver records that before it closes the connection.
+    pub fn connection_error(&self, driver_error: DriverError) -> ConnectionError {
+        let driver_error = match driver_error {
+            DriverError::NotConnected => self
+                .driver_result
+                .peek()
+                .unwrap_or(DriverError::NotConnected),
+            driver_error => driver_error,
+        };
+
+        ConnectionError::with_driver_error(driver_error, &self.quic_connection)
+    }
+
+    /// Waits for the connection to be closed, and returns why, as
+    /// [`connection_error`](Self::connection_error) reports it.
+    pub async fn closed(&self) -> ConnectionError {
+        let quic_error = self.quic_connection.closed().await;
+
+        match self.driver_result.peek() {
+            Some(driver_error @ (DriverError::Proto(_) | DriverError::ApplicationClosed(_))) => {
+                ConnectionError::with_driver_error(driver_error, &self.quic_connection)
+            }
+            Some(DriverError::NotConnected) | None => quic_error.into(),
+        }
+    }
+
     async fn result(&self) -> DriverError {
         self.driver_result
             .result()
@@ -338,22 +371,22 @@ mod worker {
 
             debug!("Ended with error: {:?}", error);
 
-            match &error {
-                DriverError::ApplicationClosed(_) => {
-                    // Termination procedure
-                    // TODO Reset send sides of all streams with SessionGone error
-                    self.quic_connection
-                        .close(varint_w2q(ErrorCode::NoError.to_code()), b"");
-                }
-                DriverError::Proto(error_code) => {
-                    self.quic_connection
-                        .close(varint_w2q(error_code.to_code()), b"");
-                }
-                DriverError::NotConnected => (),
-            }
+            let close_code = match &error {
+                // TODO Reset send sides of all streams with SessionGone error
+                DriverError::ApplicationClosed(_) => Some(ErrorCode::NoError),
+                DriverError::Proto(error_code) => Some(*error_code),
+                DriverError::NotConnected => None,
+            };
 
+            // Published before the connection is closed, so that a caller the close wakes
+            // finds why, rather than taking the close for one the application asked for.
             self.driver_result.set(error);
             self.published = true;
+
+            if let Some(close_code) = close_code {
+                self.quic_connection
+                    .close(varint_w2q(close_code.to_code()), b"");
+            }
         }
 
         async fn run_impl(&mut self) -> Result<(), DriverError> {

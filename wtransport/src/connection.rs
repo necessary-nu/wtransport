@@ -841,6 +841,7 @@ mod tests {
         .await
         .expect("the flood is under way");
 
+        let datagram_queue = plain.session.driver.datagram_queue();
         drop(plain.session);
 
         let flood_end = tokio::time::timeout(Duration::from_secs(2), flood)
@@ -861,7 +862,16 @@ mod tests {
             Some(quinn::ConnectionError::LocallyClosed)
         );
 
-        // Nothing quinn received keeps its packet allocated for as long as the stream is kept.
+        // Nothing quinn received keeps its packet allocated for as long as the stream is kept,
+        // once the driver, which closes the connection before it takes what quinn holds, is
+        // done.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while datagram_queue.strong_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the driver ends");
         let mut context = Context::from_waker(Waker::noop());
         assert!(matches!(
             pin!(server_connection.read_datagram()).poll(&mut context),

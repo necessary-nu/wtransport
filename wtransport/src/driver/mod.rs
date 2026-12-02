@@ -293,6 +293,13 @@ impl Driver {
         ConnectionError::with_driver_error(driver_error, &self.quic_connection)
     }
 
+    /// The datagram queue, which the worker holds until it is dropped: once this handle no
+    /// longer upgrades, without the driver, the worker has ended.
+    #[cfg(test)]
+    pub(crate) fn datagram_queue(&self) -> std::sync::Weak<DatagramQueue> {
+        Arc::downgrade(&self.datagrams)
+    }
+
     async fn result(&self) -> DriverError {
         self.driver_result
             .result()

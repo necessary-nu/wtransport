@@ -314,6 +314,14 @@ impl Endpoint<endpoint_side::Client> {
     /// Returns [`ConnectingError::ConnectionError`] with [`ConnectionError::TimedOut`] if the
     /// connection is not established within the
     /// [`handshake_timeout`](crate::config::ClientConfigBuilder::handshake_timeout).
+    ///
+    /// Returns [`ConnectingError::InvalidUrl`] if the URL is not an `https` URL. Once the QUIC
+    /// connection is up, and before the request is sent, it also returns
+    /// [`ConnectingError::InvalidUrl`] if the host has a character that RFC 3986 does not
+    /// allow in a host, such as `{`, or if the request would be larger than
+    /// [`MAX_FIELD_SECTION_SIZE`](crate::proto::headers::MAX_FIELD_SECTION_SIZE) bytes, and
+    /// [`ConnectingError::ReservedHeader`] if an additional header is refused (see
+    /// [`ConnectRequestBuilder::add_header`]).
     pub async fn connect<O>(&self, options: O) -> Result<Connection, ConnectingError>
     where
         O: IntoConnectOptions,
@@ -577,12 +585,13 @@ impl ConnectRequestBuilder {
     /// and kept in [`ConnectOptions::additional_headers`], as `authorization`. Adding a name
     /// again, in any case, replaces the value added before.
     ///
-    /// A name that starts with `:` makes [`Endpoint::connect`] fail with
-    /// [`ConnectingError::ReservedHeader`], as pseudo-header fields are set from the URL.
-    ///
-    /// Nothing else is checked here. The name has to be a token (RFC 9110 §5.6.2) and the value
-    /// must not contain NUL, CR or LF: a server that validates field sections, a wtransport
-    /// server among them, refuses the request otherwise, and [`Endpoint::connect`] fails.
+    /// Nothing is checked here. [`Endpoint::connect`] fails with
+    /// [`ConnectingError::ReservedHeader`], naming the header, before it sends the request if
+    /// the name starts with `:` (pseudo-header fields are set from the URL) or is not a token
+    /// (RFC 9110 §5.6.2), if the value contains NUL, CR or LF, or if the headers make the
+    /// request larger than
+    /// [`MAX_FIELD_SECTION_SIZE`](crate::proto::headers::MAX_FIELD_SECTION_SIZE) bytes as
+    /// RFC 9114 §4.2.2 counts them.
     ///
     /// # Examples
     ///
@@ -877,11 +886,22 @@ impl SessionRequest {
     }
 
     /// Returns the `:authority` field of the request.
+    ///
+    /// It is a host and an optional port, as the client sent it: compare it
+    /// case-insensitively, and decode it if it holds a `%`. See
+    /// [`proto::session::SessionRequest::authority`](crate::proto::session::SessionRequest::authority)
+    /// for the syntax a request must meet to get here.
     pub fn authority(&self) -> &str {
         self.stream_session.request().authority()
     }
 
     /// Returns the `:path` field of the request.
+    ///
+    /// It is as the client sent it, neither percent-decoded nor normalised, and it may start
+    /// with `//`. Do not resolve it against a base URL, for example with `Url::join`:
+    /// `//evil.example/x` would make `evil.example` the host. See
+    /// [`proto::session::SessionRequest::path`](crate::proto::session::SessionRequest::path)
+    /// for the syntax a request must meet to get here.
     pub fn path(&self) -> &str {
         self.stream_session.request().path()
     }
@@ -903,10 +923,15 @@ impl SessionRequest {
     /// up `authorization`, not `Authorization`. A field the client sent more than once is held
     /// once, its values joined in the order received with `", "`, or with `"; "` for `cookie`.
     ///
-    /// A request whose field section is malformed never gets here: a name that is empty, not a
-    /// token or not lower case, a value that contains NUL, CR or LF, or a pseudo-header field
-    /// that is unknown, repeated or after a regular field makes the server stop the request
-    /// stream with `H3_MESSAGE_ERROR`.
+    /// A malformed request never gets here: the server stops its request stream and resets its
+    /// response stream with `H3_MESSAGE_ERROR`. That is a request with a name that is empty, not
+    /// a token or not lower case, a name or value that is not UTF-8, a value that contains NUL,
+    /// CR or LF, a pseudo-header field that is unknown, repeated or after a regular field, a
+    /// field section larger than
+    /// [`MAX_FIELD_SECTION_SIZE`](crate::proto::headers::MAX_FIELD_SECTION_SIZE) bytes as
+    /// RFC 9114 §4.2.2 counts them, an `:authority` or `:path` of the wrong syntax (see
+    /// [`authority`](Self::authority) and [`path`](Self::path)), or a `host` field that differs
+    /// from `:authority`.
     pub fn headers(&self) -> &HashMap<String, String> {
         self.stream_session.request().headers().as_ref()
     }
@@ -914,15 +939,18 @@ impl SessionRequest {
     /// Accepts the client request with headers.
     ///
     /// Header names are lower-cased, as HTTP/3 requires (RFC 9114 §4.2). Of names that are
-    /// then the same, the last one given is sent. Names must not start with `:`: `:status`
-    /// would replace the response's status code, and any other pseudo-header field makes a
-    /// client that validates responses, a wtransport client among them, refuse the response.
-    /// As in [`ConnectRequestBuilder::add_header`], a name has to be a token and a value must
-    /// not contain NUL, CR or LF.
+    /// then the same, the last one given is sent.
     ///
     /// See [`accept`](Self::accept) for the receive window.
     ///
     /// # Errors
+    ///
+    /// Returns [`ConnectionError::LocalH3Error`] with `H3_MESSAGE_ERROR`, and closes the
+    /// connection without sending a response, if a header is refused: a name that starts with
+    /// `:` (`:status` is set by this method) or is not a token (RFC 9110 §5.6.2), a value that
+    /// contains NUL, CR or LF, or headers that make the response larger than
+    /// [`MAX_FIELD_SECTION_SIZE`](crate::proto::headers::MAX_FIELD_SECTION_SIZE) bytes as
+    /// RFC 9114 §4.2.2 counts them.
     ///
     /// Returns [`ConnectionError::TimedOut`], and closes the connection, if the response is not
     /// written within the

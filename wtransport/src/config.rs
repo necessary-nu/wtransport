@@ -142,6 +142,73 @@ pub enum Ipv6DualStackConfig {
 /// Invalid idle timeout.
 pub struct InvalidIdleTimeout;
 
+/// A TLS configuration that cannot secure QUIC connections.
+///
+/// Returned by the configuration builders' `with_custom_tls` and
+/// `with_custom_tls_and_transport` methods. Its message says what rustls or quinn refused.
+#[derive(Debug, thiserror::Error)]
+#[error("TLS configuration cannot secure QUIC connections: {0}")]
+pub struct InvalidTlsConfig(TlsConfigRefusal);
+
+#[derive(Debug, thiserror::Error)]
+enum TlsConfigRefusal {
+    #[error("{0}")]
+    Rustls(rustls::Error),
+    #[error("no TLS13_AES_128_GCM_SHA256 cipher suite, which protects QUIC initial packets")]
+    NoInitialCipherSuite,
+}
+
+/// Server name of the QUIC connection a client TLS configuration is checked with. The `.invalid`
+/// top-level domain names no real server (RFC 6761), so the check finds no session ticket of
+/// the caller's to use up.
+const TLS_PROBE_SERVER_NAME: &str = "wtransport.invalid";
+
+/// quinn's crypto configuration of `tls_config`, which has to secure QUIC connections.
+///
+/// rustls checks a configuration for QUIC only when a connection is made with it, and quinn
+/// panics if that fails, while it holds its endpoint's lock: the panic poisons the lock and
+/// aborts the process. Making a connection here moves the check to configuration time.
+fn quic_server_crypto(
+    tls_config: TlsServerConfig,
+) -> Result<Arc<quinn::crypto::rustls::QuicServerConfig>, InvalidTlsConfig> {
+    let tls_config = Arc::new(tls_config);
+
+    rustls::quic::ServerConnection::new(tls_config.clone(), rustls::quic::Version::V1, Vec::new())
+        .map_err(|error| InvalidTlsConfig(TlsConfigRefusal::Rustls(error)))?;
+
+    quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)
+        .map(Arc::new)
+        .map_err(|_| InvalidTlsConfig(TlsConfigRefusal::NoInitialCipherSuite))
+}
+
+/// quinn's crypto configuration of a client TLS configuration this crate makes.
+fn default_client_crypto(
+    tls_config: TlsClientConfig,
+) -> Arc<quinn::crypto::rustls::QuicClientConfig> {
+    quic_client_crypto(tls_config).expect("the default TLS configuration secures QUIC")
+}
+
+/// The client counterpart of [`quic_server_crypto`].
+fn quic_client_crypto(
+    tls_config: TlsClientConfig,
+) -> Result<Arc<quinn::crypto::rustls::QuicClientConfig>, InvalidTlsConfig> {
+    let tls_config = Arc::new(tls_config);
+    let server_name = rustls::pki_types::ServerName::try_from(TLS_PROBE_SERVER_NAME)
+        .expect("the probe's server name is a DNS name");
+
+    rustls::quic::ClientConnection::new(
+        tls_config.clone(),
+        rustls::quic::Version::V1,
+        server_name,
+        Vec::new(),
+    )
+    .map_err(|error| InvalidTlsConfig(TlsConfigRefusal::Rustls(error)))?;
+
+    quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
+        .map(Arc::new)
+        .map_err(|_| InvalidTlsConfig(TlsConfigRefusal::NoInitialCipherSuite))
+}
+
 /// Handshake timeout of every configuration whose builder was not given one.
 pub(crate) const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -511,6 +578,11 @@ impl ServerConfig {
     /// A transport configuration set through it is used as given, so connections get its
     /// whole receive window from the start rather than a smaller one until their session is
     /// accepted (see [`receive_window`](ServerConfigBuilder::receive_window)).
+    ///
+    /// Nor can a TLS configuration set through it be checked, as quinn holds it. If rustls
+    /// cannot secure QUIC connections with it (see the errors of
+    /// [`with_custom_tls`](ServerConfigBuilder::with_custom_tls)), quinn panics when the first
+    /// client connects, while it holds the endpoint's lock, and the process aborts.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn quic_config_mut(&mut self) -> &mut quinn::ServerConfig {
@@ -634,18 +706,18 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     ) -> Result<ServerConfigBuilder<states::WantsTransportConfigServer>, InvalidIdentity> {
         use crate::tls::server::build_default_tls_config;
 
-        let tls_config = build_default_tls_config(identity)?;
+        let crypto = quic_server_crypto(build_default_tls_config(identity)?)
+            .expect("the default TLS configuration secures QUIC");
         let quic_endpoint_config = quinn::EndpointConfig::default();
         let transport = TransportBuilder::Default(TransportOptions::default());
 
-        Ok(self.with(tls_config, quic_endpoint_config, transport))
+        Ok(self.with(crypto, quic_endpoint_config, transport))
     }
 
     /// Allows for manual configuration of a custom TLS setup using a provided
-    /// [`rustls::ServerConfig`], which must support
-    /// [`rustls::CipherSuite::TLS13_AES_128_GCM_SHA256`]. A suitable configuration
-    /// can be obtained using the `ring` crypto provider with a set of versions containing
-    /// [`rustls::version::TLS13`].
+    /// [`rustls::ServerConfig`], which must be able to secure QUIC connections (see
+    /// *Errors* below). A suitable configuration can be obtained using the `ring` crypto
+    /// provider with a set of versions containing [`rustls::version::TLS13`].
     ///
     /// This method is provided for advanced users who need fine-grained control over the
     /// TLS configuration. It allows you to pass a preconfigured [`rustls::ServerConfig`]
@@ -660,12 +732,24 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     /// are set to [`WEBTRANSPORT_ALPN`], so the server refuses clients that do not offer
     /// HTTP/3. Protocols the caller set are kept as they are.
     ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidTlsConfig`] if `tls_config` cannot secure QUIC connections. It has to
+    /// support TLS 1.3 with a cipher suite usable over QUIC, offer
+    /// [`TLS13_AES_128_GCM_SHA256`](rustls::CipherSuite::TLS13_AES_128_GCM_SHA256), which
+    /// protects QUIC's initial packets, and have a
+    /// [`max_early_data_size`](rustls::ServerConfig::max_early_data_size) of either `0` or
+    /// `u32::MAX`, as QUIC carries early data on streams. The check makes a rustls QUIC
+    /// connection from the configuration, so whatever rustls refuses over QUIC fails here
+    /// rather than when the first client connects.
+    ///
     /// # Example
     ///
     /// ```no_run
     /// use wtransport::tls::rustls;
     /// use wtransport::ServerConfig;
     ///
+    /// # fn run() -> anyhow::Result<()> {
     /// // Create a custom rustls::ServerConfig with specific TLS settings
     /// let custom_tls_config = rustls::ServerConfig::builder();
     /// // Customize TLS settings here...
@@ -676,18 +760,21 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     /// // Create a ServerConfigBuilder with the custom TLS configuration
     /// let server_config = ServerConfig::builder()
     ///     .with_bind_default(4433)
-    ///     .with_custom_tls(custom_tls_config)
+    ///     .with_custom_tls(custom_tls_config)?
     ///     .build();
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn with_custom_tls(
         self,
         mut tls_config: TlsServerConfig,
-    ) -> ServerConfigBuilder<states::WantsTransportConfigServer> {
+    ) -> Result<ServerConfigBuilder<states::WantsTransportConfigServer>, InvalidTlsConfig> {
         default_alpn(&mut tls_config.alpn_protocols);
+        let crypto = quic_server_crypto(tls_config)?;
         let quic_endpoint_config = quinn::EndpointConfig::default();
         let transport = TransportBuilder::Default(TransportOptions::default());
 
-        self.with(tls_config, quic_endpoint_config, transport)
+        Ok(self.with(crypto, quic_endpoint_config, transport))
     }
 
     /// Configures the server with a custom QUIC transport configuration and a default TLS setup
@@ -756,11 +843,12 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     ) -> Result<ServerConfigBuilder<states::WantsTransportConfigServer>, InvalidIdentity> {
         use crate::tls::server::build_default_tls_config;
 
-        let tls_config = build_default_tls_config(identity)?;
+        let crypto = quic_server_crypto(build_default_tls_config(identity)?)
+            .expect("the default TLS configuration secures QUIC");
         let quic_endpoint_config = quinn::EndpointConfig::default();
 
         Ok(self.with(
-            tls_config,
+            crypto,
             quic_endpoint_config,
             TransportBuilder::Custom(quic_transport_config),
         ))
@@ -777,7 +865,7 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     ///
     /// - `tls_config`: A custom [`TlsServerConfig`] instance that allows you to specify
     ///   detailed TLS settings, such as ciphersuites, certificate verification, and more. It must
-    ///   support TLS 1.3 (see the documentation of [`Self::with_custom_tls`]).
+    ///   be able to secure QUIC connections (see the documentation of [`Self::with_custom_tls`]).
     /// - `quic_transport_config`: A custom [`QuicTransportConfig`] instance that allows you to specify
     ///   various QUIC transport-layer settings according to your requirements.
     ///
@@ -800,26 +888,38 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     /// If `tls_config` has no [`alpn_protocols`](rustls::ServerConfig::alpn_protocols), they
     /// are set to [`WEBTRANSPORT_ALPN`], so the server refuses clients that do not offer
     /// HTTP/3. Protocols the caller set are kept as they are.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidTlsConfig`] if `tls_config` cannot secure QUIC connections, as
+    /// [`with_custom_tls`](Self::with_custom_tls) does.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_custom_tls_and_transport(
         self,
         mut tls_config: TlsServerConfig,
         quic_transport_config: QuicTransportConfig,
-    ) -> ServerConfigBuilder<states::WantsTransportConfigServer> {
+    ) -> Result<ServerConfigBuilder<states::WantsTransportConfigServer>, InvalidTlsConfig> {
         default_alpn(&mut tls_config.alpn_protocols);
+        let crypto = quic_server_crypto(tls_config)?;
         let quic_endpoint_config = quinn::EndpointConfig::default();
-        self.with(
-            tls_config,
+
+        Ok(self.with(
+            crypto,
             quic_endpoint_config,
             TransportBuilder::Custom(quic_transport_config),
-        )
+        ))
     }
 
     /// Directly builds [`ServerConfig`] skipping TLS and transport configuration.
     ///
     /// Both TLS and transport configuration is given by [`quic_config`](QuicServerConfig). Its
     /// TLS configuration is used as given, so it has to name the ALPN protocols itself.
+    ///
+    /// Nor can its TLS configuration be checked, as quinn holds it. If rustls cannot secure
+    /// QUIC connections with it (see the errors of [`with_custom_tls`](Self::with_custom_tls)),
+    /// quinn panics when the first client connects, while it holds the endpoint's lock, and the
+    /// process aborts.
     ///
     /// # Receive limits
     ///
@@ -853,13 +953,13 @@ impl ServerConfigBuilder<states::WantsIdentity> {
 
     fn with(
         self,
-        tls_config: TlsServerConfig,
+        crypto: Arc<quinn::crypto::rustls::QuicServerConfig>,
         endpoint_config: quinn::EndpointConfig,
         transport: TransportBuilder,
     ) -> ServerConfigBuilder<states::WantsTransportConfigServer> {
         ServerConfigBuilder(states::WantsTransportConfigServer {
             bind_address_config: self.0.bind_address_config,
-            tls_config,
+            crypto,
             endpoint_config,
             transport,
             migration: true,
@@ -871,17 +971,10 @@ impl ServerConfigBuilder<states::WantsIdentity> {
 impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// Completes configuration process.
     ///
-    /// # Panics
-    ///
-    /// See the documentation of [`Self::with_custom_tls`] for the TLS 1.3 requirement.
+    /// The TLS configuration was checked when it was given, so this cannot fail.
     #[must_use]
     pub fn build(self) -> ServerConfig {
-        let crypto: Arc<quinn::crypto::rustls::QuicServerConfig> = Arc::new(
-            quinn::crypto::rustls::QuicServerConfig::try_from(self.0.tls_config)
-                .expect("CipherSuite::TLS13_AES_128_GCM_SHA256 missing"),
-        );
-
-        let mut quic_config = quinn::ServerConfig::with_crypto(crypto);
+        let mut quic_config = quinn::ServerConfig::with_crypto(self.0.crypto);
 
         let (transport, pre_session) = match self.0.transport {
             TransportBuilder::Default(options) => {
@@ -1264,6 +1357,12 @@ impl ClientConfig {
     }
 
     /// Returns a mutable reference to the inner QUIC configuration.
+    ///
+    /// A TLS configuration set through it cannot be checked, as quinn holds it. If rustls
+    /// cannot secure QUIC connections with it (see the errors of
+    /// [`with_custom_tls`](ClientConfigBuilder::with_custom_tls)), quinn panics in
+    /// [`Endpoint::connect`](crate::Endpoint::connect), while it holds the endpoint's lock,
+    /// and the process aborts.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn quic_config_mut(&mut self) -> &mut quinn::ClientConfig {
@@ -1373,7 +1472,11 @@ impl ClientConfigBuilder<states::WantsRootStore> {
         let endpoint_config = quinn::EndpointConfig::default();
         let transport = TransportBuilder::Default(TransportOptions::default());
 
-        self.with(tls_config, endpoint_config, transport)
+        self.with(
+            default_client_crypto(tls_config),
+            endpoint_config,
+            transport,
+        )
     }
 
     /// Configures the client to skip server certificate validation, potentially
@@ -1414,7 +1517,11 @@ impl ClientConfigBuilder<states::WantsRootStore> {
         let endpoint_config = quinn::EndpointConfig::default();
         let transport = TransportBuilder::Default(TransportOptions::default());
 
-        self.with(tls_config, endpoint_config, transport)
+        self.with(
+            default_client_crypto(tls_config),
+            endpoint_config,
+            transport,
+        )
     }
 
     /// Configures the client to skip *some* server certificates validation.
@@ -1453,14 +1560,17 @@ impl ClientConfigBuilder<states::WantsRootStore> {
         let endpoint_config = quinn::EndpointConfig::default();
         let transport = TransportBuilder::Default(TransportOptions::default());
 
-        self.with(tls_config, endpoint_config, transport)
+        self.with(
+            default_client_crypto(tls_config),
+            endpoint_config,
+            transport,
+        )
     }
 
     /// Allows for manual configuration of a custom TLS setup using a provided
-    /// [`rustls::ClientConfig`], which must support
-    /// [`rustls::CipherSuite::TLS13_AES_128_GCM_SHA256`]. A suitable configuration
-    /// can be obtained using the `ring` crypto provider with a set of versions containing
-    /// [`rustls::version::TLS13`].
+    /// [`rustls::ClientConfig`], which must be able to secure QUIC connections (see
+    /// *Errors* below). A suitable configuration can be obtained using the `ring` crypto
+    /// provider with a set of versions containing [`rustls::version::TLS13`].
     ///
     /// This method is provided for advanced users who need fine-grained control over the
     /// TLS configuration. It allows you to pass a preconfigured [`rustls::ClientConfig`]
@@ -1474,15 +1584,25 @@ impl ClientConfigBuilder<states::WantsRootStore> {
     /// If `tls_config` has no [`alpn_protocols`](rustls::ClientConfig::alpn_protocols), they
     /// are set to [`WEBTRANSPORT_ALPN`], so the client offers HTTP/3 and refuses servers that
     /// do not select it. Protocols the caller set are kept as they are.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidTlsConfig`] if `tls_config` cannot secure QUIC connections. It has to
+    /// support TLS 1.3 with a cipher suite usable over QUIC and offer
+    /// [`TLS13_AES_128_GCM_SHA256`](rustls::CipherSuite::TLS13_AES_128_GCM_SHA256), which
+    /// protects QUIC's initial packets. The check makes a rustls QUIC connection from the
+    /// configuration, so whatever rustls refuses over QUIC fails here rather than in
+    /// [`Endpoint::connect`](crate::Endpoint::connect).
     pub fn with_custom_tls(
         self,
         mut tls_config: TlsClientConfig,
-    ) -> ClientConfigBuilder<states::WantsTransportConfigClient> {
+    ) -> Result<ClientConfigBuilder<states::WantsTransportConfigClient>, InvalidTlsConfig> {
         default_alpn(&mut tls_config.alpn_protocols);
+        let crypto = quic_client_crypto(tls_config)?;
         let endpoint_config = quinn::EndpointConfig::default();
         let transport = TransportBuilder::Default(TransportOptions::default());
 
-        self.with(tls_config, endpoint_config, transport)
+        Ok(self.with(crypto, endpoint_config, transport))
     }
 
     /// Similar to [`with_native_certs`](Self::with_native_certs), but it allows specifying a custom
@@ -1534,7 +1654,7 @@ impl ClientConfigBuilder<states::WantsRootStore> {
         let quic_endpoint_config = quinn::EndpointConfig::default();
 
         self.with(
-            tls_config,
+            default_client_crypto(tls_config),
             quic_endpoint_config,
             TransportBuilder::Custom(quic_transport_config),
         )
@@ -1551,7 +1671,7 @@ impl ClientConfigBuilder<states::WantsRootStore> {
     ///
     /// - `tls_config`: A custom [`TlsClientConfig`] instance that allows you to specify
     ///   detailed TLS settings, such as ciphersuites, certificate verification, and more. It must
-    ///   support TLS 1.3 (see the documentation of [`Self::with_custom_tls`]).
+    ///   be able to secure QUIC connections (see the documentation of [`Self::with_custom_tls`]).
     /// - `quic_transport_config`: A custom [`QuicTransportConfig`] instance that allows you to specify
     ///   various QUIC transport-layer settings according to your requirements.
     ///
@@ -1573,26 +1693,38 @@ impl ClientConfigBuilder<states::WantsRootStore> {
     /// If `tls_config` has no [`alpn_protocols`](rustls::ClientConfig::alpn_protocols), they
     /// are set to [`WEBTRANSPORT_ALPN`], so the client offers HTTP/3 and refuses servers that
     /// do not select it. Protocols the caller set are kept as they are.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidTlsConfig`] if `tls_config` cannot secure QUIC connections, as
+    /// [`with_custom_tls`](Self::with_custom_tls) does.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_custom_tls_and_transport(
         self,
         mut tls_config: TlsClientConfig,
         quic_transport_config: QuicTransportConfig,
-    ) -> ClientConfigBuilder<states::WantsTransportConfigClient> {
+    ) -> Result<ClientConfigBuilder<states::WantsTransportConfigClient>, InvalidTlsConfig> {
         default_alpn(&mut tls_config.alpn_protocols);
+        let crypto = quic_client_crypto(tls_config)?;
         let quic_endpoint_config = quinn::EndpointConfig::default();
-        self.with(
-            tls_config,
+
+        Ok(self.with(
+            crypto,
             quic_endpoint_config,
             TransportBuilder::Custom(quic_transport_config),
-        )
+        ))
     }
 
     /// Directly builds [`ClientConfig`] skipping TLS and transport configuration.
     ///
     /// Both TLS and transport configuration is given by [`quic_config`](QuicClientConfig). Its
     /// TLS configuration is used as given, so it has to name the ALPN protocols itself.
+    ///
+    /// Nor can its TLS configuration be checked, as quinn holds it. If rustls cannot secure
+    /// QUIC connections with it (see the errors of [`with_custom_tls`](Self::with_custom_tls)),
+    /// quinn panics in [`Endpoint::connect`](crate::Endpoint::connect), while it holds the
+    /// endpoint's lock, and the process aborts.
     ///
     /// # Receive limits
     ///
@@ -1625,13 +1757,13 @@ impl ClientConfigBuilder<states::WantsRootStore> {
 
     fn with(
         self,
-        tls_config: TlsClientConfig,
+        crypto: Arc<quinn::crypto::rustls::QuicClientConfig>,
         endpoint_config: quinn::EndpointConfig,
         transport: TransportBuilder,
     ) -> ClientConfigBuilder<states::WantsTransportConfigClient> {
         ClientConfigBuilder(states::WantsTransportConfigClient {
             bind_address_config: self.0.bind_address_config,
-            tls_config,
+            crypto,
             endpoint_config,
             transport,
             dns_resolver: Arc::<TokioDnsResolver>::default(),
@@ -1643,15 +1775,10 @@ impl ClientConfigBuilder<states::WantsRootStore> {
 impl ClientConfigBuilder<states::WantsTransportConfigClient> {
     /// Completes configuration process.
     ///
-    /// # Panics
-    ///
-    /// See the documentation of [`Self::with_custom_tls`] for the TLS 1.3 requirement.
+    /// The TLS configuration was checked when it was given, so this cannot fail.
     #[must_use]
     pub fn build(self) -> ClientConfig {
-        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(self.0.tls_config)
-            .expect("CipherSuite::TLS13_AES_128_GCM_SHA256 missing");
-
-        let mut quic_config = quinn::ClientConfig::new(Arc::new(crypto));
+        let mut quic_config = quinn::ClientConfig::new(self.0.crypto);
         quic_config.transport_config(Arc::new(self.0.transport.build()));
 
         ClientConfig {
@@ -1906,7 +2033,7 @@ pub mod states {
     /// Config builder state where transport properties can be set.
     pub struct WantsTransportConfigServer {
         pub(super) bind_address_config: BindAddressConfig,
-        pub(super) tls_config: TlsServerConfig,
+        pub(super) crypto: Arc<quinn::crypto::rustls::QuicServerConfig>,
         pub(super) endpoint_config: quinn::EndpointConfig,
         pub(super) transport: TransportBuilder,
         pub(super) migration: bool,
@@ -1916,7 +2043,7 @@ pub mod states {
     /// Config builder state where transport properties can be set.
     pub struct WantsTransportConfigClient {
         pub(super) bind_address_config: BindAddressConfig,
-        pub(super) tls_config: TlsClientConfig,
+        pub(super) crypto: Arc<quinn::crypto::rustls::QuicClientConfig>,
         pub(super) endpoint_config: quinn::EndpointConfig,
         pub(super) transport: TransportBuilder,
         pub(super) dns_resolver: Arc<dyn DnsResolver + Send + Sync>,
@@ -2193,12 +2320,13 @@ mod tests {
         assert_default(
             server()
                 .with_custom_tls(crate::tls::server::build_default_tls_config(identity()).unwrap())
+                .unwrap()
                 .0
                 .transport,
         );
         assert_default(client().with_native_certs().0.transport);
         assert_default(client().with_server_certificate_hashes([]).0.transport);
-        assert_default(client().with_custom_tls(client_tls).0.transport);
+        assert_default(client().with_custom_tls(client_tls).unwrap().0.transport);
         #[cfg(feature = "dangerous-configuration")]
         assert_default(client().with_no_cert_validation().0.transport);
     }
@@ -2628,35 +2756,149 @@ mod tests {
         }
     }
 
-    #[test]
-    fn custom_tls_gets_the_webtransport_alpn_only_when_it_names_none() {
+    #[tokio::test]
+    async fn custom_tls_gets_the_webtransport_alpn_only_when_it_names_none() {
         let identity = Identity::self_signed(["localhost"]).unwrap();
         let hash = identity.certificate_chain().as_slice()[0].hash();
         let server = || ServerConfig::builder().with_bind_address(localhost());
         let client = || ClientConfig::builder().with_bind_address(localhost());
+        let plain_server = |alpn_protocols: &[&[u8]]| {
+            let tls_config = server_tls(identity.clone_identity(), alpn_protocols);
+            quinn::ServerConfig::with_crypto(Arc::new(
+                quinn::crypto::rustls::QuicServerConfig::try_from(tls_config).unwrap(),
+            ))
+        };
+        let plain_client = |alpn_protocols: &[&[u8]]| {
+            let tls_config = client_tls(hash.clone(), alpn_protocols);
+            quinn::ClientConfig::new(Arc::new(
+                quinn::crypto::rustls::QuicClientConfig::try_from(tls_config).unwrap(),
+            ))
+        };
 
-        let webtransport: &[&[u8]] = &[WEBTRANSPORT_ALPN];
-        let custom: &[&[u8]] = &[b"custom", b"h3"];
-        for (configured, expected) in [(&[][..], webtransport), (custom, custom)] {
-            let expected: Vec<Vec<u8>> = expected.iter().map(|p| p.to_vec()).collect();
+        // The protocols a configuration names, those its peer names, and the one they agree
+        // on: a server or client that names none agrees on none, and one that names no
+        // protocol its peer names fails the handshake.
+        type Protocols = &'static [&'static [u8]];
+        let webtransport: Protocols = &[WEBTRANSPORT_ALPN];
+        let cases: [(Protocols, Protocols, &[u8]); 2] = [
+            (&[], webtransport, WEBTRANSPORT_ALPN),
+            (&[b"custom", b"h3"], &[b"custom"], b"custom"),
+        ];
+        for (configured, peer, agreed) in cases {
             let server_tls = || server_tls(identity.clone_identity(), configured);
             let client_tls = || client_tls(hash.clone(), configured);
 
-            let builder = server().with_custom_tls(server_tls());
-            assert_eq!(builder.0.tls_config.alpn_protocols, expected);
-            let builder = client().with_custom_tls(client_tls());
-            assert_eq!(builder.0.tls_config.alpn_protocols, expected);
-
+            #[allow(unused_mut)]
+            let mut servers = vec![server().with_custom_tls(server_tls()).unwrap().build()];
+            #[allow(unused_mut)]
+            let mut clients = vec![client().with_custom_tls(client_tls()).unwrap().build()];
             #[cfg(feature = "quinn")]
             {
-                let builder = server()
-                    .with_custom_tls_and_transport(server_tls(), QuicTransportConfig::default());
-                assert_eq!(builder.0.tls_config.alpn_protocols, expected);
-                let builder = client()
-                    .with_custom_tls_and_transport(client_tls(), QuicTransportConfig::default());
-                assert_eq!(builder.0.tls_config.alpn_protocols, expected);
+                servers.push(
+                    server()
+                        .with_custom_tls_and_transport(server_tls(), QuicTransportConfig::default())
+                        .unwrap()
+                        .build(),
+                );
+                clients.push(
+                    client()
+                        .with_custom_tls_and_transport(client_tls(), QuicTransportConfig::default())
+                        .unwrap()
+                        .build(),
+                );
+            }
+
+            for server_config in servers {
+                let (server_connection, _) =
+                    try_quic_pair(server_config.quic_config, plain_client(peer)).await;
+                assert_eq!(alpn(&server_connection.unwrap()).as_deref(), Some(agreed));
+            }
+            for client_config in clients {
+                let (_, client_connection) =
+                    try_quic_pair(plain_server(peer), client_config.quic_config).await;
+                assert_eq!(alpn(&client_connection.unwrap()).as_deref(), Some(agreed));
             }
         }
+    }
+
+    /// The crypto provider of the crate's own TLS configurations without
+    /// `TLS13_AES_128_GCM_SHA256`, so with TLS 1.3 cipher suites that QUIC can use for anything
+    /// but its initial packets.
+    fn provider_without_quic_initial_suite() -> Arc<rustls::crypto::CryptoProvider> {
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+        let mut provider = server_tls(identity, &[]).crypto_provider().as_ref().clone();
+        provider
+            .cipher_suites
+            .retain(|suite| suite.suite() != rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
+        Arc::new(provider)
+    }
+
+    #[test]
+    fn custom_tls_that_cannot_secure_quic_is_refused() {
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+        let server = || ServerConfig::builder().with_bind_address(localhost());
+        let client = || ClientConfig::builder().with_bind_address(localhost());
+
+        // Early data as TLS over TCP takes it, which QUIC cannot carry.
+        let mut tcp_early_data = server_tls(identity.clone_identity(), &[]);
+        tcp_early_data.max_early_data_size = 16_384;
+        let no_initial_suite_server =
+            rustls::ServerConfig::builder_with_provider(provider_without_quic_initial_suite())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(tcp_early_data.cert_resolver.clone());
+        let no_initial_suite_client =
+            rustls::ClientConfig::builder_with_provider(provider_without_quic_initial_suite())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth();
+
+        for refused in [tcp_early_data, no_initial_suite_server] {
+            let error = server().with_custom_tls(refused.clone()).err().unwrap();
+            assert!(error
+                .to_string()
+                .starts_with("TLS configuration cannot secure QUIC connections: "));
+            #[cfg(feature = "quinn")]
+            assert!(server()
+                .with_custom_tls_and_transport(refused, QuicTransportConfig::default())
+                .is_err());
+        }
+
+        assert!(client()
+            .with_custom_tls(no_initial_suite_client.clone())
+            .is_err());
+        #[cfg(feature = "quinn")]
+        assert!(client()
+            .with_custom_tls_and_transport(no_initial_suite_client, QuicTransportConfig::default())
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn custom_tls_with_quic_early_data_takes_clients() {
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+        let hash = identity.certificate_chain().as_slice()[0].hash();
+        // How a QUIC server takes early data.
+        let mut tls_config = server_tls(identity, &[]);
+        tls_config.max_early_data_size = u32::MAX;
+
+        let server_config = ServerConfig::builder()
+            .with_bind_address(localhost())
+            .with_custom_tls(tls_config)
+            .unwrap()
+            .build();
+
+        let (server_connection, client_connection) =
+            quic_pair(server_config, client_pinning(hash).build()).await;
+        assert_eq!(
+            alpn(&server_connection).as_deref(),
+            Some(WEBTRANSPORT_ALPN.as_slice())
+        );
+        assert_eq!(
+            alpn(&client_connection).as_deref(),
+            Some(WEBTRANSPORT_ALPN.as_slice())
+        );
     }
 
     #[tokio::test]
@@ -2667,6 +2909,7 @@ mod tests {
             ServerConfig::builder()
                 .with_bind_address(localhost())
                 .with_custom_tls(server_tls(identity.clone_identity(), &[]))
+                .unwrap()
                 .build()
                 .quic_config
         };
@@ -2702,6 +2945,7 @@ mod tests {
         let client_config = ClientConfig::builder()
             .with_bind_address(localhost())
             .with_custom_tls(client_tls(hash, &[]))
+            .unwrap()
             .build();
 
         let (server_connection, client_connection) =

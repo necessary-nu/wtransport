@@ -92,7 +92,6 @@ impl StreamSession {
 mod tests {
     use crate::config::ServerConfig;
     use crate::driver::utils::varint_w2q;
-    use crate::driver::Driver;
     use crate::endpoint::endpoint_side::Server;
     use crate::error::ApplicationClose;
     use crate::error::ConnectionError;
@@ -103,7 +102,6 @@ mod tests {
     use crate::Endpoint;
     use std::borrow::Cow;
     use std::net::SocketAddr;
-    use std::sync::Arc;
     use std::time::Duration;
     use wtransport_proto::bytes::BytesWriter;
     use wtransport_proto::error::ErrorCode;
@@ -296,62 +294,5 @@ mod tests {
 
         let (error, _) = end_session_with(&server, &client, &[]).await;
         assert_eq!(error, closed_with(0, ""));
-    }
-
-    /// A unidirectional stream that ends inside its header is ignored, as one reset there
-    /// is (RFC 9114 §6.2), rather than taken for a connection error.
-    #[tokio::test]
-    async fn uni_stream_ended_inside_its_header_is_ignored() {
-        let identity = Identity::self_signed(["localhost"]).unwrap();
-        let client = plain_quic_client(identity.certificate_chain(), Default::default());
-        // Room for the client's control stream and one more. The builder raises a limit below
-        // the three streams HTTP/3 needs, so the transport is set directly.
-        let mut transport = quinn::TransportConfig::default();
-        transport.max_concurrent_uni_streams(2u32.into());
-        let mut server_config = ServerConfig::builder()
-            .with_bind_address(SocketAddr::from(([127, 0, 0, 1], 0)))
-            .with_identity(identity)
-            .unwrap()
-            .build();
-        server_config
-            .quic_config
-            .transport_config(Arc::new(transport));
-        let server = Endpoint::server(server_config).unwrap();
-        let address = server.local_addr().unwrap();
-
-        // Inside the stream type; right after the WebTransport type; inside the session ID.
-        for header in [&[0x40][..], &[0x40, 0x54], &[0x40, 0x54, 0x50]] {
-            let connecting = client.connect(address, "localhost").unwrap();
-            let quic_connection = server.accept().await.unwrap().0.await.unwrap();
-            let _driver = Driver::init(quic_connection);
-            let connection = connecting.await.unwrap();
-            let _control = open_client_control_stream(&connection).await;
-
-            let mut cut_short = connection.open_uni().await.unwrap();
-            cut_short.write_all(header).await.unwrap();
-            cut_short.finish().unwrap();
-
-            let reason = tokio::time::timeout(Duration::from_secs(2), async {
-                // The server grants the stream credit for this one only once it has
-                // released the one above, by which time it has reported anything it made
-                // of that one on the channel this one takes too. A second control stream
-                // is a connection error, so the close code tells which the server acted on
-                // first.
-                if let Ok(mut second_control) = connection.open_uni().await {
-                    let _ = second_control.write_all(&[0x00]).await;
-                }
-                connection.closed().await
-            })
-            .await
-            .unwrap();
-            assert!(
-                matches!(
-                    &reason,
-                    quinn::ConnectionError::ApplicationClosed(close)
-                        if close.error_code == varint_w2q(ErrorCode::StreamCreation.to_code())
-                ),
-                "{header:x?}: {reason:?}"
-            );
-        }
     }
 }

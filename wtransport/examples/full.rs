@@ -40,10 +40,19 @@ async fn main() -> Result<()> {
 mod webtransport {
     use super::*;
     use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+    use tokio::task::JoinSet;
+    use tracing::warn;
     use wtransport::endpoint::endpoint_side::Server;
     use wtransport::endpoint::IncomingSession;
+    use wtransport::Connection;
     use wtransport::Endpoint;
+    use wtransport::RecvStream;
+    use wtransport::SendStream;
     use wtransport::ServerConfig;
+
+    /// The longest message read from a stream.
+    const MAX_MESSAGE_SIZE: u64 = 4096;
 
     pub struct WebTransportServer {
         endpoint: Endpoint<Server>,
@@ -84,70 +93,99 @@ mod webtransport {
         }
 
         async fn handle_incoming_session(incoming_session: IncomingSession) {
-            async fn handle_incoming_session_impl(incoming_session: IncomingSession) -> Result<()> {
-                let mut buffer = vec![0; 65536].into_boxed_slice();
+            let result = Self::handle_incoming_session_impl(incoming_session).await;
+            info!("Result: {:?}", result);
+        }
 
-                info!("Waiting for session request...");
+        async fn handle_incoming_session_impl(incoming_session: IncomingSession) -> Result<()> {
+            info!("Waiting for session request...");
 
-                let session_request = incoming_session.await?;
+            let session_request = incoming_session.await?;
 
-                info!(
-                    "New session: Authority: '{}', Path: '{}'",
-                    session_request.authority(),
-                    session_request.path()
-                );
+            info!(
+                "New session: Authority: '{}', Path: '{}'",
+                session_request.authority(),
+                session_request.path()
+            );
 
-                let connection = session_request.accept().await?;
+            let connection = session_request.accept().await?;
 
-                info!("Waiting for data from client...");
+            info!("Waiting for data from client...");
 
-                loop {
-                    tokio::select! {
-                        stream = connection.accept_bi() => {
-                            let mut stream = stream?;
-                            info!("Accepted BI stream");
+            // Each stream is answered in a task of its own: a slow stream holds up no other,
+            // and the error of one, such as a client that stops reading the reply, ends only
+            // that stream. The tasks end with the session, when the set is dropped.
+            let mut streams = JoinSet::new();
 
-                            let Some(bytes_read) = stream.1.read(&mut buffer).await? else {
-                                continue;
-                            };
+            loop {
+                tokio::select! {
+                    stream = connection.accept_bi() => {
+                        let stream = stream?;
+                        info!("Accepted BI stream");
+                        streams.spawn(Self::reply_bi(stream).in_current_span());
+                    }
+                    stream = connection.accept_uni() => {
+                        let stream = stream?;
+                        info!("Accepted UNI stream");
+                        streams.spawn(
+                            Self::reply_uni(connection.clone(), stream).in_current_span(),
+                        );
+                    }
+                    dgram = connection.receive_datagram() => {
+                        let dgram = dgram?;
+                        let str_data = String::from_utf8_lossy(&dgram);
 
-                            let str_data = std::str::from_utf8(&buffer[..bytes_read])?;
+                        info!("Received (dgram) '{str_data}' from client");
 
-                            info!("Received (bi) '{str_data}' from client");
-
-                            stream.0.write_all(b"ACK").await?;
-                            stream.0.finish().await?;
+                        if let Err(error) = connection.send_datagram(b"ACK") {
+                            warn!("Cannot send datagram: {error}");
                         }
-                        stream = connection.accept_uni() => {
-                            let mut stream = stream?;
-                            info!("Accepted UNI stream");
-
-                            let Some(bytes_read) = stream.read(&mut buffer).await? else {
-                                continue;
-                            };
-
-                            let str_data = std::str::from_utf8(&buffer[..bytes_read])?;
-
-                            info!("Received (uni) '{str_data}' from client");
-
-                            let mut stream = connection.open_uni().await?.await?;
-                            stream.write_all(b"ACK").await?;
-                            stream.finish().await?;
-                        }
-                        dgram = connection.receive_datagram() => {
-                            let dgram = dgram?;
-                            let str_data = std::str::from_utf8(&dgram)?;
-
-                            info!("Received (dgram) '{str_data}' from client");
-
-                            connection.send_datagram(b"ACK")?;
+                    }
+                    Some(result) = streams.join_next() => {
+                        match result {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => warn!("Stream failed: {error}"),
+                            Err(error) => warn!("Stream task failed: {error}"),
                         }
                     }
                 }
             }
+        }
 
-            let result = handle_incoming_session_impl(incoming_session).await;
-            info!("Result: {:?}", result);
+        async fn reply_bi((mut send_stream, recv_stream): (SendStream, RecvStream)) -> Result<()> {
+            let message = Self::read_message(recv_stream).await?;
+
+            info!("Received (bi) '{message}' from client");
+
+            send_stream.write_all(b"ACK").await?;
+            // Without this, dropping the stream resets it, and the client reads an error
+            // instead of the reply.
+            send_stream.finish().await?;
+
+            Ok(())
+        }
+
+        async fn reply_uni(connection: Connection, recv_stream: RecvStream) -> Result<()> {
+            let message = Self::read_message(recv_stream).await?;
+
+            info!("Received (uni) '{message}' from client");
+
+            let mut send_stream = connection.open_uni().await?.await?;
+            send_stream.write_all(b"ACK").await?;
+            send_stream.finish().await?;
+
+            Ok(())
+        }
+
+        /// Reads the stream to its end, or to [`MAX_MESSAGE_SIZE`] bytes.
+        async fn read_message(recv_stream: RecvStream) -> Result<String> {
+            let mut message = Vec::new();
+            recv_stream
+                .take(MAX_MESSAGE_SIZE)
+                .read_to_end(&mut message)
+                .await?;
+
+            Ok(String::from_utf8_lossy(&message).into_owned())
         }
     }
 }

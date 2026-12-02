@@ -783,6 +783,37 @@ mod tests {
         assert!(poll_once(client.closed()).await.is_pending());
     }
 
+    #[tokio::test]
+    async fn reply_the_peer_stops_fails_only_its_stream() {
+        let (server, client) = session_pair(None, None).await;
+        let code = VarInt::from_u32(9);
+
+        let (_request, client_recv) = open_bi(&client).await.split();
+        let (mut reply, _) = within(server.accept_bi()).await.unwrap();
+        client_recv.stop(code);
+
+        assert_eq!(
+            within(reply.stopped()).await,
+            StreamWriteError::Stopped(code)
+        );
+        assert_eq!(
+            within(reply.write_all(MESSAGE)).await,
+            Err(StreamWriteError::Stopped(code))
+        );
+        assert_eq!(
+            within(reply.finish()).await,
+            Err(StreamWriteError::Stopped(code))
+        );
+
+        let (mut request, _) = open_bi(&client).await.split();
+        request.write_all(MESSAGE).await.unwrap();
+        within(request.finish()).await.unwrap();
+        let (_, mut received) = within(server.accept_bi()).await.unwrap();
+        assert_eq!(read_to_end(&mut received).await, (MESSAGE.to_vec(), Ok(())));
+        assert!(poll_once(server.closed()).await.is_pending());
+        assert!(poll_once(client.closed()).await.is_pending());
+    }
+
     /// Opens a stream from `client` to `server`, writes [`TRUNCATED`] to it and resets it with
     /// `code` once the server has read those bytes, returning both ends.
     async fn reset_after_truncated(

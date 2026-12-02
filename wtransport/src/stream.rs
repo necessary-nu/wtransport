@@ -216,6 +216,15 @@ impl SendStream {
 /// never reads as cleanly finished, however often a reader retries. Reads made directly on the
 /// QUIC stream reached through `quic_stream_mut` are not covered: quinn reports a reset to one
 /// read and a clean end of the stream to the reads after it.
+///
+/// # Dropping
+///
+/// A `RecvStream` dropped before a read has returned the end of the stream, or the peer's
+/// reset, [stops](Self::stop) it with code 0, which goes on the wire as given, even if every
+/// byte has arrived. The peer's writes then fail with [`StreamWriteError::Stopped`], and so may its
+/// [`finish`](SendStream::finish), if the stop reaches it before the acknowledgement of its
+/// last bytes. Read a message to its end before dropping its stream, for the sender to see it
+/// delivered.
 #[derive(Debug)]
 pub struct RecvStream(QuicRecvStream);
 

@@ -72,8 +72,14 @@ async fn handle(incoming: IncomingSession) -> Result<()> {
         .accept()  // Accepts request
         .await?;   // Awaits ready session
 
-    let stream = connection.accept_bi().await?;
-    // ...
+    let (mut send, recv) = connection.accept_bi().await?;
+    // ... read the request from `recv`
+
+    send.write_all(b"reply").await?;
+    // Ends the stream; one dropped
+    // unfinished is reset instead
+    send.finish().await?;
+    Ok(())
 }
 ```
 
@@ -89,8 +95,16 @@ async fn main() -> Result<()> {
         .connect("https://[::1]:4433")
         .await?;
 
-    let stream = connection.open_bi().await?.await?;
-    // ...
+    let (mut send, recv) = connection
+        .open_bi().await?.await?;
+
+    send.write_all(b"request").await?;
+    // Ends the stream; one dropped
+    // unfinished is reset instead
+    send.finish().await?;
+
+    // ... read the reply from `recv`
+    Ok(())
 }
 ```
 
@@ -144,7 +158,7 @@ You can run this example using [*Cargo*](https://rustup.rs/), Rust's package man
 cargo run --example full
 ```
 
-This example initiates an *echo* WebTransport server that can receive messages. It also includes an integrated HTTP server.
+This example initiates a WebTransport server that answers every message with `ACK`, and refuses one longer than 4,096 bytes by resetting its stream. It also includes an integrated HTTP server.
 
 Open [a supported web browser](https://caniuse.com/mdn-api_webtransport) and navigate to the page http://127.0.0.1:8080.
 

@@ -554,6 +554,10 @@ pub mod uniremote {
         ///
         /// If the stream type is unknown [`ErrorCode::StreamCreation`] is returned.
         /// In that case, MUST NOT consider unknown stream types to be a connection error of any kind.
+        ///
+        /// A stream that ends or is reset before its header is complete gives
+        /// [`IoReadError::IO`], never [`IoReadError::H3`]: a receiver must tolerate it
+        /// (RFC 9114 §6.2), so it is no connection error either.
         #[cfg(feature = "async")]
         #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
         pub async fn upgrade_async<R>(
@@ -577,14 +581,7 @@ pub mod uniremote {
                     stream_header::ParseError::InvalidSessionId,
                 )) => Err(IoReadError::H3(ErrorCode::Id)),
 
-                Err(stream_header::IoReadError::IO(io_error)) => {
-                    if matches!(io_error, bytes::IoReadError::UnexpectedFin) {
-                        // TODO(bfesta): Check if this scenario use Frame code error
-                        Err(IoReadError::H3(ErrorCode::Frame))
-                    } else {
-                        Err(IoReadError::IO(io_error))
-                    }
-                }
+                Err(stream_header::IoReadError::IO(io_error)) => Err(IoReadError::IO(io_error)),
             }
         }
     }
@@ -1326,5 +1323,28 @@ mod tests {
         // Skipped rather than read, as a reserved frame carries nothing.
         assert!(frame.payload().is_empty());
         assert!(reader.is_empty());
+    }
+
+    #[tokio::test]
+    async fn uni_remote_header_ended_early_async() {
+        let header =
+            StreamHeader::new_webtransport(SessionId::maybe_invalid(VarInt::from_u32(0x1000)));
+        let mut buffer = Vec::new();
+        header.write(&mut buffer).unwrap();
+        // Two bytes of type, then two of session ID.
+        assert_eq!(buffer.len(), 4);
+
+        for len in 0..buffer.len() {
+            match (
+                len,
+                Stream::accept_uni()
+                    .upgrade_async(&mut &buffer[..len])
+                    .await,
+            ) {
+                (0, Err(IoReadError::IO(bytes::IoReadError::ImmediateFin))) => {}
+                (1.., Err(IoReadError::IO(bytes::IoReadError::UnexpectedFin))) => {}
+                (len, result) => panic!("{len} bytes: {:?}", result.err()),
+            }
+        }
     }
 }

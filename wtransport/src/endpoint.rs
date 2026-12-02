@@ -606,7 +606,8 @@ impl Endpoint<endpoint_side::Client> {
 /// ```
 ///
 /// [`Debug`](fmt::Debug) leaves out what may be credentials: the URL's userinfo, and the values
-/// of the additional headers.
+/// of the additional headers. It prints the URL's path and query as they are, so a token
+/// carried in the query, such as `?access_token=...`, reaches whatever logs the options.
 #[derive(Clone)]
 pub struct ConnectOptions {
     url: String,

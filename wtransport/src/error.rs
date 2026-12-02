@@ -503,6 +503,55 @@ mod tests {
         assert_eq!(error.to_string(), ESCAPED_REASON);
     }
 
+    /// Renders `reason` through each Display that writes a peer's reason, without what each
+    /// adds around it.
+    fn render_reason_everywhere(reason: &str) -> [String; 3] {
+        let application = ApplicationClose::new(VarInt::from_u32(7), reason.as_bytes().into())
+            .to_string()
+            .strip_suffix(" (code 7)")
+            .unwrap()
+            .to_owned();
+        let connection = ConnectionClose(quinn::ConnectionClose {
+            error_code: quinn::TransportErrorCode::APPLICATION_ERROR,
+            frame_type: None,
+            reason: Bytes::copy_from_slice(reason.as_bytes()),
+        })
+        .to_string()
+        .split_once(": ")
+        .unwrap()
+        .1
+        .to_owned();
+        let quic_proto = QuicProtoError {
+            code: None,
+            reason: Cow::Owned(reason.to_owned()),
+        }
+        .to_string();
+
+        [application, connection, quic_proto]
+    }
+
+    #[test]
+    fn every_line_separator_and_bidirectional_formatting_character_is_escaped() {
+        let escaped = ['\u{2028}', '\u{2029}', '\u{061c}', '\u{200e}', '\u{200f}']
+            .into_iter()
+            .chain('\u{202a}'..='\u{202e}')
+            .chain('\u{2066}'..='\u{2069}');
+
+        for c in escaped {
+            let expected = format!("a\\u{{{:x}}}b", u32::from(c));
+            for rendered in render_reason_everywhere(&format!("a{c}b")) {
+                assert_eq!(rendered, expected, "U+{:04X}", u32::from(c));
+            }
+        }
+
+        // Their neighbours, which change nothing about how the text around them reads.
+        for c in ['\u{061b}', '\u{200d}', '\u{2027}', '\u{202f}', '\u{206a}'] {
+            for rendered in render_reason_everywhere(&format!("a{c}b")) {
+                assert_eq!(rendered, format!("a{c}b"), "U+{:04X}", u32::from(c));
+            }
+        }
+    }
+
     #[test]
     fn printable_reason_is_unchanged() {
         let reason = "don't \"panic\" \\ café, cafe\u{301}, 日本";

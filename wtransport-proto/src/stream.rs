@@ -921,10 +921,108 @@ pub mod session {
     use super::*;
     use types::*;
 
+    #[cfg(feature = "async")]
+    use crate::capsule;
+
+    #[cfg(feature = "async")]
+    use crate::capsule::Capsule;
+
+    #[cfg(feature = "async")]
+    use std::task::{ready, Context, Poll};
+
     /// HTTP3 bidirectional stream carrying CONNECT request and response.
     pub type StreamSession = Stream<Bi, Session>;
 
     impl StreamSession {
+        /// Reads the next capsule of a known kind from the payload of the DATA frames on
+        /// this stream, which make up one byte stream of capsules (RFC 9297 §3.2). See
+        /// [`CapsuleDecoder`](capsule::CapsuleDecoder) for how they are parsed.
+        ///
+        /// A DATA frame's payload is read as it arrives, so its size is not limited. Frames
+        /// of other kinds are read as by [`Self::read_frame_async`] and discarded.
+        ///
+        /// The stream ending cleanly between capsules gives
+        /// [`bytes::IoReadError::ImmediateFin`]. Ending part way through a capsule, which
+        /// truncates it, gives [`ErrorCode::Message`] (RFC 9297 §3.3), and a known capsule
+        /// longer than its kind allows gives [`ErrorCode::Datagram`] (RFC 9297 §5.2).
+        ///
+        /// Cancel-safe. Once called, read the stream only through it, as it may have read
+        /// bytes past the capsule it returns.
+        #[cfg(feature = "async")]
+        #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+        pub async fn read_capsule_async<R>(
+            &mut self,
+            reader: &mut R,
+        ) -> Result<Capsule, IoReadError>
+        where
+            R: AsyncRead + Unpin + ?Sized,
+        {
+            std::future::poll_fn(|cx| self.poll_capsule(cx, reader)).await
+        }
+
+        #[cfg(feature = "async")]
+        fn poll_capsule<R>(
+            &mut self,
+            cx: &mut Context<'_>,
+            reader: &mut R,
+        ) -> Poll<Result<Capsule, IoReadError>>
+        where
+            R: AsyncRead + Unpin + ?Sized,
+        {
+            let stage = &mut self.stage;
+
+            loop {
+                let mut data = &stage.data[stage.data_start..stage.data_end];
+                let decoded = stage.capsule_decoder.decode(&mut data);
+                stage.data_start = stage.data_end - data.len();
+
+                match decoded {
+                    Ok(Some(capsule)) => return Poll::Ready(Ok(capsule)),
+                    Ok(None) => debug_assert_eq!(stage.data_start, stage.data_end),
+                    Err(capsule::ParseError::PayloadTooBig) => {
+                        return Poll::Ready(Err(IoReadError::H3(ErrorCode::Datagram)));
+                    }
+                }
+
+                if stage.data.is_empty() {
+                    stage.data = vec![0; Session::DATA_CHUNK].into_boxed_slice();
+                }
+
+                match ready!(stage
+                    .frame_reader
+                    .poll_read_data(cx, reader, &mut stage.data))
+                {
+                    Ok(frame::DataRead::Data(read)) => {
+                        stage.data_start = 0;
+                        stage.data_end = read;
+                    }
+                    Ok(frame::DataRead::Frame(frame)) => {
+                        if let Err(error_code) = Self::validate_frame(frame) {
+                            return Poll::Ready(Err(IoReadError::H3(error_code)));
+                        }
+                    }
+                    Err(frame::IoReadError::Parse(frame::ParseError::UnknownFrame)) => {}
+                    Err(frame::IoReadError::Parse(frame::ParseError::InvalidSessionId)) => {
+                        return Poll::Ready(Err(IoReadError::H3(ErrorCode::Id)));
+                    }
+                    Err(frame::IoReadError::Parse(frame::ParseError::PayloadTooBig)) => {
+                        return Poll::Ready(Err(IoReadError::H3(ErrorCode::ExcessiveLoad)));
+                    }
+                    Err(frame::IoReadError::IO(bytes::IoReadError::ImmediateFin))
+                        if stage.capsule_decoder.is_mid_capsule() =>
+                    {
+                        return Poll::Ready(Err(IoReadError::H3(ErrorCode::Message)));
+                    }
+                    Err(frame::IoReadError::IO(bytes::IoReadError::UnexpectedFin)) => {
+                        return Poll::Ready(Err(IoReadError::H3(ErrorCode::Frame)));
+                    }
+                    Err(frame::IoReadError::IO(io_error)) => {
+                        return Poll::Ready(Err(IoReadError::IO(io_error)));
+                    }
+                }
+            }
+        }
+
         /// See [`Frame::read`].
         pub fn read_frame<'a, R>(
             &self,
@@ -936,7 +1034,7 @@ pub mod session {
             loop {
                 match Frame::read(bytes_reader) {
                     Ok(Some(frame)) => {
-                        return Ok(Some(self.validate_frame(frame)?));
+                        return Ok(Some(Self::validate_frame(frame)?));
                     }
                     Ok(None) => {
                         return Ok(None);
@@ -967,7 +1065,7 @@ pub mod session {
             loop {
                 match self.stage.frame_reader.read_async(reader).await {
                     Ok(frame) => {
-                        return self.validate_frame(frame).map_err(IoReadError::H3);
+                        return Self::validate_frame(frame).map_err(IoReadError::H3);
                     }
                     Err(frame::IoReadError::Parse(frame::ParseError::UnknownFrame)) => {
                         continue;
@@ -1042,7 +1140,7 @@ pub mod session {
             self.stage.request()
         }
 
-        fn validate_frame<'a>(&self, frame: Frame<'a>) -> Result<Frame<'a>, ErrorCode> {
+        fn validate_frame<'a>(frame: Frame<'a>) -> Result<Frame<'a>, ErrorCode> {
             match frame.kind() {
                 FrameKind::Data => Ok(frame),
                 FrameKind::Headers => Ok(frame),
@@ -1119,15 +1217,38 @@ pub mod types {
         /// Progress through the frame being read, kept across cancelled reads.
         #[cfg(feature = "async")]
         pub(super) frame_reader: frame::FrameReader,
+        /// Progress through the capsule being read, kept across cancelled reads.
+        #[cfg(feature = "async")]
+        pub(super) capsule_decoder: crate::capsule::CapsuleDecoder,
+        /// DATA frame payload read from the stream, allocated on the first capsule read.
+        /// What is left between `data_start` and `data_end` follows the last capsule read.
+        #[cfg(feature = "async")]
+        pub(super) data: Box<[u8]>,
+        #[cfg(feature = "async")]
+        pub(super) data_start: usize,
+        #[cfg(feature = "async")]
+        pub(super) data_end: usize,
     }
 
     impl Session {
+        /// How much DATA frame payload is read from the stream at once.
+        #[cfg(feature = "async")]
+        pub(super) const DATA_CHUNK: usize = 1024;
+
         #[inline(always)]
         pub(super) fn new(session_request: SessionRequest) -> Self {
             Self {
                 session_request,
                 #[cfg(feature = "async")]
                 frame_reader: Default::default(),
+                #[cfg(feature = "async")]
+                capsule_decoder: Default::default(),
+                #[cfg(feature = "async")]
+                data: Box::default(),
+                #[cfg(feature = "async")]
+                data_start: 0,
+                #[cfg(feature = "async")]
+                data_end: 0,
             }
         }
 
@@ -1345,6 +1466,232 @@ mod tests {
                 (1.., Err(IoReadError::IO(bytes::IoReadError::UnexpectedFin))) => {}
                 (len, result) => panic!("{len} bytes: {:?}", result.err()),
             }
+        }
+    }
+
+    mod capsules {
+        use super::*;
+        use crate::capsule::capsules::CloseWebTransportSession;
+        use crate::capsule::Capsule;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::Context;
+        use std::task::Poll;
+
+        fn session_stream() -> session::StreamSession {
+            Stream::accept_bi()
+                .upgrade()
+                .into_session(SessionRequest::new("https://localhost/").unwrap())
+        }
+
+        fn frame(kind: VarInt, payload: &[u8]) -> Vec<u8> {
+            Frame::serialize_any(kind, payload)
+        }
+
+        fn data(payload: &[u8]) -> Vec<u8> {
+            frame(VarInt::from_u32(0x00), payload)
+        }
+
+        fn capsule(kind: u32, payload: &[u8]) -> Vec<u8> {
+            let mut buffer = Vec::new();
+            buffer.put_varint(VarInt::from_u32(kind)).unwrap();
+            buffer
+                .put_varint(VarInt::try_from(payload.len() as u64).unwrap())
+                .unwrap();
+            buffer.put_bytes(payload).unwrap();
+            buffer
+        }
+
+        fn close_capsule(code: u32, reason: &str) -> Vec<u8> {
+            capsule(0x2843, &[&code.to_be_bytes(), reason.as_bytes()].concat())
+        }
+
+        /// `DRAIN_WEBTRANSPORT_SESSION`, a capsule this crate does not know.
+        fn drain_capsule() -> Vec<u8> {
+            capsule(0x78ae, &[])
+        }
+
+        fn assert_close(capsule: Result<Capsule, IoReadError>, code: u32, reason: &str) {
+            let close = CloseWebTransportSession::with_capsule(&capsule.unwrap()).unwrap();
+            assert_eq!(close.error_code(), VarInt::from_u32(code));
+            assert_eq!(close.reason(), reason);
+        }
+
+        #[tokio::test]
+        async fn capsules_across_frames() {
+            let close = close_capsule(42, "ledger locked");
+            let stream = [
+                data(&[drain_capsule().as_slice(), &close[..5]].concat()),
+                frame(VarInt::from_u32(0x21), b"reserved"),
+                frame(VarInt::from_u32(0x0042_4242), b"unknown"),
+                frame(VarInt::from_u32(0x01), b"headers"),
+                data(&close[5..]),
+            ]
+            .concat();
+            let mut reader = stream.as_slice();
+            let mut session = session_stream();
+
+            assert_close(
+                session.read_capsule_async(&mut reader).await,
+                42,
+                "ledger locked",
+            );
+            assert!(matches!(
+                session.read_capsule_async(&mut reader).await,
+                Err(IoReadError::IO(bytes::IoReadError::ImmediateFin))
+            ));
+        }
+
+        #[tokio::test]
+        async fn capsules_in_one_frame() {
+            let stream = data(
+                &[
+                    drain_capsule(),
+                    close_capsule(1, "first"),
+                    close_capsule(2, "second"),
+                    close_capsule(3, "third")[..3].to_vec(),
+                ]
+                .concat(),
+            );
+            let mut reader = stream.as_slice();
+            let mut session = session_stream();
+
+            assert_close(session.read_capsule_async(&mut reader).await, 1, "first");
+            assert_close(session.read_capsule_async(&mut reader).await, 2, "second");
+            assert!(matches!(
+                session.read_capsule_async(&mut reader).await,
+                Err(IoReadError::H3(ErrorCode::Message))
+            ));
+        }
+
+        #[tokio::test]
+        async fn capsule_ended_early() {
+            let close = close_capsule(42, "ledger locked");
+
+            for len in 0..close.len() {
+                let stream = data(&close[..len]);
+                let result = session_stream()
+                    .read_capsule_async(&mut stream.as_slice())
+                    .await;
+
+                match (len, result) {
+                    (0, Err(IoReadError::IO(bytes::IoReadError::ImmediateFin))) => {}
+                    (1.., Err(IoReadError::H3(ErrorCode::Message))) => {}
+                    (len, result) => panic!("{len} bytes: {result:?}"),
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn data_frame_ended_early() {
+            let stream = data(&close_capsule(42, "ledger locked"));
+
+            for len in 1..stream.len() {
+                assert!(matches!(
+                    session_stream()
+                        .read_capsule_async(&mut &stream[..len])
+                        .await,
+                    Err(IoReadError::H3(ErrorCode::Frame))
+                ));
+            }
+        }
+
+        #[tokio::test]
+        async fn large_unknown_capsule() {
+            let stream = data(
+                &[
+                    capsule(0x29, &vec![0xab; 1 << 20]),
+                    close_capsule(42, "ledger locked"),
+                ]
+                .concat(),
+            );
+
+            assert_close(
+                session_stream()
+                    .read_capsule_async(&mut stream.as_slice())
+                    .await,
+                42,
+                "ledger locked",
+            );
+        }
+
+        #[tokio::test]
+        async fn close_capsule_too_long() {
+            let stream = data(&close_capsule(42, &"r".repeat(1025)));
+
+            assert!(matches!(
+                session_stream()
+                    .read_capsule_async(&mut stream.as_slice())
+                    .await,
+                Err(IoReadError::H3(ErrorCode::Datagram))
+            ));
+        }
+
+        #[tokio::test]
+        async fn unexpected_frame() {
+            let stream = frame(VarInt::from_u32(0x04), b"");
+
+            assert!(matches!(
+                session_stream()
+                    .read_capsule_async(&mut stream.as_slice())
+                    .await,
+                Err(IoReadError::H3(ErrorCode::FrameUnexpected))
+            ));
+        }
+
+        /// Hands out one more byte of its data each time it is read, and is pending in
+        /// between.
+        struct Trickle {
+            data: Vec<u8>,
+            read: usize,
+            ready: bool,
+        }
+
+        impl AsyncRead for Trickle {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut [u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if !std::mem::replace(&mut self.ready, false) {
+                    return Poll::Pending;
+                }
+
+                let len = buf.len().min(1).min(self.data.len() - self.read);
+                buf[..len].copy_from_slice(&self.data[self.read..self.read + len]);
+                self.read += len;
+                Poll::Ready(Ok(len))
+            }
+        }
+
+        #[test]
+        fn capsule_read_resumes_after_cancel() {
+            let close = close_capsule(42, "ledger locked");
+            let mut source = Trickle {
+                data: [
+                    data(&[drain_capsule().as_slice(), &close[..5]].concat()),
+                    frame(VarInt::from_u32(0x21), b"reserved"),
+                    data(&close[5..]),
+                ]
+                .concat(),
+                read: 0,
+                ready: false,
+            };
+            let mut session = session_stream();
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+
+            // Each read is dropped as soon as it has to wait for another byte.
+            let capsule = loop {
+                assert!(source.read < source.data.len(), "no capsule");
+                source.ready = true;
+                let mut read = std::pin::pin!(session.read_capsule_async(&mut source));
+                if let Poll::Ready(result) = read.as_mut().poll(&mut cx) {
+                    break result;
+                }
+            };
+
+            assert_close(capsule, 42, "ledger locked");
+            assert_eq!(source.read, source.data.len());
         }
     }
 }

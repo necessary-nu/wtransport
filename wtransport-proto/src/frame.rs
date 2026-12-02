@@ -467,6 +467,17 @@ pub struct FrameReader {
     payload_read: u64,
 }
 
+/// What [`FrameReader::poll_read_data`] read.
+#[cfg(feature = "async")]
+#[derive(Debug)]
+pub(crate) enum DataRead {
+    /// This many bytes of DATA frame payload, at the start of the buffer. Never zero.
+    Data(usize),
+
+    /// A frame of another kind.
+    Frame(Frame<'static>),
+}
+
 #[cfg(feature = "async")]
 impl FrameReader {
     /// Reads the next frame from `reader`, which must be the stream this reader was
@@ -491,6 +502,65 @@ impl FrameReader {
         let result = ready!(self.poll_frame(cx, reader));
         self.reset();
         Poll::Ready(result)
+    }
+
+    /// Reads the payload of DATA frames from `reader` into `buffer` as it arrives, rather
+    /// than one frame at a time, so the size of a DATA frame is not limited. Frames of any
+    /// other kind are returned as [`Self::read_async`] returns them.
+    ///
+    /// `buffer` must not be empty. Like [`Self::read_async`], it keeps its progress in the
+    /// reader, so a read left pending resumes where it stopped.
+    pub(crate) fn poll_read_data<R>(
+        &mut self,
+        cx: &mut Context<'_>,
+        reader: &mut R,
+        buffer: &mut [u8],
+    ) -> Poll<Result<DataRead, IoReadError>>
+    where
+        R: AsyncRead + Unpin + ?Sized,
+    {
+        debug_assert!(!buffer.is_empty());
+
+        loop {
+            let (kind_id, length) = match ready!(self.poll_full_header(cx, reader)) {
+                Ok(header) => header,
+                Err(error) => {
+                    self.reset();
+                    return Poll::Ready(Err(error));
+                }
+            };
+
+            if kind_id != frame_kind_ids::DATA {
+                return self
+                    .poll_read(cx, reader)
+                    .map(|result| result.map(DataRead::Frame));
+            }
+
+            let remaining = length.into_inner() - self.payload_read;
+
+            if remaining == 0 {
+                self.reset();
+                continue;
+            }
+
+            let len = remaining.min(buffer.len() as u64) as usize;
+
+            return match ready!(Self::poll_read_some(cx, reader, &mut buffer[..len])) {
+                Ok(read) => {
+                    self.payload_read += read as u64;
+
+                    if self.payload_read == length.into_inner() {
+                        self.reset();
+                    }
+
+                    Poll::Ready(Ok(DataRead::Data(read)))
+                }
+                Err(error) => {
+                    self.reset();
+                    Poll::Ready(Err(error))
+                }
+            };
+        }
     }
 
     /// Forgets the frame being read, which is over: read in full or failed.
@@ -1050,6 +1120,133 @@ mod tests {
             FrameKind::WebTransport
         ));
         assert_eq!(last.unwrap().payload(), b"last");
+    }
+
+    /// What [`read_data`] read.
+    #[derive(Debug, Default)]
+    struct DataReadAll {
+        data: Vec<u8>,
+        /// Frames of other kinds.
+        frames: Vec<Frame<'static>>,
+        unknown_frames: usize,
+        /// The error reading stopped on, or [`None`] if it stopped as the source was pending.
+        error: Option<IoReadError>,
+    }
+
+    /// Reads `source` with [`FrameReader::poll_read_data`] into a buffer of `buffer_len`
+    /// bytes until it fails or is pending, calling `more` when it is pending and stopping
+    /// unless that returns `true`.
+    fn read_data<R>(
+        source: &mut R,
+        buffer_len: usize,
+        mut more: impl FnMut(&mut R) -> bool,
+    ) -> DataReadAll
+    where
+        R: AsyncRead + Unpin,
+    {
+        let mut frame_reader = FrameReader::default();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut buffer = vec![0; buffer_len];
+        let mut all = DataReadAll::default();
+
+        loop {
+            match frame_reader.poll_read_data(&mut cx, source, &mut buffer) {
+                Poll::Ready(Ok(DataRead::Data(read))) => {
+                    assert!(read > 0);
+                    all.data.extend_from_slice(&buffer[..read]);
+                }
+                Poll::Ready(Ok(DataRead::Frame(frame))) => all.frames.push(frame),
+                Poll::Ready(Err(IoReadError::Parse(ParseError::UnknownFrame))) => {
+                    all.unknown_frames += 1;
+                }
+                Poll::Ready(Err(error)) => {
+                    all.error = Some(error);
+                    return all;
+                }
+                Poll::Pending if more(source) => {}
+                Poll::Pending => return all,
+            }
+        }
+    }
+
+    #[test]
+    fn data_payload_streamed() {
+        let payload: Vec<u8> = (0..Frame::MAX_PARSE_PAYLOAD_ALLOWED * 3)
+            .map(|i| i as u8)
+            .collect();
+        let mut source = Frame::serialize_any(FrameKind::Data.id(), &payload);
+        source.extend(Frame::serialize_any(VarInt::from_u32(0x21), b"reserved"));
+        source.extend(Frame::serialize_any(FrameKind::Data.id(), b""));
+        source.extend(Frame::serialize_any(
+            VarInt::from_u32(0x0042_4242),
+            b"unknown",
+        ));
+        source.extend(Frame::serialize_any(FrameKind::Headers.id(), b"headers"));
+        source.extend(Frame::serialize_any(FrameKind::Data.id(), b"tail"));
+
+        let all = read_data(&mut source.as_slice(), 1000, |_| false);
+
+        assert_eq!(all.data, [payload.as_slice(), b"tail"].concat());
+        let [reserved, headers] = all.frames.try_into().unwrap();
+        assert!(matches!(reserved.kind(), FrameKind::Exercise(_)));
+        assert!(matches!(headers.kind(), FrameKind::Headers));
+        assert_eq!(headers.payload(), b"headers");
+        assert_eq!(all.unknown_frames, 1);
+        assert!(matches!(
+            all.error,
+            Some(IoReadError::IO(bytes::IoReadError::ImmediateFin))
+        ));
+    }
+
+    #[test]
+    fn data_payload_streamed_to_the_end() {
+        let source = Frame::serialize_any(FrameKind::Data.id(), b"payload");
+        let header_len = 2;
+
+        for len in 0..=source.len() {
+            let all = read_data(&mut &source[..len], 3, |_| false);
+
+            assert!(all.frames.is_empty());
+            assert_eq!(all.data, &b"payload"[..len.saturating_sub(header_len)]);
+            if len == 0 || len == source.len() {
+                assert!(matches!(
+                    all.error,
+                    Some(IoReadError::IO(bytes::IoReadError::ImmediateFin))
+                ));
+            } else {
+                assert!(matches!(
+                    all.error,
+                    Some(IoReadError::IO(bytes::IoReadError::UnexpectedFin))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn data_payload_resumes_pending_reads() {
+        let mut data = Frame::serialize_any(FrameKind::Data.id(), b"first");
+        data.extend(Frame::serialize_any(VarInt::from_u32(0x21), b"reserved"));
+        data.extend(Frame::serialize_any(FrameKind::Settings.id(), b"settings"));
+        data.extend(Frame::serialize_any(FrameKind::Data.id(), b"last"));
+
+        let mut source = Trickle {
+            released: 0,
+            read: 0,
+            data,
+        };
+
+        // One more byte each time the read has to wait for more.
+        let all = read_data(&mut source, 2, |source| {
+            source.released += 1;
+            source.released <= source.data.len()
+        });
+
+        assert_eq!(all.data, b"firstlast");
+        let [reserved, settings] = all.frames.try_into().unwrap();
+        assert!(matches!(reserved.kind(), FrameKind::Exercise(_)));
+        assert_eq!(settings.payload(), b"settings");
+        assert!(all.error.is_none());
+        assert_eq!(source.read, source.data.len());
     }
 
     mod utils {

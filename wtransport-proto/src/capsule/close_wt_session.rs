@@ -3,6 +3,13 @@ use crate::capsule::CapsuleKind;
 use crate::error::ErrorCode;
 use crate::varint::VarInt;
 
+/// The longest the reason in a `CLOSE_WEBTRANSPORT_SESSION` capsule may be.
+const MAX_REASON_LEN: usize = 1024;
+
+/// The longest the payload of a `CLOSE_WEBTRANSPORT_SESSION` capsule may be: a 32-bit error
+/// code, then the reason.
+pub(super) const MAX_PAYLOAD_LEN: usize = 4 + MAX_REASON_LEN;
+
 /// Capsules for WebTransport session termination.
 #[derive(Debug)]
 pub struct CloseWebTransportSession {
@@ -18,8 +25,6 @@ impl CloseWebTransportSession {
     /// Panics if `capsule` is not
     /// [`CloseWebTransportSession`](CapsuleKind::CloseWebTransportSession) type.
     pub fn with_capsule(capsule: &Capsule) -> Result<Self, ErrorCode> {
-        const MAX_REASON_LEN: usize = 1024;
-
         assert!(matches!(
             capsule.kind(),
             CapsuleKind::CloseWebTransportSession
@@ -27,7 +32,7 @@ impl CloseWebTransportSession {
 
         let payload = capsule.payload();
 
-        if payload.len() < 4 || payload.len() > 4 + MAX_REASON_LEN {
+        if payload.len() < 4 || payload.len() > MAX_PAYLOAD_LEN {
             return Err(ErrorCode::Datagram);
         }
 

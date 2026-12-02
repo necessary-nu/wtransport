@@ -1078,6 +1078,7 @@ impl IncomingSessionFuture {
         };
 
         Ok(SessionRequest {
+            unanswered: RejectOnDrop(Some(quic_connection.clone())),
             quic_connection,
             driver,
             stream_session,
@@ -1102,10 +1103,20 @@ impl Future for IncomingSessionFuture {
 /// [`not_found`](Self::not_found) or [`too_many_requests`](Self::too_many_requests) in order
 /// to validate or reject the client request. Each rejection closes the connection.
 ///
+/// Dropping a `SessionRequest` without calling one of them, or dropping the future one of them
+/// returned before the session is accepted, closes the connection at once with
+/// `H3_REQUEST_REJECTED` (`0x10b`), which a client built on this crate reports as
+/// [`ConnectionError::ApplicationClosed`] with that code. The client is not told why, nor
+/// given a status: answer with [`forbidden`](Self::forbidden) or another rejection to give
+/// one.
+///
 /// A connection carries this one session: the server refuses every later request the client
 /// sends on it, before or after this one is answered, by stopping its request stream and
 /// resetting its response stream with `H3_REQUEST_REJECTED`.
 pub struct SessionRequest {
+    /// First, so that it closes the connection before the driver does, with code 0, as it
+    /// is dropped.
+    unanswered: RejectOnDrop,
     quic_connection: quinn::Connection,
     driver: Driver,
     stream_session: StreamSession,
@@ -1351,6 +1362,7 @@ impl SessionRequest {
             return Err(self.driver.wait_connection_error(driver_error).await);
         }
 
+        self.unanswered.disarm();
         Ok(Connection::new(
             self.quic_connection,
             self.driver,
@@ -1396,6 +1408,26 @@ impl SessionRequest {
 
                 Err(ConnectionError::SessionReset(code))
             }
+        }
+    }
+}
+
+/// Closes the connection of a session request, unless [disarmed](Self::disarm), when dropped:
+/// with `H3_REQUEST_REJECTED`, so that the client is not told that the session ended cleanly,
+/// as quinn's close with code 0 would. Every answer closes the connection with a code of its
+/// own first, or hands it to the session it establishes.
+struct RejectOnDrop(Option<quinn::Connection>);
+
+impl RejectOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RejectOnDrop {
+    fn drop(&mut self) {
+        if let Some(quic_connection) = &self.0 {
+            close_with(quic_connection, ErrorCode::RequestRejected);
         }
     }
 }
@@ -4116,6 +4148,37 @@ mod tests {
             }
             assert_closed_with(&handshake.connection, ErrorCode::NoError).await;
         }
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unanswered_request_closes_with_request_rejected() {
+        let (server, certificate_chain) = server_with_handshake_timeout(None);
+
+        let mut handshake = PlainHandshake::start(&server, &certificate_chain, keep_alive()).await;
+        let _control = open_client_control_stream(&handshake.connection).await;
+        let _request = send_session_request(&handshake.connection, "https://localhost/").await;
+        let request = handshake.server_result().await.0.unwrap();
+
+        drop(request);
+        assert_closed_with(&handshake.connection, ErrorCode::RequestRejected).await;
+
+        let client = pinning_client(&certificate_chain);
+        let url = format!("https://{}/", server.local_addr().unwrap());
+        let (connected, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(client.connect(url), async {
+                drop(server.accept().await.unwrap().await.unwrap());
+            })
+        })
+        .await
+        .expect("the session request ends");
+        assert!(
+            matches!(
+                &connected,
+                Err(ConnectingError::ConnectionError(ConnectionError::ApplicationClosed(close)))
+                    if close.code() == ErrorCode::RequestRejected.to_code()
+            ),
+            "{connected:?}"
+        );
     }
 
     #[tokio::test]

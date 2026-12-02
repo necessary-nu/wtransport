@@ -1331,7 +1331,7 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// and 6.3 MB with every stream of the default limits allowed from the start, as a
     /// transport configuration of the caller's allows them. Where quinn receives with UDP GRO,
     /// as on Linux, packets that arrive together share one buffer of up to 64 KB that quinn
-    /// counts per packet, so a stream may hold more there; that was not measured. Up to
+    /// counts per packet, so a stream may hold more there; that was not measured. About
     /// 1,250,000 bytes of datagrams come on top once the session request has arrived.
     ///
     /// This takes the transport configuration the builder makes: with one the caller supplied,
@@ -2524,8 +2524,8 @@ impl<F> DnsLookupAllFuture for F where F: Future<Output = std::io::Result<Vec<So
 /// or IPv4-mapped ones. If none is of such a family, `connect` fails at once with
 /// [`ConnectingError::InvalidRemoteAddress`](crate::error::ConnectingError::InvalidRemoteAddress).
 ///
-/// Only that one address is tried, never the next. If it does not answer, as an address
-/// that drops what is sent to it does not, `connect` waits out the whole
+/// Only that one address is tried, never the next. If nothing answers there, as when the
+/// packets sent to it are dropped, `connect` waits out the whole
 /// [`handshake_timeout`](ClientConfigBuilder::handshake_timeout) and fails with
 /// [`ConnectionError::TimedOut`](crate::error::ConnectionError::TimedOut). A socket bound to
 /// the unspecified IPv6 address and open to IPv4 too, as the default binding is, sends to

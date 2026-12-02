@@ -304,7 +304,7 @@ impl Driver {
 
     /// The datagram queue, which the worker holds until it is dropped: once this handle no
     /// longer upgrades, without the driver, the worker has ended.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "self-signed"))]
     pub(crate) fn datagram_queue(&self) -> std::sync::Weak<DatagramQueue> {
         Arc::downgrade(&self.datagrams)
     }

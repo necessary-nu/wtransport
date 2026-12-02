@@ -169,16 +169,31 @@ impl PrivateKey {
     ///
     /// On Unix the key is never in a file whose mode bits let others read it, and `filepath`
     /// names either its previous file or the complete key, even if the process or the system
-    /// stops midway. The key is written to a new file in the same directory, created with
-    /// mode `0600` (readable and writable by its owner only) and synced to disk, which is
-    /// then renamed over `filepath`. Therefore:
+    /// stops midway. The key is written to a new file in the same directory, created
+    /// readable and writable by its owner only and synced to disk, which is then renamed
+    /// over `filepath`.
     ///
-    /// - the directory has to be writable, and the new file belongs to the calling user
-    ///   whatever the owner and permissions of the file it replaces;
+    /// If `filepath` is a regular file, the new file takes its owner's read and write bits,
+    /// so that a key kept read-only (mode `0400`) stays so, and none of its other bits: the
+    /// group and others get no permission, whatever the file it replaces allowed. The new
+    /// file also takes that file's group where the process is allowed to give it, as a
+    /// member of the group or with the privilege to; otherwise it has the group a new file
+    /// gets in the directory. If `filepath` names no regular file, the new file has mode
+    /// `0600` (readable and writable by its owner only), whatever the umask.
+    ///
+    /// Unlike a write into the file in place:
+    ///
+    /// - the directory has to be writable, and a file the calling user cannot write is
+    ///   replaced all the same;
+    /// - the new file belongs to the calling user, whatever the owner of the file it
+    ///   replaces, and does not take that file's access control list entries or extended
+    ///   attributes;
     /// - a handle already open on the previous file, and any hard link to it, keep the
     ///   previous contents;
     /// - if `filepath` is a symbolic link, the link itself is replaced and the file it
-    ///   points to is not written.
+    ///   points to is not written;
+    /// - if `filepath` is a mount point, such as a single file bind-mounted into a container,
+    ///   it cannot be renamed over, and an error is returned.
     ///
     /// The mode bits are the only permissions this sets. Access control list entries that the
     /// new file inherits from its directory, on macOS for example, are not removed, and an
@@ -239,20 +254,38 @@ impl PrivateKey {
 /// The permissions of a file written by [`store_file`].
 #[derive(Clone, Copy, Debug)]
 enum NewFileMode {
-    /// Readable and writable by its owner only, whatever the umask.
+    /// Readable and writable by its owner only, whatever the umask. A file that replaces a
+    /// regular file takes its owner's read and write bits only.
     OwnerOnly,
-    /// The permissions [`std::fs::File::create`] gives a new file.
+    /// The permissions [`std::fs::File::create`] gives a new file. A file that replaces a
+    /// regular file takes its permission bits.
     Default,
 }
 
 #[cfg(unix)]
 impl NewFileMode {
-    /// The mode the file is created with, before the umask applies.
-    fn creation_mode(self) -> u32 {
+    /// The permission bits of a file that replaces a regular file of mode `replaced`, or of
+    /// a new file if `replaced` is `None`. `None` stands for the bits
+    /// [`std::fs::File::create`] gives a new file, that is `0o666` narrowed by the umask.
+    fn permissions(self, replaced: Option<u32>) -> Option<u32> {
         match self {
-            Self::OwnerOnly => 0o600,
-            Self::Default => 0o666,
+            Self::OwnerOnly => Some(replaced.map_or(0o600, |mode| mode & 0o600)),
+            Self::Default => replaced.map(|mode| mode & 0o777),
         }
+    }
+}
+
+/// The mode a file is created with, before the umask applies, given the permission bits it
+/// is then set to, if any.
+///
+/// A file whose bits are set after it is created is created readable and writable by its
+/// owner only: another user who opened it in between would keep the access the creation
+/// mode gave, whatever the bits are set to.
+#[cfg(unix)]
+fn creation_mode(permissions: Option<u32>) -> u32 {
+    match permissions {
+        Some(_) => 0o600,
+        None => 0o666,
     }
 }
 
@@ -280,21 +313,55 @@ async fn store_file(filepath: &Path, contents: String, mode: NewFileMode) -> std
 #[cfg(unix)]
 fn replace_file(filepath: &Path, contents: &[u8], mode: NewFileMode) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::MetadataExt;
 
-    let (path, mut file) = create_sibling(filepath, mode)?;
+    // A symbolic link is replaced by the new file, so the file it points to is not looked at.
+    let replaced = std::fs::symlink_metadata(filepath)
+        .ok()
+        .filter(std::fs::Metadata::is_file);
+    let permissions = mode.permissions(replaced.as_ref().map(MetadataExt::mode));
+
+    let (path, mut file) = create_sibling(filepath, creation_mode(permissions))?;
     let mut pending = PendingFile { path, kept: false };
 
-    if let NewFileMode::OwnerOnly = mode {
-        // The umask may have narrowed the creation mode further.
-        file.set_permissions(std::fs::Permissions::from_mode(mode.creation_mode()))?;
-    }
+    set_attributes(&file, replaced.as_ref().map(MetadataExt::gid), permissions)?;
     file.write_all(contents)?;
     file.sync_all()?;
     drop(file);
 
     std::fs::rename(&pending.path, filepath)?;
     pending.kept = true;
+
+    Ok(())
+}
+
+/// Gives `file` the group `gid`, if the process is allowed to, then the permission bits
+/// `permissions`.
+///
+/// The group is set first, so that the group bits never apply to another group.
+#[cfg(unix)]
+fn set_attributes(
+    file: &std::fs::File,
+    gid: Option<u32>,
+    permissions: Option<u32>,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let created = file.metadata()?;
+
+    if let Some(gid) = gid.filter(|&gid| gid != created.gid()) {
+        match std::os::unix::fs::fchown(file, None, Some(gid)) {
+            // Only a member of the group, or a privileged process, may give a file to it.
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
+            result => result?,
+        }
+    }
+
+    // `fchmod` is not narrowed by the umask, unlike the creation mode.
+    if let Some(permissions) = permissions.filter(|&bits| bits != created.mode() & 0o777) {
+        file.set_permissions(std::fs::Permissions::from_mode(permissions))?;
+    }
 
     Ok(())
 }
@@ -316,15 +383,16 @@ impl Drop for PendingFile {
     }
 }
 
-/// Creates a new file with `mode` in the directory of `filepath`, under a name that no
-/// existing file has, and returns its path and a handle open for writing.
+/// Creates a new file with `mode`, narrowed by the umask, in the directory of `filepath`,
+/// under a name that no existing file has, and returns its path and a handle open for
+/// writing.
 ///
 /// The file is created exclusively, so neither an existing file nor a symbolic link
 /// planted under the chosen name is opened.
 #[cfg(unix)]
 fn create_sibling(
     filepath: &Path,
-    mode: NewFileMode,
+    mode: u32,
 ) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
     use std::hash::BuildHasher;
     use std::io::ErrorKind;
@@ -362,7 +430,7 @@ fn create_sibling(
         let created = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(mode.creation_mode())
+            .mode(mode)
             .open(&temp_path);
 
         match created {
@@ -430,17 +498,30 @@ impl CertificateChain {
     ///
     /// On Unix `filepath` names either its previous file or the complete chain, even if the
     /// process or the system stops midway, so a concurrent reader never loads part of the
-    /// chain. The chain is written to a new file in the same directory, created with the
-    /// default permissions (mode `0666` narrowed by the umask) and synced to disk, which is
-    /// then renamed over `filepath`. Therefore:
+    /// chain. The chain is written to a new file in the same directory and synced to disk,
+    /// which is then renamed over `filepath`.
     ///
-    /// - the directory has to be writable, and the new file belongs to the calling user and
-    ///   has the default permissions, whatever the owner and permissions of the file it
-    ///   replaces;
+    /// If `filepath` is a regular file, the new file takes its permission bits (read, write
+    /// and execute for the owner, the group and others), and its group where the process is
+    /// allowed to give it, as a member of the group or with the privilege to; otherwise it
+    /// has the group a new file gets in the directory. Until those bits are set, before
+    /// anything is written, the new file is readable and writable by its owner only. If
+    /// `filepath` names no regular file, the new file has the permissions
+    /// [`std::fs::File::create`] gives a new file: mode `0666` narrowed by the umask.
+    ///
+    /// Unlike a write into the file in place:
+    ///
+    /// - the directory has to be writable, and a file the calling user cannot write is
+    ///   replaced all the same;
+    /// - the new file belongs to the calling user, whatever the owner of the file it
+    ///   replaces, and does not take that file's setuid, setgid and sticky bits, access
+    ///   control list entries or extended attributes;
     /// - a handle already open on the previous file, and any hard link to it, keep the
     ///   previous contents;
     /// - if `filepath` is a symbolic link, the link itself is replaced and the file it
-    ///   points to is not written.
+    ///   points to is not written;
+    /// - if `filepath` is a mount point, such as a single file bind-mounted into a container,
+    ///   it cannot be renamed over, and an error is returned.
     ///
     /// If any step fails, the new file is removed and `filepath` is left as it was. The steps
     /// run on a blocking thread that dropping the returned future does not stop, so a
@@ -2710,6 +2791,199 @@ mod tests {
         assert_eq!(entries(&directory.0), names);
     }
 
+    /// What a stored file takes from the file it replaces. The umask is the same for every
+    /// thread of a process, so the cases that depend on it run
+    /// [`probe`](replaced_file_attributes::probe) in a child process of this test binary
+    /// started with the umask of the case.
+    #[cfg(unix)]
+    mod replaced_file_attributes {
+        use super::*;
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        const PROBE: &str = "tls::tests::replaced_file_attributes::probe";
+        /// Set to the umask of the child process, in octal.
+        const PROBE_UMASK: &str = "WTRANSPORT_TEST_REPLACED_FILE_PROBE_UMASK";
+        const PROBE_DONE: &str = "replaced-file-probe: done";
+
+        /// Runs [`probe`] in a child process whose umask is `umask`.
+        fn run_probe(umask: u32) {
+            let umask = format!("{umask:03o}");
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", "umask \"$1\" && shift && exec \"$@\"", "sh", &umask])
+                .arg(std::env::current_exe().unwrap())
+                .args([PROBE, "--exact", "--ignored", "--nocapture"])
+                .env(PROBE_UMASK, &umask)
+                .output()
+                .unwrap();
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stdout}\n{stderr}");
+            assert!(stdout.contains(PROBE_DONE), "{stdout}\n{stderr}");
+        }
+
+        /// Stores certificates and keys over files of various modes, under the umask the
+        /// parent test started this process with, and checks the modes they end up with.
+        #[tokio::test]
+        #[ignore = "run in a child process by the other tests of this module"]
+        async fn probe() {
+            let Some(umask) = std::env::var_os(PROBE_UMASK) else {
+                return;
+            };
+            let umask = u32::from_str_radix(umask.to_str().unwrap(), 8).unwrap();
+            let mode = |path: &Path| format!("{:03o}", file_mode(path));
+            let octal = |mode: u32| format!("{mode:03o}");
+
+            let directory = temp_dir("replaced-modes");
+            let chain = CertificateChain::single(Certificate::from_rustls_pki(
+                CertificateDer::from(vec![1; 600]),
+            ));
+            let key = PrivateKey::from_der_pkcs8(b"not-a-real-key".to_vec());
+
+            let new_chain = directory.0.join("new-chain.pem");
+            chain.store_pemfile(&new_chain).await.unwrap();
+            assert_eq!(mode(&new_chain), octal(0o666 & !umask), "new chain");
+
+            let new_key = directory.0.join("new-key.pem");
+            key.store_secret_pemfile(&new_key).await.unwrap();
+            assert_eq!(mode(&new_key), "600", "new key");
+
+            for previous in [0o644, 0o640, 0o600, 0o664, 0o444, 0o666] {
+                let path = directory.0.join(format!("chain-{previous:03o}.pem"));
+                std::fs::write(&path, "previous").unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(previous)).unwrap();
+
+                chain.store_pemfile(&path).await.unwrap();
+
+                assert_eq!(mode(&path), octal(previous), "chain over {previous:03o}");
+                assert_eq!(
+                    std::fs::read_to_string(&path).unwrap(),
+                    chain.as_slice()[0].to_pem()
+                );
+            }
+
+            for (previous, stored) in [
+                (0o600, 0o600),
+                (0o400, 0o400),
+                (0o640, 0o600),
+                (0o644, 0o600),
+                (0o700, 0o600),
+                (0o666, 0o600),
+            ] {
+                let path = directory.0.join(format!("key-{previous:03o}.pem"));
+                std::fs::write(&path, "previous").unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(previous)).unwrap();
+
+                key.store_secret_pemfile(&path).await.unwrap();
+
+                assert_eq!(mode(&path), octal(stored), "key over {previous:03o}");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), key.to_secret_pem());
+            }
+
+            assert!(
+                entries(&directory.0)
+                    .iter()
+                    .all(|name| !name.starts_with('.')),
+                "{:?}",
+                entries(&directory.0)
+            );
+
+            println!("{PROBE_DONE}");
+        }
+
+        #[test]
+        fn permissions_are_kept_with_umask_000() {
+            run_probe(0o000);
+        }
+
+        #[test]
+        fn permissions_are_kept_with_umask_077() {
+            run_probe(0o077);
+        }
+
+        /// The groups of the user running the tests.
+        fn groups() -> Vec<u32> {
+            let output = std::process::Command::new("id").arg("-G").output().unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .split_whitespace()
+                .map(|gid| gid.parse().unwrap())
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn group_is_kept() {
+            let directory = temp_dir("replaced-group");
+            let chain_path = directory.0.join("chain.pem");
+            let key_path = directory.0.join("key.pem");
+            std::fs::write(&chain_path, "previous").unwrap();
+            std::fs::write(&key_path, "previous").unwrap();
+
+            let default_gid = std::fs::metadata(&chain_path).unwrap().gid();
+            let Some(gid) = groups().into_iter().find(|&gid| gid != default_gid) else {
+                eprintln!("the user has a single group: the group of a file cannot be changed");
+                return;
+            };
+            std::os::unix::fs::chown(&chain_path, None, Some(gid)).unwrap();
+            std::os::unix::fs::chown(&key_path, None, Some(gid)).unwrap();
+
+            let chain = CertificateChain::single(Certificate::from_rustls_pki(
+                CertificateDer::from(vec![1; 600]),
+            ));
+            chain.store_pemfile(&chain_path).await.unwrap();
+            PrivateKey::from_der_pkcs8(b"not-a-real-key".to_vec())
+                .store_secret_pemfile(&key_path)
+                .await
+                .unwrap();
+
+            assert_eq!(std::fs::metadata(&chain_path).unwrap().gid(), gid);
+            assert_eq!(std::fs::metadata(&key_path).unwrap().gid(), gid);
+        }
+
+        #[test]
+        fn group_the_process_cannot_give_is_not_an_error() {
+            let directory = temp_dir("foreign-group");
+            let (_path, file) = create_sibling(&directory.0.join("cert.pem"), 0o600).unwrap();
+            let groups = groups();
+            let foreign = (1..).find(|gid| !groups.contains(gid)).unwrap();
+
+            set_attributes(&file, Some(foreign), Some(0o640)).unwrap();
+
+            let mode = file.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o640, "mode {mode:o}");
+        }
+
+        /// The other tests see a stored file only after `replace_file` has set its mode,
+        /// which hides the mode it was created with. A wider creation mode would let another
+        /// user open the empty file before the mode is set and, through that handle, read the
+        /// key or change the certificate once it is written.
+        #[test]
+        fn temporary_file_is_created_owner_only_when_its_mode_is_set_after() {
+            let directory = temp_dir("created");
+
+            for (mode, replaced) in [
+                (NewFileMode::OwnerOnly, None),
+                (NewFileMode::OwnerOnly, Some(0o644)),
+                (NewFileMode::Default, Some(0o666)),
+            ] {
+                let case = format!("{mode:?} over {:o}", replaced.unwrap_or(0));
+                let permissions = mode.permissions(replaced);
+                assert!(permissions.is_some(), "{case}");
+
+                let (path, file) =
+                    create_sibling(&directory.0.join("file.pem"), creation_mode(permissions))
+                        .unwrap();
+
+                // The umask can narrow the mode below `0600`, never widen it.
+                let created = file.metadata().unwrap().permissions().mode() & 0o777;
+                assert_eq!(created & 0o077, 0, "{case}: mode {created:o}");
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+    }
+
     #[cfg(unix)]
     mod certificate_pemfile {
         use super::*;
@@ -2759,7 +3033,7 @@ mod tests {
             assert_eq!(through_previous_handle, previous);
 
             assert_eq!(std::fs::read_to_string(&path).unwrap(), pem(&stored));
-            assert_eq!(file_mode(&path), default_mode(&directory.0));
+            assert_eq!(file_mode(&path), 0o600);
             assert_eq!(entries(&directory.0), ["cert.pem"]);
         }
 
@@ -2768,6 +3042,7 @@ mod tests {
             let directory = temp_dir("cert-symlink");
             let target = directory.0.join("target.pem");
             std::fs::write(&target, "previous").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o400)).unwrap();
             let chain_link = directory.0.join("chain.pem");
             std::os::unix::fs::symlink(&target, &chain_link).unwrap();
             let certificate_link = directory.0.join("certificate.pem");
@@ -2790,6 +3065,10 @@ mod tests {
                 std::fs::read_to_string(&certificate_link).unwrap(),
                 stored.as_slice()[0].to_pem()
             );
+            // The new files do not take the mode of the file the links pointed to.
+            let default_mode = default_mode(&directory.0);
+            assert_eq!(file_mode(&chain_link), default_mode);
+            assert_eq!(file_mode(&certificate_link), default_mode);
             assert_eq!(
                 entries(&directory.0),
                 ["certificate.pem", "chain.pem", "target.pem"]
@@ -2866,22 +3145,6 @@ mod tests {
     mod secret_pemfile {
         use super::*;
         use std::os::unix::fs::PermissionsExt;
-
-        /// The other tests here see the key file only after `replace_file` has set its mode,
-        /// which hides the mode it was created with. A wider creation mode would let another user
-        /// open the empty file before the mode is set and read the key through that handle
-        /// once it is written.
-        #[test]
-        fn temporary_file_is_created_owner_only() {
-            let directory = temp_dir("created");
-
-            let (_path, file) =
-                create_sibling(&directory.0.join("key.pem"), NewFileMode::OwnerOnly).unwrap();
-
-            // The umask can narrow the mode below `0600`, never widen it.
-            let mode = file.metadata().unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode & 0o077, 0, "mode {mode:o}");
-        }
 
         #[tokio::test]
         async fn new_file_is_owner_only() {

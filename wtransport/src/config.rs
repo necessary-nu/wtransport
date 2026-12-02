@@ -1297,7 +1297,8 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     ///
     /// Only regular field names are lower-cased, before fields with the same name are joined.
     /// Every other rule still applies, so a request with an upper-case pseudo-header name, a
-    /// pseudo-header field after a regular one, or a value with NUL, CR or LF is refused.
+    /// pseudo-header field after a regular one, a connection-specific field, or a value with a
+    /// control character other than horizontal tab is refused.
     pub fn accept_upper_case_header_names(mut self, enabled: bool) -> Self {
         self.0.accept_upper_case_header_names = enabled;
         self
@@ -2254,7 +2255,8 @@ impl ClientConfigBuilder<states::WantsTransportConfigClient> {
     ///
     /// Only regular field names are lower-cased, before fields with the same name are joined.
     /// Every other rule still applies, so a response with an upper-case pseudo-header name, a
-    /// pseudo-header field after a regular one, or a value with NUL, CR or LF is refused.
+    /// pseudo-header field after a regular one, a connection-specific field, or a value with a
+    /// control character other than horizontal tab is refused.
     pub fn accept_upper_case_header_names(mut self, enabled: bool) -> Self {
         self.0.accept_upper_case_header_names = enabled;
         self

@@ -1086,7 +1086,7 @@ impl SessionRequest {
     /// Returns the `:authority` field of the request.
     ///
     /// It is a host and an optional port, as the client sent it: compare it
-    /// case-insensitively, and decode it if it holds a `%`. See
+    /// case-insensitively. It never holds `%`, so there is nothing to decode. See
     /// [`proto::session::SessionRequest::authority`](crate::proto::session::SessionRequest::authority)
     /// for the syntax a request must meet to get here.
     pub fn authority(&self) -> &str {
@@ -1108,11 +1108,19 @@ impl SessionRequest {
     }
 
     /// Returns the `origin` field of the request if present.
+    ///
+    /// It is as sent, and may hold any Unicode text but control characters other than
+    /// horizontal tab, bidirectional controls included: escape it before it is logged or
+    /// displayed.
     pub fn origin(&self) -> Option<&str> {
         self.stream_session.request().origin()
     }
 
     /// Returns the `user-agent` field of the request if present.
+    ///
+    /// It is as sent, and may hold any Unicode text but control characters other than
+    /// horizontal tab, bidirectional controls included: escape it before it is logged or
+    /// displayed.
     pub fn user_agent(&self) -> Option<&str> {
         self.stream_session.request().user_agent()
     }
@@ -1123,14 +1131,19 @@ impl SessionRequest {
     /// Field names are lower case, as HTTP/3 sends them (RFC 9114 §4.2), and [`Headers::get`]
     /// finds a name in any case: `get("Authorization")` gives the `authorization` field. A
     /// field the client sent more than once is held once, its values joined in the order
-    /// received with `", "`, or with `"; "` for `cookie`.
+    /// received with `", "`, or with `"; "` for `cookie`. A value may hold any Unicode text but
+    /// control characters other than horizontal tab, bidirectional controls included: escape it
+    /// before it is logged or displayed.
     ///
     /// A malformed request never gets here: the server stops its request stream and resets its
     /// response stream with `H3_MESSAGE_ERROR`, and logs at debug level the rule it broke. That
     /// is a request with a name that is empty, not a token or not lower case (unless the server
     /// [accepts upper-case names](crate::config::ServerConfigBuilder::accept_upper_case_header_names)),
-    /// a name or value that is not UTF-8, a value that contains NUL, CR or LF, a pseudo-header
-    /// field that is unknown, repeated or after a regular field, a field section larger than
+    /// a name or value that is not UTF-8, a value that contains a control character other than
+    /// horizontal tab, a connection-specific field (`connection`, `keep-alive`,
+    /// `proxy-connection`, `transfer-encoding` or `upgrade`, or `te` with a value other than
+    /// `trailers`), a pseudo-header field that is unknown, repeated or after a regular field, a
+    /// field section larger than
     /// [`MAX_FIELD_SECTION_SIZE`] bytes as
     /// RFC 9114 §4.2.2 counts them, an `:authority` or `:path` of the wrong syntax (see
     /// [`authority`](Self::authority) and [`path`](Self::path)), or a `host` field that differs

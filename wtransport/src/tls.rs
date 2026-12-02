@@ -866,21 +866,31 @@ impl FromStr for Sha256Digest {
 /// empty string. The store is then empty, and a client configured with it refuses every
 /// server certificate.
 ///
+/// `SSL_CERT_FILE` is read only if it names a regular file, directly or through symbolic
+/// links: a FIFO, a device or a directory is not opened for reading, so it cannot block the
+/// call. At most the first 16 MiB of the file are read, and certificates past that point are
+/// not loaded.
+///
 /// This function reads these variables and never changes the environment.
 ///
 /// # Logging
 ///
-/// Each error met while loading certificates is logged as a warning. So is an empty store,
-/// naming the environment variables in effect, if any.
+/// Each error met while loading certificates is logged as a warning, and so is a
+/// `SSL_CERT_FILE` that is not a regular file or is longer than 16 MiB. So is an empty
+/// store, naming the environment variables in effect, if any.
 pub fn build_native_cert_store() -> RootCertStore {
-    let overrides = native_cert_overrides();
+    let overrides = NativeCertOverrides::from_env();
 
-    let rustls_native_certs::CertificateResult { certs, errors, .. } =
-        rustls_native_certs::load_native_certs();
-
-    for error in errors {
-        tracing::warn!("cannot load root certificates: {error}");
-    }
+    let certs = if overrides.is_empty() {
+        let rustls_native_certs::CertificateResult { certs, errors, .. } =
+            rustls_native_certs::load_native_certs();
+        for error in errors {
+            tracing::warn!("cannot load root certificates: {error}");
+        }
+        certs
+    } else {
+        overrides.load()
+    };
 
     let mut root_store = RootCertStore::empty();
     let (_, unparsable) = root_store.add_parsable_certificates(certs);
@@ -899,7 +909,7 @@ pub fn build_native_cert_store() -> RootCertStore {
                 "no root certificate was loaded from {}; while SSL_CERT_FILE or SSL_CERT_DIR \
                  is set the platform's certificate store is not used, so no server \
                  certificate can be verified",
-                overrides.join(" and ")
+                overrides.describe()
             );
         }
     }
@@ -907,23 +917,146 @@ pub fn build_native_cert_store() -> RootCertStore {
     root_store
 }
 
-/// The settings of `SSL_CERT_FILE` and `SSL_CERT_DIR`, formatted for a log, that make
-/// [`rustls_native_certs::load_native_certs`] pass over the platform's store.
-fn native_cert_overrides() -> Vec<String> {
-    let mut overrides = Vec::new();
+/// The most bytes read from the file `SSL_CERT_FILE` names.
+const CERT_FILE_MAX_LEN: u64 = 16 * 1024 * 1024;
 
-    // `rustls_native_certs` takes a set `SSL_CERT_FILE` even if it is empty, but ignores
-    // empty entries of `SSL_CERT_DIR`.
-    if let Some(file) = std::env::var_os("SSL_CERT_FILE") {
-        overrides.push(format!("SSL_CERT_FILE={file:?}"));
-    }
-    if let Some(dirs) = std::env::var_os("SSL_CERT_DIR") {
-        if std::env::split_paths(&dirs).any(|dir| !dir.as_os_str().is_empty()) {
-            overrides.push(format!("SSL_CERT_DIR={dirs:?}"));
+/// The settings of `SSL_CERT_FILE` and `SSL_CERT_DIR` that make
+/// [`rustls_native_certs::load_native_certs`] pass over the platform's store.
+struct NativeCertOverrides {
+    file: Option<std::ffi::OsString>,
+    /// `SSL_CERT_DIR`, if it names at least one directory.
+    dirs: Option<std::ffi::OsString>,
+}
+
+impl NativeCertOverrides {
+    fn from_env() -> Self {
+        // `rustls_native_certs` takes a set `SSL_CERT_FILE` even if it is empty, but ignores
+        // empty entries of `SSL_CERT_DIR`.
+        Self {
+            file: std::env::var_os("SSL_CERT_FILE"),
+            dirs: std::env::var_os("SSL_CERT_DIR")
+                .filter(|dirs| std::env::split_paths(dirs).any(|dir| !dir.as_os_str().is_empty())),
         }
     }
 
-    overrides
+    fn is_empty(&self) -> bool {
+        self.file.is_none() && self.dirs.is_none()
+    }
+
+    /// The settings, formatted for a log.
+    fn describe(&self) -> String {
+        let file = self
+            .file
+            .as_ref()
+            .map(|file| format!("SSL_CERT_FILE={file:?}"));
+        let dirs = self
+            .dirs
+            .as_ref()
+            .map(|dirs| format!("SSL_CERT_DIR={dirs:?}"));
+
+        file.into_iter()
+            .chain(dirs)
+            .collect::<Vec<_>>()
+            .join(" and ")
+    }
+
+    /// Loads the certificates of the file and of every directory, logging each error met as
+    /// a warning.
+    fn load(&self) -> Vec<CertificateDer<'static>> {
+        let mut certs = Vec::new();
+
+        if let Some(file) = &self.file {
+            certs.extend(load_cert_file(Path::new(file)));
+        }
+
+        let dirs = self.dirs.iter().flat_map(std::env::split_paths);
+        for dir in dirs.filter(|dir| !dir.as_os_str().is_empty()) {
+            let rustls_native_certs::CertificateResult {
+                certs: loaded,
+                errors,
+                ..
+            } = rustls_native_certs::load_certs_from_paths(None, Some(&dir));
+            for error in errors {
+                tracing::warn!("cannot load root certificates: {error}");
+            }
+            certs.extend(loaded);
+        }
+
+        // As `rustls_native_certs` does for the paths it reads, a certificate found in more
+        // than one of them is kept once.
+        certs.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
+        certs.dedup();
+        certs
+    }
+}
+
+/// Loads the certificates of the PEM file at `path`, which `SSL_CERT_FILE` names, logging
+/// each error met as a warning.
+fn load_cert_file(path: &Path) -> Vec<CertificateDer<'static>> {
+    let name = format!("SSL_CERT_FILE={:?}", path.as_os_str());
+
+    let (contents, whole) = match read_cert_file(path) {
+        Ok(read) => read,
+        Err(error) => {
+            tracing::warn!("cannot load root certificates from {name}: {error}");
+            return Vec::new();
+        }
+    };
+
+    if !whole {
+        tracing::warn!(
+            "{name} is longer than {} MiB, the most read from it, so the root certificates \
+             past that point are not loaded",
+            CERT_FILE_MAX_LEN >> 20
+        );
+    }
+
+    CertificateDer::pem_slice_iter(&contents)
+        .filter_map(|item| {
+            item.map_err(|error| {
+                tracing::warn!("cannot load a root certificate from {name}: {error}");
+            })
+            .ok()
+        })
+        .collect()
+}
+
+/// Reads the first [`CERT_FILE_MAX_LEN`] bytes of the regular file at `path`, and tells
+/// whether they are the whole file.
+///
+/// Anything else at `path` is refused without reading from it: a FIFO would block the
+/// caller, and a device such as `/dev/zero` would never end.
+fn read_cert_file(path: &Path) -> std::io::Result<(Vec<u8>, bool)> {
+    use std::io::Read;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Without `O_NONBLOCK`, opening a FIFO to read blocks until a writer opens it; reads
+    // from a regular file do not depend on it. `O_NOCTTY` keeps a terminal from becoming
+    // the process's controlling terminal.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NONBLOCK | libc::O_NOCTTY,
+    );
+
+    let file = options.open(path)?;
+    // The open handle is checked, not the path, which can be replaced in between.
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "it is not a regular file, so it is not read",
+        ));
+    }
+
+    let mut contents = Vec::with_capacity(metadata.len().min(CERT_FILE_MAX_LEN) as usize + 1);
+    file.take(CERT_FILE_MAX_LEN + 1)
+        .read_to_end(&mut contents)?;
+    let whole = contents.len() as u64 <= CERT_FILE_MAX_LEN;
+    contents.truncate(CERT_FILE_MAX_LEN as usize);
+
+    Ok((contents, whole))
 }
 
 fn default_crypto_provider() -> CryptoProvider {
@@ -1984,6 +2117,7 @@ mod tests {
         const REPORT_PREFIX: &str = "native-cert-store-probe: ";
         const FILE_VAR: &str = "SSL_CERT_FILE";
         const DIR_VAR: &str = "SSL_CERT_DIR";
+        const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
         /// What [`probe`] saw in the child process.
         #[derive(Debug)]
@@ -2111,17 +2245,33 @@ mod tests {
                 .without_time()
                 .with_target(false)
                 .finish();
-            let store = tracing::subscriber::with_default(subscriber, build_native_cert_store);
+
+            let print_warnings = || {
+                for warning in String::from_utf8_lossy(&log.0.lock().unwrap()).lines() {
+                    println!("{REPORT_PREFIX}warning={}", warning.trim());
+                }
+            };
+
+            // A call that hangs fails the parent test rather than stalling it: the process
+            // exits once the deadline passes, whatever the thread building the store is doing.
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let store = tracing::subscriber::with_default(subscriber, build_native_cert_store);
+                let _ = sender.send(store.len());
+            });
+            let Ok(roots) = receiver.recv_timeout(PROBE_DEADLINE) else {
+                println!("{REPORT_PREFIX}timed-out after {PROBE_DEADLINE:?}");
+                print_warnings();
+                std::process::exit(1);
+            };
 
             done.store(true, Ordering::Relaxed);
             let changed_during = watcher.join().unwrap();
             let changed = changed_during || environment() != before;
 
-            println!("{REPORT_PREFIX}roots={}", store.len());
+            println!("{REPORT_PREFIX}roots={roots}");
             println!("{REPORT_PREFIX}environment-changed={changed}");
-            for warning in String::from_utf8_lossy(&log.0.lock().unwrap()).lines() {
-                println!("{REPORT_PREFIX}warning={}", warning.trim());
-            }
+            print_warnings();
         }
 
         /// Writes a self-signed certificate in PEM format to `path`.
@@ -2247,6 +2397,109 @@ mod tests {
                 "{report:?}"
             );
             assert!(!report.warns(&["no root certificate"]), "{report:?}");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn certificate_file_naming_a_fifo_is_not_read() {
+            let directory = temp_dir("native-fifo");
+            let fifo = directory.0.join("roots.pem");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+
+            // Nothing ever opens the FIFO for writing, so opening it to read would block.
+            let report = run_probe(Some(fifo.as_os_str()), None);
+
+            assert_eq!(report.roots, 0, "{report:?}");
+            let path = fifo.display().to_string();
+            assert!(
+                report.warns(&["SSL_CERT_FILE", &path, "not a regular file"]),
+                "{report:?}"
+            );
+            assert!(
+                report.warns(&["no root certificate", "SSL_CERT_FILE", &path]),
+                "{report:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn certificate_file_naming_a_device_is_not_read() {
+            let report = run_probe(Some(OsStr::new("/dev/null")), None);
+
+            assert_eq!(report.roots, 0, "{report:?}");
+            assert!(
+                report.warns(&["SSL_CERT_FILE", "/dev/null", "not a regular file"]),
+                "{report:?}"
+            );
+        }
+
+        /// Writes a file of `len` bytes to `path`: a certificate at its start and another
+        /// that ends at its end, with zero bytes and no line break between them.
+        fn write_certificates_apart(path: &Path, len: u64) {
+            use std::io::Seek;
+            use std::io::Write;
+
+            let first = Identity::self_signed(["localhost"]).unwrap();
+            let last = Identity::self_signed(["localhost"]).unwrap();
+            let last = format!("\n{}", last.certificate_chain().as_slice()[0].to_pem());
+
+            let mut file = std::fs::File::create(path).unwrap();
+            file.write_all(first.certificate_chain().as_slice()[0].to_pem().as_bytes())
+                .unwrap();
+            file.set_len(len - last.len() as u64).unwrap();
+            file.seek(std::io::SeekFrom::End(0)).unwrap();
+            file.write_all(last.as_bytes()).unwrap();
+            assert_eq!(file.metadata().unwrap().len(), len);
+        }
+
+        #[test]
+        fn certificate_file_is_read_up_to_the_limit() {
+            let directory = temp_dir("native-large-file");
+            let file = directory.0.join("roots.pem");
+            write_certificates_apart(&file, CERT_FILE_MAX_LEN + 4096);
+
+            let report = run_probe(Some(file.as_os_str()), None);
+
+            assert_eq!(report.roots, 1, "{report:?}");
+            assert!(
+                report.warns(&["SSL_CERT_FILE", &file.display().to_string(), "16 MiB"]),
+                "{report:?}"
+            );
+        }
+
+        #[test]
+        fn certificate_file_at_the_limit_is_read_whole() {
+            let directory = temp_dir("native-limit-file");
+            let file = directory.0.join("roots.pem");
+            write_certificates_apart(&file, CERT_FILE_MAX_LEN);
+
+            let report = run_probe(Some(file.as_os_str()), None);
+
+            assert_eq!(report.roots, 2, "{report:?}");
+            assert!(report.warnings.is_empty(), "{report:?}");
+        }
+
+        #[test]
+        fn pem_error_in_certificate_file_names_the_file() {
+            let directory = temp_dir("native-bad-pem");
+            let file = directory.0.join("roots.pem");
+            std::fs::write(
+                &file,
+                "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n",
+            )
+            .unwrap();
+
+            let report = run_probe(Some(file.as_os_str()), None);
+
+            assert_eq!(report.roots, 0, "{report:?}");
+            assert!(
+                report.warns(&["SSL_CERT_FILE", &file.display().to_string(), "base64"]),
+                "{report:?}"
+            );
         }
     }
 

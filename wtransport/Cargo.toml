@@ -53,6 +53,9 @@ quinn-proto = { version = "0.11.19", default-features = false }
 quinn-udp = { version = "0.5.16", default-features = false }
 rustls-webpki = { version = "0.103.16", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.150"
+
 [dev-dependencies]
 anyhow = "1.0.71"
 axum = "0.7.1"

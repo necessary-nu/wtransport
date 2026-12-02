@@ -30,7 +30,7 @@ pub enum DecodingError {
     #[error("integer overflow")]
     IntegerOverflow,
 
-    /// String decoding is invalid (UTF-8 fail or Huffman).
+    /// A Huffman-encoded string literal does not decode.
     #[error("invalid string decoding")]
     InvalidString,
 
@@ -45,6 +45,9 @@ pub enum DecodingError {
     #[error("index not found in the static table")]
     IndexNotfound,
 }
+
+/// A decoded field line: the octets of its name and of its value.
+pub type FieldLine = (Vec<u8>, Vec<u8>);
 
 enum FieldLineType {
     Indexed,
@@ -64,9 +67,10 @@ pub struct Decoder;
 impl Decoder {
     /// Decodes an encoded field section.
     ///
-    /// Result is the field lines, as `(name, value)` pairs, in the order they were
-    /// encoded. Repeated names are kept, and names and values are not validated.
-    pub fn decode<D>(data: D) -> Result<Vec<(String, String)>, DecodingError>
+    /// Result is the field lines, as `(name, value)` pairs of the octets sent, in the order
+    /// they were encoded. Repeated names are kept, and names and values are not validated:
+    /// QPACK carries octets, which need not be UTF-8.
+    pub fn decode<D>(data: D) -> Result<Vec<FieldLine>, DecodingError>
     where
         D: AsRef<[u8]>,
     {
@@ -96,7 +100,7 @@ impl Decoder {
                     let index = Self::decode_integer::<6, _>(&mut buffer_reader)?.1;
                     let (key, value) =
                         StaticTable::lookup_field(index).ok_or(DecodingError::IndexNotfound)?;
-                    headers.push((key.to_string(), value.to_string()));
+                    headers.push((key.as_bytes().to_vec(), value.as_bytes().to_vec()));
                 }
                 FieldLineType::IndexedPost => {
                     return Err(DecodingError::DynamicNotSupported);
@@ -113,7 +117,7 @@ impl Decoder {
                         .0;
                     let value = Self::decode_string::<7, _>(&mut buffer_reader)?;
 
-                    headers.push((key.to_string(), value));
+                    headers.push((key.as_bytes().to_vec(), value));
                 }
                 FieldLineType::LiteralPostRefName => {
                     return Err(DecodingError::DynamicNotSupported);
@@ -204,7 +208,7 @@ impl Decoder {
         Ok((flags, value))
     }
 
-    fn decode_string<'a, const N: usize, R>(bytes_reader: &mut R) -> Result<String, DecodingError>
+    fn decode_string<'a, const N: usize, R>(bytes_reader: &mut R) -> Result<Vec<u8>, DecodingError>
     where
         R: BytesReader<'a>,
     {
@@ -216,7 +220,7 @@ impl Decoder {
             .get_bytes(string_len)
             .ok_or(DecodingError::UnexpectedFin)?;
 
-        let string_data = if is_huffman {
+        if is_huffman {
             let mut string_dec = Vec::with_capacity(string_len);
 
             httlib_huffman::decode(
@@ -226,12 +230,10 @@ impl Decoder {
             )
             .map_err(|_| DecodingError::InvalidString)?;
 
-            string_dec
+            Ok(string_dec)
         } else {
-            string_data.to_vec()
-        };
-
-        String::from_utf8(string_data).map_err(|_| DecodingError::InvalidString)
+            Ok(string_data.to_vec())
+        }
     }
 }
 
@@ -513,10 +515,29 @@ mod tests {
         let headers_dec = Decoder::decode(enc_data).unwrap();
         let headers_dec = headers_dec
             .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
             .collect::<Vec<_>>();
+        let headers = headers.map(|(k, v)| (k.as_bytes(), v.as_bytes()));
 
         assert_eq!(headers.as_slice(), headers_dec);
+    }
+
+    /// Octets that are not UTF-8 are carried as they are, in names and values.
+    #[test]
+    fn decode_octets() {
+        let mut data = vec![0x00, 0x00];
+        // Literal name, no Huffman.
+        data.extend([0x23, b'x', 0xFF, b'a', 0x02, 0xE9, 0x80]);
+        // Static name `user-agent`, no Huffman.
+        data.extend([0x50 | 0x0F, 95 - 0x0F, 0x01, 0xC0]);
+
+        assert_eq!(
+            Decoder::decode(data).unwrap(),
+            [
+                (b"x\xFFa".to_vec(), b"\xE9\x80".to_vec()),
+                (b"user-agent".to_vec(), b"\xC0".to_vec()),
+            ]
+        );
     }
 
     #[test]
@@ -634,7 +655,7 @@ mod tests {
 
         assert_eq!(
             Decoder::decode([0x00, 0x00, FIELD_LINE]).unwrap(),
-            [(":method".to_string(), "GET".to_string())]
+            [(b":method".to_vec(), b"GET".to_vec())]
         );
     }
 
@@ -706,7 +727,7 @@ mod tests {
             let value_dec =
                 Decoder::decode_string::<PREFIX_LEN, _>(&mut buffer.as_slice()).unwrap();
 
-            assert_eq!(value, value_dec);
+            assert_eq!(value.as_bytes(), value_dec);
         }
     }
 }

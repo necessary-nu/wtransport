@@ -3,6 +3,7 @@ use crate::frame::Frame;
 use crate::frame::FrameKind;
 use crate::qpack::Decoder;
 use crate::qpack::Encoder;
+use crate::qpack::FieldLine;
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -39,7 +40,8 @@ impl Headers {
     /// - a field name that is empty, or that is not a token (RFC 9110 §5.6.2) without
     ///   upper-case letters;
     /// - a pseudo-header field that is unknown, repeated, or after a regular field;
-    /// - a field value that contains NUL, CR or LF.
+    /// - a field value that contains NUL, CR or LF;
+    /// - a field name or value that is not UTF-8.
     ///
     /// # Panics
     ///
@@ -91,11 +93,14 @@ impl Headers {
     }
 
     /// `None` if the field lines are a malformed field section.
-    fn with_field_lines(field_lines: Vec<(String, String)>) -> Option<Self> {
+    fn with_field_lines(field_lines: Vec<FieldLine>) -> Option<Self> {
         let mut headers = HashMap::<String, String>::new();
         let mut regular_seen = false;
 
         for (name, value) in field_lines {
+            let name = String::from_utf8(name).ok()?;
+            let value = String::from_utf8(value).ok()?;
+
             if !is_valid_value(&value) {
                 return None;
             }
@@ -286,8 +291,8 @@ mod tests {
         let frame = headers.generate_frame();
         for (name, _) in Decoder::decode(frame.payload()).unwrap() {
             assert!(
-                !name.bytes().any(|byte| byte.is_ascii_uppercase()),
-                "{name}"
+                !name.iter().any(|byte| byte.is_ascii_uppercase()),
+                "{name:?}"
             );
         }
 
@@ -418,6 +423,31 @@ mod tests {
         ]));
 
         assert!(matches!(result, Err(ErrorCode::Message)));
+    }
+
+    /// A field section that decodes, but whose names or values are not UTF-8, is malformed
+    /// rather than undecodable: the request stream is refused, not the connection.
+    #[test]
+    fn not_utf8_is_malformed() {
+        for field_line in [
+            // Literal name `x-a`, value the Latin-1 byte for `é`.
+            &[0x23, b'x', b'-', b'a', 0x01, 0xE9][..],
+            // Literal name with a byte that never occurs in UTF-8, value `v`.
+            &[0x23, b'x', 0xFF, b'a', 0x01, b'v'],
+            // Static name `user-agent`, a value cut inside a two-byte sequence.
+            &[0x5F, 95 - 0x0F, 0x02, b'a', 0xC3],
+        ] {
+            let mut payload = Encoder::encode(CONNECT).into_vec();
+            payload.extend_from_slice(field_line);
+
+            assert!(
+                matches!(
+                    Headers::with_frame(&Frame::new_headers(Cow::Owned(payload))),
+                    Err(ErrorCode::Message)
+                ),
+                "{field_line:02x?}"
+            );
+        }
     }
 
     #[test]

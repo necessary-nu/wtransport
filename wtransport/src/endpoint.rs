@@ -46,7 +46,7 @@ pub mod endpoint_side {
     ///
     /// Use [`Endpoint::server`] to create and server-endpoint.
     pub struct Server {
-        pub(super) handshake_timeout: Mutex<Option<Duration>>,
+        pub(super) accepting: Mutex<Accepting>,
     }
 
     /// Type of endpoint opening a WebTransport connection.
@@ -132,17 +132,21 @@ impl<Side> Endpoint<Side> {
 impl Endpoint<endpoint_side::Server> {
     /// Constructs a *server* endpoint.
     pub fn server(server_config: ServerConfig) -> std::io::Result<Self> {
-        let endpoint_config = server_config.endpoint_config;
-        let quic_config = server_config.quic_config;
+        let accepting = Accepting::new(&server_config);
         let socket = server_config.bind_address_config.bind_socket()?;
         let runtime = Arc::new(TokioRuntime);
 
-        let endpoint = quinn::Endpoint::new(endpoint_config, Some(quic_config), socket, runtime)?;
+        let endpoint = quinn::Endpoint::new(
+            server_config.endpoint_config,
+            Some(accepting.quic_config.as_ref().clone()),
+            socket,
+            runtime,
+        )?;
 
         Ok(Self {
             endpoint,
             side: endpoint_side::Server {
-                handshake_timeout: Mutex::new(server_config.handshake_timeout),
+                accepting: Mutex::new(accepting),
             },
         })
     }
@@ -160,16 +164,16 @@ impl Endpoint<endpoint_side::Server> {
 
         debug!("New incoming QUIC connection");
 
-        Some(IncomingSession(quic_incoming, self.handshake_timeout()))
+        Some(IncomingSession(quic_incoming, self.accepting()))
     }
 
     /// Reloads the server configuration.
     ///
     /// Useful for e.g. refreshing TLS certificates without disrupting existing connections.
     ///
-    /// The [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) of
     /// `server_config` applies to the incoming sessions [`accept`](Self::accept) returns from
-    /// then on.
+    /// then on, its [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout)
+    /// included.
     ///
     /// # Arguments
     ///
@@ -178,29 +182,53 @@ impl Endpoint<endpoint_side::Server> {
     ///   If `true`, the server will bind to a new socket with the provided configuration.
     ///   If `false`, the bind address configuration will be ignored.
     pub fn reload_config(&self, server_config: ServerConfig, rebind: bool) -> std::io::Result<()> {
+        let accepting = Accepting::new(&server_config);
+
         if rebind {
             let socket = server_config.bind_address_config.bind_socket()?;
             self.endpoint.rebind(socket)?;
         }
 
-        let quic_config = server_config.quic_config;
-        self.endpoint.set_server_config(Some(quic_config));
+        self.endpoint
+            .set_server_config(Some(accepting.quic_config.as_ref().clone()));
 
         *self
             .side
-            .handshake_timeout
+            .accepting
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = server_config.handshake_timeout;
+            .unwrap_or_else(PoisonError::into_inner) = accepting;
 
         Ok(())
     }
 
-    fn handshake_timeout(&self) -> Option<Duration> {
-        *self
-            .side
-            .handshake_timeout
+    fn accepting(&self) -> Accepting {
+        self.side
+            .accepting
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// What a server endpoint accepts a connection with.
+#[derive(Clone)]
+struct Accepting {
+    /// The QUIC configuration of the connection until the application accepts its session.
+    quic_config: Arc<quinn::ServerConfig>,
+    handshake_timeout: Option<Duration>,
+    /// The receive window to raise the connection to once the application accepts its
+    /// session, if `quic_config` grants less.
+    session_receive_window: Option<VarInt>,
+}
+
+impl Accepting {
+    fn new(server_config: &ServerConfig) -> Self {
+        let (quic_config, session_receive_window) = server_config.pre_session_quic_config();
+        Self {
+            quic_config: Arc::new(quic_config),
+            handshake_timeout: server_config.handshake_timeout,
+            session_receive_window,
+        }
     }
 }
 
@@ -615,7 +643,7 @@ type DynFutureIncomingSession =
 /// [`ConnectionError::TimedOut`] if the client has not requested its session within the
 /// endpoint's [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout),
 /// counted from when the future is first polled.
-pub struct IncomingSession(pub(crate) quinn::Incoming, Option<Duration>);
+pub struct IncomingSession(pub(crate) quinn::Incoming, Accepting);
 
 impl IncomingSession {
     /// The peer's UDP address.
@@ -656,7 +684,15 @@ impl IntoFuture for IncomingSession {
     type Output = Result<SessionRequest, ConnectionError>;
 
     fn into_future(self) -> Self::IntoFuture {
-        IncomingSessionFuture::handshake(self.0, self.1)
+        let IncomingSession(quic_incoming, accepting) = self;
+        let quic_config = accepting.quic_config;
+        let connecting = async move { quic_incoming.accept_with(quic_config)?.await };
+
+        IncomingSessionFuture::handshake(
+            connecting,
+            accepting.handshake_timeout,
+            accepting.session_receive_window,
+        )
     }
 }
 
@@ -673,11 +709,12 @@ impl IncomingSessionFuture {
     ///
     /// With no endpoint configuration to take it from, it applies the default
     /// [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) of 10
-    /// seconds, to the future and to the returned [`SessionRequest`].
+    /// seconds, to the future and to the returned [`SessionRequest`]. The connection has the
+    /// receive window of the quinn configuration it was accepted with from the start.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_quic_incoming(quic_incoming: quinn::Incoming) -> Self {
-        Self::handshake(quic_incoming, Some(DEFAULT_HANDSHAKE_TIMEOUT))
+        Self::handshake(quic_incoming, Some(DEFAULT_HANDSHAKE_TIMEOUT), None)
     }
 
     /// Creates a future from [`quinn::Connecting`].
@@ -690,16 +727,24 @@ impl IncomingSessionFuture {
     ///
     /// With no endpoint configuration to take it from, it applies the default
     /// [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) of 10
-    /// seconds, to the future and to the returned [`SessionRequest`].
+    /// seconds, to the future and to the returned [`SessionRequest`]. The connection has the
+    /// receive window of the quinn configuration it was accepted with from the start.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_quic_connecting(quic_connecting: quinn::Connecting) -> Self {
-        Self::handshake(quic_connecting, Some(DEFAULT_HANDSHAKE_TIMEOUT))
+        Self::handshake(quic_connecting, Some(DEFAULT_HANDSHAKE_TIMEOUT), None)
     }
 
     /// Completes the QUIC handshake of `connecting`, then waits for the client's SETTINGS and
     /// session request, all within `handshake_timeout` of the future's first poll.
-    fn handshake<C>(connecting: C, handshake_timeout: Option<Duration>) -> Self
+    ///
+    /// Accepting the session raises the connection's receive window to
+    /// `session_receive_window`, if there is one.
+    fn handshake<C>(
+        connecting: C,
+        handshake_timeout: Option<Duration>,
+        session_receive_window: Option<VarInt>,
+    ) -> Self
     where
         C: IntoFuture<Output = Result<quinn::Connection, quinn::ConnectionError>>
             + Send
@@ -709,7 +754,12 @@ impl IncomingSessionFuture {
     {
         Self(Box::pin(async move {
             let mut progress = HandshakeProgress::default();
-            let accepting = Self::accept(connecting, handshake_timeout, &mut progress);
+            let accepting = Self::accept(
+                connecting,
+                handshake_timeout,
+                session_receive_window,
+                &mut progress,
+            );
 
             match within(handshake_timeout, accepting).await {
                 Ok(result) => result,
@@ -724,6 +774,7 @@ impl IncomingSessionFuture {
     async fn accept<C>(
         connecting: C,
         handshake_timeout: Option<Duration>,
+        session_receive_window: Option<VarInt>,
         progress: &mut HandshakeProgress,
     ) -> Result<SessionRequest, ConnectionError>
     where
@@ -748,12 +799,13 @@ impl IncomingSessionFuture {
             ConnectionError::with_driver_error(driver_error, &quic_connection)
         })?;
 
-        Ok(SessionRequest::new(
+        Ok(SessionRequest {
             quic_connection,
             driver,
             stream_session,
             handshake_timeout,
-        ))
+            session_receive_window,
+        })
     }
 }
 
@@ -774,23 +826,10 @@ pub struct SessionRequest {
     driver: Driver,
     stream_session: StreamSession,
     handshake_timeout: Option<Duration>,
+    session_receive_window: Option<VarInt>,
 }
 
 impl SessionRequest {
-    pub(crate) fn new(
-        quic_connection: quinn::Connection,
-        driver: Driver,
-        stream_session: StreamSession,
-        handshake_timeout: Option<Duration>,
-    ) -> Self {
-        Self {
-            quic_connection,
-            driver,
-            stream_session,
-            handshake_timeout,
-        }
-    }
-
     /// Returns the peer's UDP address.
     ///
     /// **Note**: as QUIC supports migration, remote address may change
@@ -845,6 +884,8 @@ impl SessionRequest {
     /// As in [`ConnectRequestBuilder::add_header`], a name has to be a token and a value must
     /// not contain NUL, CR or LF.
     ///
+    /// See [`accept`](Self::accept) for the receive window.
+    ///
     /// # Errors
     ///
     /// Returns [`ConnectionError::TimedOut`], and closes the connection, if the response is not
@@ -870,6 +911,11 @@ impl SessionRequest {
     }
 
     /// Accepts the client request and it establishes the WebTransport session.
+    ///
+    /// On a request from an [`Endpoint`], this raises the connection's receive window from
+    /// the part granted until now to the whole
+    /// [`receive_window`](crate::config::ServerConfigBuilder::receive_window), so the client
+    /// may send on its streams at full speed.
     ///
     /// # Errors
     ///
@@ -911,6 +957,10 @@ impl SessionRequest {
         headers: Vec<(String, String)>,
     ) -> Result<Connection, ConnectionError> {
         let quic_connection = self.quic_connection.clone();
+
+        if let Some(receive_window) = self.session_receive_window {
+            quic_connection.set_receive_window(varint_w2q(receive_window));
+        }
 
         match within(self.handshake_timeout, self.respond_ok(headers)).await {
             Ok(result) => result,
@@ -1091,7 +1141,7 @@ mod tests {
     /// The server's handshake for a QUIC connection that is already established, with no
     /// deadline.
     fn accept_established(quic_connection: quinn::Connection) -> IncomingSessionFuture {
-        IncomingSessionFuture::handshake(std::future::ready(Ok(quic_connection)), None)
+        IncomingSessionFuture::handshake(std::future::ready(Ok(quic_connection)), None, None)
     }
 
     /// A server endpoint with `handshake_timeout`, and the certificate chain its clients are to

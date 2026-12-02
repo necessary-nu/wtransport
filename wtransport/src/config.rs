@@ -154,6 +154,12 @@ const DEFAULT_STREAM_RECEIVE_WINDOW: u32 = 50_000;
 /// builders create lets a peer have open at once. quinn has the same defaults.
 const DEFAULT_MAX_CONCURRENT_STREAMS: u16 = 100;
 
+/// The most of its connection receive window a server endpoint grants a connection until the
+/// application accepts its session: room for the client's SETTINGS, its session request and
+/// some data sent ahead of the response, but little for a client that is never accepted to
+/// make the server hold.
+const PRE_SESSION_RECEIVE_WINDOW: u32 = 65_536;
+
 /// The fewest unidirectional streams HTTP/3 lets an endpoint allow its peer: the peer's control
 /// stream and its two QPACK streams (RFC 9114, section 6.2).
 const MIN_UNI_STREAMS: u16 = 3;
@@ -411,9 +417,41 @@ pub struct ServerConfig {
     pub(crate) endpoint_config: quinn::EndpointConfig,
     pub(crate) quic_config: quinn::ServerConfig,
     pub(crate) handshake_timeout: Option<Duration>,
+    pre_session: Option<PreSessionTransport>,
+}
+
+/// The transport configuration a server endpoint gives a connection until the application
+/// accepts its session, for a configuration whose own window is larger.
+///
+/// The connection receive window can only grow once granted, so the smaller one has to be the
+/// one the connection starts with.
+#[derive(Debug)]
+struct PreSessionTransport {
+    transport: Arc<quinn::TransportConfig>,
+    /// The transport configuration of the server configuration this was made for, which
+    /// stops applying once the caller replaces it.
+    session_transport: Arc<quinn::TransportConfig>,
+    /// The receive window of `session_transport`, which quinn does not give back.
+    receive_window: VarInt,
 }
 
 impl ServerConfig {
+    /// The QUIC configuration a server endpoint creates connections with, and the receive
+    /// window to raise a connection to once the application accepts its session, if it starts
+    /// with a smaller one.
+    pub(crate) fn pre_session_quic_config(&self) -> (quinn::ServerConfig, Option<VarInt>) {
+        match &self.pre_session {
+            Some(pre_session)
+                if Arc::ptr_eq(&self.quic_config.transport, &pre_session.session_transport) =>
+            {
+                let mut quic_config = self.quic_config.clone();
+                quic_config.transport_config(pre_session.transport.clone());
+                (quic_config, Some(pre_session.receive_window))
+            }
+            _ => (self.quic_config.clone(), None),
+        }
+    }
+
     /// Creates a builder to build up the server configuration.
     ///
     /// For more information, see the [`ServerConfigBuilder`] documentation.
@@ -456,6 +494,12 @@ impl ServerConfig {
     }
 
     /// Returns a reference to the inner QUIC configuration.
+    ///
+    /// Its transport configuration grants the whole
+    /// [`receive_window`](ServerConfigBuilder::receive_window) from the start: the smaller
+    /// window a connection gets until its session is accepted is given only by an
+    /// [`Endpoint`](crate::Endpoint) made from this configuration, so a quinn endpoint made
+    /// from this QUIC configuration does not have it.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn quic_config(&self) -> &quinn::ServerConfig {
@@ -463,6 +507,10 @@ impl ServerConfig {
     }
 
     /// Returns a mutable reference to the inner QUIC configuration.
+    ///
+    /// A transport configuration set through it is used as given, so connections get its
+    /// whole receive window from the start rather than a smaller one until their session is
+    /// accepted (see [`receive_window`](ServerConfigBuilder::receive_window)).
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn quic_config_mut(&mut self) -> &mut quinn::ServerConfig {
@@ -670,7 +718,8 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     /// limits times the stream receive window: data on streams the application is not reading
     /// could then stall the stream it is reading (see
     /// [`receive_window`](ServerConfigBuilder::receive_window)). Each connection also allocates
-    /// state in proportion to the stream limits when it is created.
+    /// state in proportion to the stream limits when it is created. Connections get the whole
+    /// receive window from the start, not only once their session is accepted.
     ///
     /// # Errors
     ///
@@ -743,7 +792,8 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     /// limits times the stream receive window: data on streams the application is not reading
     /// could then stall the stream it is reading (see
     /// [`receive_window`](ServerConfigBuilder::receive_window)). Each connection also allocates
-    /// state in proportion to the stream limits when it is created.
+    /// state in proportion to the stream limits when it is created. Connections get the whole
+    /// receive window from the start, not only once their session is accepted.
     ///
     /// # ALPN
     ///
@@ -781,7 +831,8 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     /// with [`QuicTransportConfig::receive_window`], though not below the
     /// stream limits times the stream receive window (see
     /// [`receive_window`](ServerConfigBuilder::receive_window)). Each connection also allocates
-    /// state in proportion to the stream limits when it is created.
+    /// state in proportion to the stream limits when it is created. Connections get the whole
+    /// receive window from the start, not only once their session is accepted.
     ///
     /// # Handshake timeout
     ///
@@ -796,6 +847,7 @@ impl ServerConfigBuilder<states::WantsIdentity> {
             endpoint_config: quinn::EndpointConfig::default(),
             quic_config,
             handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
+            pre_session: None,
         }
     }
 
@@ -831,7 +883,22 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
 
         let mut quic_config = quinn::ServerConfig::with_crypto(crypto);
 
-        quic_config.transport_config(Arc::new(self.0.transport.build()));
+        let (transport, pre_session) = match self.0.transport {
+            TransportBuilder::Default(options) => {
+                let receive_window = options.receive_window();
+                let transport = Arc::new(options.transport_config(receive_window));
+                let pre_session_window = VarInt::from_u32(PRE_SESSION_RECEIVE_WINDOW);
+                let pre_session =
+                    (pre_session_window < receive_window).then(|| PreSessionTransport {
+                        transport: Arc::new(options.transport_config(pre_session_window)),
+                        session_transport: transport.clone(),
+                        receive_window,
+                    });
+                (transport, pre_session)
+            }
+            TransportBuilder::Custom(transport) => (Arc::new(transport), None),
+        };
+        quic_config.transport_config(transport);
         quic_config.migration(self.0.migration);
 
         ServerConfig {
@@ -839,6 +906,7 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
             endpoint_config: self.0.endpoint_config,
             quic_config,
             handshake_timeout: self.0.handshake_timeout,
+            pre_session,
         }
     }
 
@@ -903,9 +971,19 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     ///
     /// This bounds the stream data each connection buffers: a client can make this endpoint
     /// hold up to this many bytes per connection before the application reads anything,
-    /// including data on streams the application has not accepted and on connections whose
-    /// session it has not accepted. It also limits a connection's throughput to about this
-    /// many bytes per round trip.
+    /// including data on streams the application has not accepted. It also limits a
+    /// connection's throughput to about this many bytes per round trip.
+    ///
+    /// Until the application accepts a connection's session, with
+    /// [`SessionRequest::accept`](crate::endpoint::SessionRequest::accept) or
+    /// [`accept_with_headers`](crate::endpoint::SessionRequest::accept_with_headers), an
+    /// [`Endpoint`](crate::Endpoint) grants the connection at most 65,536 bytes of this window,
+    /// and accepting the session raises it to the whole window. A client the application never
+    /// accepts can thus make this endpoint hold only that much per connection, while one that
+    /// sends stream data ahead of the response gets the rest about a round trip later. This
+    /// takes the transport configuration the builder makes: with one the caller supplied, set
+    /// through `ServerConfig::quic_config_mut` included, and on a quinn endpoint made from
+    /// `ServerConfig::quic_config`, connections get the whole window from the start.
     ///
     /// By default the window has room for a full
     /// [`stream_receive_window`](Self::stream_receive_window) on every stream the client may
@@ -1896,9 +1974,17 @@ impl Display for InvalidIdleTimeout {
 #[cfg(all(test, feature = "self-signed"))]
 mod tests {
     use super::*;
-    use crate::test_utils::quic_connection_pair;
+    use crate::endpoint::endpoint_side;
+    use crate::endpoint::SessionRequest;
+    use crate::error::ConnectionError;
+    use crate::test_utils::open_client_control_stream;
+    use crate::test_utils::plain_quic_client;
+    use crate::test_utils::send_session_request;
     use crate::tls::Sha256Digest;
+    use crate::Endpoint;
+    use std::future::IntoFuture;
     use std::task::Poll;
+    use tokio::task::JoinHandle;
     use tokio::task::JoinSet;
     use wtransport_proto::frame::Frame;
     use wtransport_proto::ids::SessionId;
@@ -2160,18 +2246,173 @@ mod tests {
         assert_eq!(largest.receive_window(), VarInt::MAX);
     }
 
+    /// A plain QUIC client connected to a server endpoint with the default configuration, and
+    /// the server's handshake of the connection, awaited in a task of its own.
+    struct DefaultServerHandshake {
+        _server: Endpoint<endpoint_side::Server>,
+        _client: quinn::Endpoint,
+        connection: quinn::Connection,
+        server_side: JoinHandle<Result<SessionRequest, ConnectionError>>,
+        /// The client's control and request streams, kept open: the server takes the end of
+        /// either for the end of the session.
+        session_streams: Option<(quinn::SendStream, (quinn::SendStream, quinn::RecvStream))>,
+    }
+
+    impl DefaultServerHandshake {
+        /// Connects a client whose writes block only on the flow control credit the server
+        /// grants.
+        async fn start() -> Self {
+            let identity = Identity::self_signed(["localhost"]).unwrap();
+            let client = plain_quic_client(identity.certificate_chain(), unbounded_sender());
+            let server = Endpoint::server(
+                ServerConfig::builder()
+                    .with_bind_address(localhost())
+                    .with_identity(identity)
+                    .unwrap()
+                    .build(),
+            )
+            .unwrap();
+
+            let connecting = client
+                .connect(server.local_addr().unwrap(), "localhost")
+                .unwrap();
+            let server_side = tokio::spawn(server.accept().await.unwrap().into_future());
+            let connection = connecting.await.unwrap();
+
+            Self {
+                _server: server,
+                _client: client,
+                connection,
+                server_side,
+                session_streams: None,
+            }
+        }
+
+        /// Requests session 0 and waits for the server's handshake to yield the request.
+        async fn session_request(&mut self) -> SessionRequest {
+            let control = open_client_control_stream(&self.connection).await;
+            let request = send_session_request(&self.connection, "https://localhost/").await;
+            self.session_streams = Some((control, request));
+            tokio::time::timeout(Duration::from_secs(2), &mut self.server_side)
+                .await
+                .expect("the server's handshake ends")
+                .unwrap()
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn only_the_builders_own_transport_starts_with_the_pre_session_window() {
+        let session_window = |config: &ServerConfig| config.pre_session_quic_config().1;
+
+        let (builder, _) = self_signed_server();
+        let mut config = builder.build();
+        assert_eq!(session_window(&config), Some(VarInt::from_u32(10_000_000)));
+        config
+            .quic_config
+            .transport_config(Arc::new(quinn::TransportConfig::default()));
+        assert_eq!(session_window(&config), None);
+
+        let (builder, _) = self_signed_server();
+        let config = builder
+            .receive_window(VarInt::from_u32(PRE_SESSION_RECEIVE_WINDOW))
+            .build();
+        assert_eq!(session_window(&config), None);
+
+        #[cfg(feature = "quinn")]
+        {
+            let config = ServerConfig::builder()
+                .with_bind_address(localhost())
+                .with_custom_transport(
+                    Identity::self_signed(["localhost"]).unwrap(),
+                    QuicTransportConfig::default(),
+                )
+                .unwrap()
+                .build();
+            assert_eq!(session_window(&config), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn server_grants_little_to_a_connection_whose_session_is_not_accepted() {
+        let handshake = DefaultServerHandshake::start().await;
+
+        // Eight streams take 400 KB if the stream windows alone bound them.
+        let accepted: u64 = fill_streams(&handshake.connection, 4).await.iter().sum();
+
+        assert!(
+            accepted <= u64::from(PRE_SESSION_RECEIVE_WINDOW),
+            "{accepted}"
+        );
+    }
+
     #[tokio::test]
     async fn default_server_transport_gives_every_stream_its_window_within_the_bound() {
-        let (_server_connection, client_connection) =
-            quic_connection_pair(unbounded_sender()).await;
+        let mut handshake = DefaultServerHandshake::start().await;
+        let _session = handshake.session_request().await.accept().await.unwrap();
 
-        let accepted = fill_streams(&client_connection, STREAMS).await;
+        // The control stream and the session's request stream take one of each.
+        let accepted = fill_streams(&handshake.connection, STREAMS - 1).await;
 
         assert!(
             accepted.iter().all(|&bytes| bytes == STREAM_RECEIVE_WINDOW),
             "{accepted:?}"
         );
         assert!(accepted.iter().sum::<u64>() <= RECEIVE_WINDOW);
+    }
+
+    #[tokio::test]
+    async fn client_writing_ahead_of_the_session_response_is_only_delayed() {
+        const WRITERS: usize = 3;
+        const STREAM_LENGTH: usize = PRE_SESSION_RECEIVE_WINDOW as usize;
+        let mut handshake = DefaultServerHandshake::start().await;
+        let request = handshake.session_request().await;
+
+        let session_id =
+            SessionId::try_from_session_stream(StreamId::new(VarInt::from_u32(0))).unwrap();
+        let mut writers = JoinSet::new();
+        for index in 0..WRITERS {
+            let mut data = Vec::new();
+            StreamHeader::new_webtransport(session_id)
+                .write(&mut data)
+                .unwrap();
+            data.extend(stream_payload(index, STREAM_LENGTH));
+            let mut stream = handshake.connection.open_uni().await.unwrap();
+            let mut written = 0;
+            while let Poll::Ready(result) = poll_once(stream.write(&data[written..])).await {
+                written += result.unwrap();
+            }
+            writers.spawn(async move {
+                stream.write_all(&data[written..]).await.unwrap();
+                stream.finish().unwrap();
+                stream.stopped().await.unwrap();
+            });
+        }
+
+        let received = tokio::time::timeout(Duration::from_secs(2), async {
+            let session = request.accept().await.unwrap();
+            let mut received = Vec::new();
+            for _ in 0..WRITERS {
+                received.push(read_to_end(&mut session.accept_uni().await.unwrap()).await);
+            }
+            while let Some(writer) = writers.join_next().await {
+                writer.unwrap();
+            }
+            received
+        })
+        .await
+        .expect("every stream is read");
+
+        let mut expected: Vec<Vec<u8>> = (0..WRITERS)
+            .map(|index| stream_payload(index, STREAM_LENGTH))
+            .collect();
+        for data in &received {
+            let index = expected
+                .iter()
+                .position(|payload| payload == data)
+                .expect("a stream arrives whole and once");
+            expected.swap_remove(index);
+        }
     }
 
     #[tokio::test]

@@ -722,12 +722,22 @@ impl ConnectRequestBuilder {
     ///
     /// # Errors
     ///
-    /// Returns the error, and drops the builder, if [`Headers::insert`] refuses the header: if
-    /// the name starts with `:` ([`InvalidHeader::PseudoHeader`]; pseudo-header fields are set
-    /// from the URL) or is not a token (RFC 9110 §5.6.2), if the value contains NUL, CR or LF,
-    /// or if the additional headers would be larger than
-    /// [`MAX_FIELD_SECTION_SIZE`] bytes as
-    /// RFC 9114 §4.2.2 counts them.
+    /// Returns the error, and drops the builder, if the header is refused:
+    /// - [`InvalidHeader::PseudoHeader`] if the name starts with `:`: pseudo-header fields are
+    ///   set from the URL;
+    /// - [`InvalidHeader::Name`] if the name is not a token (RFC 9110 §5.6.2);
+    /// - [`InvalidHeader::Value`] if the value contains a control character other than
+    ///   horizontal tab;
+    /// - [`InvalidHeader::ConnectionSpecific`] if the field is one that HTTP/3 forbids (RFC 9114
+    ///   §4.2): `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding` or
+    ///   `upgrade`, or `te` with a value other than `trailers`;
+    /// - [`InvalidHeader::HostMismatch`] if the name is `host` and the value differs, other
+    ///   than in ASCII case, from the URL's host and port as the request's `:authority` carries
+    ///   them, without the port when it is 443: a server refuses such a request (RFC 9114
+    ///   §4.3.1). A URL that does not parse is not compared with, as
+    ///   [`Endpoint::connect`] refuses it;
+    /// - [`InvalidHeader::SectionTooLarge`] if the additional headers would be larger than
+    ///   [`MAX_FIELD_SECTION_SIZE`] bytes as RFC 9114 §4.2.2 counts them.
     ///
     /// # Examples
     ///
@@ -746,6 +756,15 @@ impl ConnectRequestBuilder {
         K: ToString,
         V: ToString,
     {
+        let key = key.to_string();
+        let value = value.to_string();
+
+        if key.eq_ignore_ascii_case("host") {
+            if let Ok(mut request) = SessionRequestProto::new(&self.url) {
+                request.insert(&key, &value)?;
+            }
+        }
+
         self.additional_headers.insert(key, value)?;
         Ok(self)
     }
@@ -1358,8 +1377,9 @@ fn session_request(
         .map_err(|error| ConnectingError::InvalidUrl(error.to_string()))?;
 
     // The request holds only pseudo-header fields and `additional_headers` none, so no field
-    // replaces another and the sizes add up. Each field was checked as it was added, so once
-    // the size is, inserting cannot fail.
+    // replaces another and the sizes add up. Each field was checked as it was added, a `host`
+    // field against the authority of this same URL, so once the size is, inserting cannot
+    // fail.
     let size = request
         .headers()
         .field_section_size()
@@ -2284,6 +2304,10 @@ mod tests {
             ("", "paid", InvalidHeader::Name),
             ("x-note", "paid\r\nx-approved: yes", InvalidHeader::Value),
             ("x-note", "paid\0", InvalidHeader::Value),
+            ("x-note", "paid\u{1b}[2J", InvalidHeader::Value),
+            ("Connection", "close", InvalidHeader::ConnectionSpecific),
+            ("te", "gzip", InvalidHeader::ConnectionSpecific),
+            ("host", "evil.example", InvalidHeader::HostMismatch),
             (
                 "x-a",
                 &format!("{largest}a"),
@@ -2302,6 +2326,42 @@ mod tests {
             full.add_header("x-b", "").err(),
             Some(InvalidHeader::SectionTooLarge)
         );
+    }
+
+    #[test]
+    fn add_header_takes_a_host_only_as_the_url_authority() {
+        for (url, host) in [
+            ("https://example.com:4433/", "example.com"),
+            ("https://example.com/", "example.com:443"),
+            ("https://example.com/", "other.example"),
+            ("https://example.com/", ""),
+            ("https://127.0.0.1:4433/", "127.0.0.1"),
+        ] {
+            assert_eq!(
+                ConnectOptions::builder(url).add_header("Host", host).err(),
+                Some(InvalidHeader::HostMismatch),
+                "{url} {host:?}"
+            );
+        }
+
+        for (url, host) in [
+            ("https://example.com:4433/", "EXAMPLE.com:4433"),
+            ("https://example.com:443/", "example.com"),
+            ("https://[::1]:4433/", "[::1]:4433"),
+        ] {
+            let options = ConnectOptions::builder(url)
+                .add_header("Host", host)
+                .unwrap()
+                .build();
+            let request =
+                session_request(&Url::parse(url).unwrap(), options.additional_headers()).unwrap();
+            assert_eq!(request.headers().get("host"), Some(host), "{url}");
+        }
+
+        // A URL that does not parse has no authority to compare with: `connect` refuses it.
+        assert!(ConnectOptions::builder("not a url")
+            .add_header("host", "example.com")
+            .is_ok());
     }
 
     /// A client whose server name never resolves, so that a request refused only once the name

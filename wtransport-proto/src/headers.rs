@@ -76,7 +76,8 @@ pub enum InvalidHeader {
     /// The field is `host`, and its value differs from the request's `:authority` other than
     /// in ASCII case (RFC 9114 §4.3.1).
     ///
-    /// Only [`SessionRequest::insert`](crate::session::SessionRequest::insert) returns it.
+    /// Of this crate's methods, only
+    /// [`SessionRequest::insert`](crate::session::SessionRequest::insert) returns it.
     #[error("'host' field differs from ':authority'")]
     HostMismatch,
 

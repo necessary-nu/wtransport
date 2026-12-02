@@ -67,8 +67,8 @@ impl QuicSendStream {
     }
 
     #[inline(always)]
-    pub fn set_priority(&self, priority: i32) {
-        let _ = self.0.set_priority(priority);
+    pub fn set_priority(&self, priority: i32) -> Result<(), ClosedStream> {
+        self.0.set_priority(priority).map_err(|_| ClosedStream)
     }
 
     #[inline(always)]

@@ -120,9 +120,12 @@ impl SendStream {
     /// the priority of a stream with pending data may only take effect after that data has been
     /// transmitted. Using many different priority levels per connection may have a negative
     /// impact on performance.
+    ///
+    /// Returns [`ClosedStream`], and changes nothing, once the QUIC layer has released the
+    /// stream, which happens when [`priority`](Self::priority) says.
     #[inline(always)]
-    pub fn set_priority(&self, priority: i32) {
-        self.stream.set_priority(priority);
+    pub fn set_priority(&self, priority: i32) -> Result<(), ClosedStream> {
+        self.stream.set_priority(priority)
     }
 
     /// Gets the priority of the send stream.
@@ -895,12 +898,13 @@ mod tests {
         let (server, client) = session_pair(None, None).await;
 
         let mut stream = open_uni(&client).await;
-        stream.set_priority(7);
+        stream.set_priority(7).unwrap();
         assert_eq!(stream.priority().unwrap(), 7);
 
         stream.write_all(MESSAGE).await.unwrap();
         within(stream.finish()).await.unwrap();
         assert!(stream.priority().is_err());
+        assert!(stream.set_priority(1).is_err());
 
         let mut stream = within(server.accept_uni()).await.unwrap();
         assert_eq!(read_to_end(&mut stream).await, (MESSAGE.to_vec(), Ok(())));

@@ -695,6 +695,14 @@ pub mod session {
             let _ = self.stream.0.reset(error_code);
         }
 
+        /// Waits until the peer stops the sending half, and returns the code it stopped it
+        /// with; or `None` once that half is closed, or the connection lost, without a stop.
+        /// The future borrows nothing, so the receiving half can be read while it waits.
+        pub fn stopped(&self) -> impl Future<Output = Option<VarInt>> + Send + 'static {
+            let stopped = self.stream.0.stream.stopped();
+            async move { stopped.await.ok().flatten().map(varint_q2w) }
+        }
+
         /// The code the peer refused the stream with, if it has, without waiting: the one it
         /// reset the receiving half with, as a failed read found, or else the one it stopped
         /// the sending half with.

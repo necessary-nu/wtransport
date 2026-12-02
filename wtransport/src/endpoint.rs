@@ -560,13 +560,26 @@ impl Endpoint<endpoint_side::Client> {
             .await
         {
             Ok(()) => {}
+            Err(ProtoWriteError::Stopped)
+                if stream_session.refusal_code() == Some(ErrorCode::NoError.to_code()) => {}
             Err(ProtoWriteError::Stopped) => return Err(refused(&stream_session)),
             Err(ProtoWriteError::NotConnected) => {
                 return Err(connection_error(DriverError::NotConnected));
             }
         }
 
-        let response = read_final_response(&mut stream_session, self.side.receive_options).await;
+        // The request is written once quinn has buffered it, so a stop that comes later is
+        // seen only while the response is awaited.
+        let stopped = refusing_stop(stream_session.stopped());
+        let response = tokio::select! {
+            biased;
+            code = stopped => {
+                return Err(ConnectingError::SessionRejected(SessionRejection::Refused(code)));
+            }
+            response = read_final_response(&mut stream_session, self.side.receive_options) => {
+                response
+            }
+        };
         let session_response = match response {
             Ok(session_response) => session_response,
             Err(ProtoReadError::H3(error_code)) => return Err(protocol_error(error_code)),
@@ -1547,6 +1560,17 @@ fn refused(stream_session: &StreamSession) -> ConnectingError {
         Some(code) => SessionRejection::Refused(code),
         None => SessionRejection::Unanswered,
     })
+}
+
+/// The code of a stop, as `stopped` gives it, that refuses a request; never ends otherwise.
+///
+/// A server may stop the request with `H3_NO_ERROR` and still answer it (RFC 9114 §4.1.1),
+/// and a request stream that is closed or a connection that is lost is not a refusal.
+async fn refusing_stop(stopped: impl Future<Output = Option<VarInt>>) -> VarInt {
+    match stopped.await {
+        Some(code) if code != ErrorCode::NoError.to_code() => code,
+        _ => std::future::pending().await,
+    }
 }
 
 /// Runs `future` to completion, or until `timeout` has passed since the first poll.
@@ -2667,7 +2691,7 @@ mod tests {
                                 let received = read_headers_frame_len(&mut request).await;
                                 let ok = headers_frame(&[(":status", "200")]);
                                 response.write_all(&ok).await.unwrap();
-                                Some((received, response))
+                                Some((received, (response, request)))
                             }
                             Err(_) => None,
                         };
@@ -2810,10 +2834,11 @@ mod tests {
         let (connected, (connection, _control, _response)) =
             tokio::time::timeout(Duration::from_secs(2), async {
                 tokio::join!(client.connect(url), async {
-                    let (connection, control, mut response) = accept_request_stream(&server).await;
+                    let (connection, control, mut response, request) =
+                        accept_request_stream(&server).await;
                     let answer = frame_of_len(HEADERS, MAX_FIELD_SECTION_SIZE + 1);
                     let _ = response.write_all(&answer).await;
-                    (connection, control, response)
+                    (connection, control, (response, request))
                 })
             })
             .await
@@ -2925,14 +2950,21 @@ mod tests {
 
     /// A plain QUIC server's side of a session request: it sends SETTINGS that let the client
     /// open a session, then takes the request stream. Returns the connection, the control
-    /// stream, which has to be kept open, and the stream to respond on.
+    /// stream, the stream to respond on and the request stream. The control and request
+    /// streams have to be kept open: the end of a control stream is a connection error, and
+    /// dropping the request stream stops it with code 0, which refuses the request.
     async fn accept_request_stream(
         server: &quinn::Endpoint,
-    ) -> (quinn::Connection, quinn::SendStream, quinn::SendStream) {
+    ) -> (
+        quinn::Connection,
+        quinn::SendStream,
+        quinn::SendStream,
+        quinn::RecvStream,
+    ) {
         let connection = server.accept().await.unwrap().await.unwrap();
         let control = open_control_stream(&connection, webtransport_settings().build()).await;
-        let (response, _request) = connection.accept_bi().await.unwrap();
-        (connection, control, response)
+        let (response, request) = connection.accept_bi().await.unwrap();
+        (connection, control, response, request)
     }
 
     /// A request as releases of this crate from before it checked headers sent it: the names
@@ -3004,7 +3036,7 @@ mod tests {
             let (connected, (connection, _control, _response)) =
                 tokio::time::timeout(Duration::from_secs(2), async {
                     tokio::join!(client.connect(url.as_str()), async {
-                        let (connection, control, mut response) =
+                        let (connection, control, mut response, request) =
                             accept_request_stream(&server).await;
                         let answer = headers_frame(&[
                             (":status", "200"),
@@ -3012,7 +3044,7 @@ mod tests {
                             ("Content-Type", "text/plain"),
                         ]);
                         response.write_all(&answer).await.unwrap();
-                        (connection, control, response)
+                        (connection, control, (response, request))
                     })
                 })
                 .await
@@ -3045,7 +3077,8 @@ mod tests {
 
         let (connected, _server_side) = tokio::time::timeout(Duration::from_secs(2), async {
             tokio::join!(client.connect(url), async {
-                let (connection, control, mut response) = accept_request_stream(&server).await;
+                let (connection, control, mut response, request) =
+                    accept_request_stream(&server).await;
                 let responses = [
                     headers_frame(&[(":status", "100")]),
                     headers_frame(&[(":status", "103"), ("link", "</style.css>")]),
@@ -3053,7 +3086,7 @@ mod tests {
                 ]
                 .concat();
                 response.write_all(&responses).await.unwrap();
-                (connection, control, response)
+                (connection, control, (response, request))
             })
         })
         .await
@@ -3075,10 +3108,11 @@ mod tests {
         let (connected, (connection, _control, _response)) =
             tokio::time::timeout(Duration::from_secs(2), async {
                 tokio::join!(client.connect(url), async {
-                    let (connection, control, mut response) = accept_request_stream(&server).await;
+                    let (connection, control, mut response, request) =
+                        accept_request_stream(&server).await;
                     let switching = headers_frame(&[(":status", "101")]);
                     response.write_all(&switching).await.unwrap();
-                    (connection, control, response)
+                    (connection, control, (response, request))
                 })
             })
             .await
@@ -3112,7 +3146,8 @@ mod tests {
         let started = Instant::now();
         let (connected, sent) = tokio::time::timeout(Duration::from_secs(3), async {
             tokio::join!(client.connect(url), async {
-                let (_connection, _control, mut response) = accept_request_stream(&server).await;
+                let (_connection, _control, mut response, _request) =
+                    accept_request_stream(&server).await;
                 let mut sent = 0;
                 while response.write_all(&interim).await.is_ok() {
                     sent += 64;
@@ -3165,9 +3200,10 @@ mod tests {
 
         let (connected, _server_side) = tokio::time::timeout(Duration::from_secs(2), async {
             tokio::join!(client.connect(url), async {
-                let (connection, mut control, response) = accept_request_stream(&server).await;
+                let (connection, mut control, response, request) =
+                    accept_request_stream(&server).await;
                 control.finish().unwrap();
-                (connection, response)
+                (connection, (response, request))
             })
         })
         .await
@@ -3233,6 +3269,98 @@ mod tests {
         }
     }
 
+    /// A client that trusts the server whose certificate chain is `certificate_chain`, with
+    /// `handshake_timeout`.
+    fn client_with_handshake_timeout(
+        certificate_chain: &CertificateChain,
+        handshake_timeout: Option<Duration>,
+    ) -> Endpoint<endpoint_side::Client> {
+        Endpoint::client(
+            ClientConfig::builder()
+                .with_bind_address(loopback())
+                .with_server_certificate_hashes([certificate_chain.as_slice()[0].hash()])
+                .handshake_timeout(handshake_timeout)
+                .build(),
+        )
+        .unwrap()
+    }
+
+    /// Has the plain QUIC `server` read the whole of a client's request, stop the request stream
+    /// with `stop`, then send `answer`, if any, on a response stream it keeps open. Returns
+    /// what `connect` gave.
+    async fn connect_to_a_server_that_stops_the_request(
+        server: &quinn::Endpoint,
+        client: &Endpoint<endpoint_side::Client>,
+        stop: VarInt,
+        answer: Option<&[(&str, &str)]>,
+    ) -> Result<Connection, ConnectingError> {
+        let url = format!("https://{}/", server.local_addr().unwrap());
+
+        let (connected, _server_side) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(client.connect(url), async {
+                let connection = server.accept().await.unwrap().await.unwrap();
+                let control =
+                    open_control_stream(&connection, webtransport_settings().build()).await;
+                let (mut response, mut request) = connection.accept_bi().await.unwrap();
+                // The request arrived whole, so the client has written all of it.
+                read_headers_frame_len(&mut request).await;
+                request.stop(varint_w2q(stop)).unwrap();
+                if let Some(answer) = answer {
+                    response.write_all(&headers_frame(answer)).await.unwrap();
+                }
+                (connection, control, response)
+            })
+        })
+        .await
+        .expect("connect ends");
+
+        connected
+    }
+
+    #[tokio::test]
+    async fn request_stopped_without_a_reset_is_refused_at_once() {
+        let rejected = ErrorCode::RequestRejected.to_code();
+        // No handshake deadline: if the stop went unseen, connect would not end.
+        let (server, certificate_chain) = plain_quic_server();
+        let client = client_with_handshake_timeout(&certificate_chain, None);
+
+        let connected =
+            connect_to_a_server_that_stops_the_request(&server, &client, rejected, None).await;
+
+        assert!(
+            matches!(
+                &connected,
+                Err(ConnectingError::SessionRejected(SessionRejection::Refused(code)))
+                    if *code == rejected
+            ),
+            "{connected:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn request_stopped_with_no_error_is_still_waited_for() {
+        let no_error = ErrorCode::NoError.to_code();
+        let (server, certificate_chain) = plain_quic_server();
+        let client = client_with_handshake_timeout(&certificate_chain, Some(DEADLINE));
+        let ok: &[(&str, &str)] = &[(":status", "200")];
+
+        let answered =
+            connect_to_a_server_that_stops_the_request(&server, &client, no_error, Some(ok)).await;
+        assert!(answered.is_ok(), "{answered:?}");
+
+        let started = Instant::now();
+        let unanswered =
+            connect_to_a_server_that_stops_the_request(&server, &client, no_error, None).await;
+        assert!(
+            matches!(
+                unanswered,
+                Err(ConnectingError::ConnectionError(ConnectionError::TimedOut))
+            ),
+            "{unanswered:?}"
+        );
+        assert!(started.elapsed() >= DEADLINE);
+    }
+
     // On several threads, so that a call waiting for the close can run while the driver
     // closes the connection.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3241,13 +3369,14 @@ mod tests {
         let client = pinning_client(&certificate_chain);
         let url = format!("https://{}/", server.local_addr().unwrap());
 
-        let (connected, (_connection, _control, mut response)) =
+        let (connected, (_connection, _control, (mut response, _request))) =
             tokio::time::timeout(Duration::from_secs(2), async {
                 tokio::join!(client.connect(url), async {
-                    let (connection, control, mut response) = accept_request_stream(&server).await;
+                    let (connection, control, mut response, request) =
+                        accept_request_stream(&server).await;
                     let ok = headers_frame(&[(":status", "200")]);
                     response.write_all(&ok).await.unwrap();
-                    (connection, control, response)
+                    (connection, control, (response, request))
                 })
             })
             .await

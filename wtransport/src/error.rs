@@ -200,7 +200,9 @@ pub enum SessionRejection {
     Status(StatusCode),
 
     /// The server refused the request stream without answering: it reset its response, or
-    /// stopped the request, with this HTTP/3 error code.
+    /// stopped the request, with this HTTP/3 error code. A stop with `H3_NO_ERROR` is not a
+    /// refusal, as a server may stop reading the request and still answer it (RFC 9114
+    /// §4.1.1): the client then goes on waiting for the response.
     ///
     /// A server built on this crate refuses a request it does not process, such as a second
     /// session request on a connection, with `H3_REQUEST_REJECTED` (`0x10b`), and a malformed

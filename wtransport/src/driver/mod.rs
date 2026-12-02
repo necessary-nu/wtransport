@@ -6,6 +6,7 @@ use crate::driver::streams::uniremote::StreamUniRemoteWT;
 use crate::driver::streams::Stream;
 use crate::driver::utils::bichannel;
 use crate::driver::utils::shared_result;
+use crate::driver::utils::DatagramQueue;
 use crate::driver::utils::SendError;
 use crate::driver::utils::SharedResultGet;
 use crate::driver::utils::SharedResultSet;
@@ -14,6 +15,7 @@ use crate::error::SendDatagramError;
 use crate::stream::OpeningBiStream;
 use crate::stream::OpeningUniStream;
 use crate::SessionId;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 use tracing::debug;
@@ -34,6 +36,13 @@ pub enum DriverError {
     NotConnected,
 }
 
+/// The most bytes of received datagrams, [`DATAGRAM_ENTRY_OVERHEAD`] included for each, that
+/// wait for the application: the size of quinn's default datagram receive buffer. Beyond it
+/// the oldest are dropped.
+///
+/// [`DATAGRAM_ENTRY_OVERHEAD`]: utils::DATAGRAM_ENTRY_OVERHEAD
+pub const DATAGRAM_QUEUE_CAPACITY: usize = 1_250_000;
+
 #[derive(Debug)]
 pub struct Driver {
     quic_connection: quinn::Connection,
@@ -41,7 +50,7 @@ pub struct Driver {
     ready_sessions: BiChannelEndpoint<StreamSession>,
     ready_uni_wt_streams: Mutex<mpsc::Receiver<StreamUniRemoteWT>>,
     ready_bi_wt_streams: Mutex<mpsc::Receiver<StreamBiRemoteWT>>,
-    ready_datagrams: Mutex<mpsc::Receiver<Datagram>>,
+    datagrams: Arc<DatagramQueue>,
     driver_result: SharedResultGet<DriverError>,
 }
 
@@ -51,7 +60,7 @@ impl Driver {
         let ready_sessions = bichannel(1);
         let ready_uni_wt_streams = mpsc::channel(4);
         let ready_bi_wt_streams = mpsc::channel(1);
-        let ready_datagrams = mpsc::channel(1);
+        let datagrams = Arc::new(DatagramQueue::new(DATAGRAM_QUEUE_CAPACITY));
         let driver_result = shared_result();
 
         tokio::spawn(
@@ -61,7 +70,7 @@ impl Driver {
                 ready_sessions.0,
                 ready_uni_wt_streams.0,
                 ready_bi_wt_streams.0,
-                ready_datagrams.0,
+                datagrams.clone(),
                 driver_result.0,
             )
             .run()
@@ -74,7 +83,7 @@ impl Driver {
             ready_sessions: ready_sessions.1,
             ready_uni_wt_streams: Mutex::new(ready_uni_wt_streams.1),
             ready_bi_wt_streams: Mutex::new(ready_bi_wt_streams.1),
-            ready_datagrams: Mutex::new(ready_datagrams.1),
+            datagrams,
             driver_result: driver_result.1,
         }
     }
@@ -104,6 +113,10 @@ impl Driver {
             .ok_or(DriverError::NotConnected)?
             .upgrade()
             .into_session(session_request);
+
+        // Before the response is read: a server may send datagrams right after its response,
+        // and they can arrive before the response does.
+        self.datagrams.set_session(stream.session_id());
 
         Ok(stream)
     }
@@ -167,22 +180,10 @@ impl Driver {
         }
     }
 
-    pub async fn receive_datagram(&self, session_id: SessionId) -> Result<Datagram, DriverError> {
-        let mut lock = self.ready_datagrams.lock().await;
-
-        loop {
-            let Some(datagram) = lock.recv().await else {
-                return Err(self.result().await);
-            };
-
-            if datagram.session_id() == session_id {
-                return Ok(datagram);
-            }
-
-            debug!(
-                "Incoming datagram discarded (session_id: {})",
-                datagram.session_id()
-            );
+    pub async fn receive_datagram(&self) -> Result<Datagram, DriverError> {
+        match self.datagrams.pop().await {
+            Some(datagram) => Ok(datagram),
+            None => Err(self.result().await),
         }
     }
 
@@ -207,9 +208,10 @@ impl Driver {
         session_id: SessionId,
         payload: &[u8],
     ) -> Result<(), SendDatagramError> {
-        let quic_datagram = Datagram::write(session_id, payload).into_quic_bytes();
-
-        match self.quic_connection.send_datagram(quic_datagram) {
+        match self
+            .quic_connection
+            .send_datagram(Datagram::encode(session_id, payload))
+        {
             Ok(()) => Ok(()),
             Err(quinn::SendDatagramError::UnsupportedByPeer) => {
                 Err(SendDatagramError::UnsupportedByPeer)
@@ -240,7 +242,12 @@ mod worker {
     use crate::driver::streams::ProtoReadError;
     use crate::driver::streams::ProtoWriteError;
     use crate::driver::utils::TrySendError;
+    use bytes::Bytes;
     use std::future::Future;
+    use std::pin::pin;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::task::Waker;
     use streams::connect::ConnectStream;
     use tokio::task::JoinSet;
     use utils::varint_w2q;
@@ -252,13 +259,17 @@ mod worker {
 
     pub(super) const H3_INTERNAL_ERROR: quinn::VarInt = quinn::VarInt::from_u32(0x0102);
 
+    /// The most datagrams read at once. Bounded, so that the worker's other work goes on while
+    /// quinn, on another thread, keeps adding to them.
+    const DATAGRAM_DRAIN_LIMIT: usize = 1024;
+
     pub struct Worker {
         quic_connection: quinn::Connection,
         ready_settings: mpsc::Sender<Settings>,
         ready_sessions: BiChannelEndpoint<StreamSession>,
         ready_uni_wt_streams: mpsc::Sender<StreamUniRemoteWT>,
         ready_bi_wt_streams: mpsc::Sender<StreamBiRemoteWT>,
-        ready_datagrams: mpsc::Sender<Datagram>,
+        datagrams: Arc<DatagramQueue>,
         driver_result: SharedResultSet<DriverError>,
         local_settings_stream: LocalSettingsStream,
         remote_settings_stream: RemoteSettingsStream,
@@ -282,7 +293,7 @@ mod worker {
             ready_sessions: BiChannelEndpoint<StreamSession>,
             ready_uni_wt_streams: mpsc::Sender<StreamUniRemoteWT>,
             ready_bi_wt_streams: mpsc::Sender<StreamBiRemoteWT>,
-            ready_datagrams: mpsc::Sender<Datagram>,
+            datagrams: Arc<DatagramQueue>,
             driver_result: SharedResultSet<DriverError>,
         ) -> Self {
             Self {
@@ -291,7 +302,7 @@ mod worker {
                 ready_sessions,
                 ready_uni_wt_streams,
                 ready_bi_wt_streams,
-                ready_datagrams,
+                datagrams,
                 driver_result,
                 local_settings_stream: LocalSettingsStream::empty(),
                 remote_settings_stream: RemoteSettingsStream::empty(),
@@ -339,9 +350,29 @@ mod worker {
 
             let driver_result = self.driver_result.clone();
 
-            tokio::select! {
-                result = self.open_and_send_settings() => result?,
-                () = driver_result.closed() => return Err(DriverError::NotConnected),
+            // Datagrams are read meanwhile too, so that a peer withholding the credit for the
+            // control stream does not leave them to pile up in quinn.
+            {
+                let mut send_settings = std::pin::pin!(Self::open_and_send_settings(
+                    &self.quic_connection,
+                    &mut self.local_settings_stream
+                ));
+                loop {
+                    tokio::select! {
+                        result = &mut send_settings => {
+                            result?;
+                            break;
+                        }
+
+                        quic_dgram = self.quic_connection.read_datagram() => {
+                            Self::handle_datagrams(&self.quic_connection,
+                                                   &self.datagrams,
+                                                   quic_dgram)?;
+                        }
+
+                        () = driver_result.closed() => return Err(DriverError::NotConnected),
+                    }
+                }
             }
 
             loop {
@@ -362,9 +393,8 @@ mod worker {
                     // it is ignored.
                     Some(_) = self.stream_tasks.join_next() => {}
 
-                    result = Self::accept_datagram(&self.quic_connection,
-                                                   &self.ready_datagrams) => {
-                        result?;
+                    quic_dgram = self.quic_connection.read_datagram() => {
+                        Self::handle_datagrams(&self.quic_connection, &self.datagrams, quic_dgram)?;
                     }
 
                     uni_h3_stream = ready_uni_h3_streams.1.recv() => {
@@ -409,10 +439,13 @@ mod worker {
             }
         }
 
-        async fn open_and_send_settings(&mut self) -> Result<(), DriverError> {
-            assert!(self.local_settings_stream.is_empty());
+        async fn open_and_send_settings(
+            quic_connection: &quinn::Connection,
+            local_settings_stream: &mut LocalSettingsStream,
+        ) -> Result<(), DriverError> {
+            assert!(local_settings_stream.is_empty());
 
-            let stream = match Stream::open_uni(&self.quic_connection)
+            let stream = match Stream::open_uni(quic_connection)
                 .await
                 .ok_or(DriverError::NotConnected)?
                 .upgrade(StreamHeader::new_control())
@@ -425,8 +458,8 @@ mod worker {
                 }
             };
 
-            self.local_settings_stream.set_stream(stream);
-            self.local_settings_stream.send_settings().await
+            local_settings_stream.set_stream(stream);
+            local_settings_stream.send_settings().await
         }
 
         /// Accepts a unidirectional stream, returning a future, for the caller to spawn,
@@ -553,31 +586,45 @@ mod worker {
             .instrument(debug_span!("Stream", "id={}", stream_id)))
         }
 
-        async fn accept_datagram(
+        /// Queues `quic_dgram`, then every other datagram quinn already holds.
+        ///
+        /// One datagram for each turn of the worker's loop would not keep up: a turn costs the
+        /// task's cooperative budget for all the other branches, while quinn takes in all the
+        /// datagrams of a whole batch of packets at once, and holds them at the cost of their
+        /// packets.
+        fn handle_datagrams(
             quic_connection: &quinn::Connection,
-            ready_datagrams: &mpsc::Sender<Datagram>,
+            datagrams: &DatagramQueue,
+            quic_dgram: Result<Bytes, quinn::ConnectionError>,
         ) -> Result<(), DriverError> {
-            let slot = match ready_datagrams.reserve().await {
-                Ok(slot) => slot,
-                Err(mpsc::error::SendError(_)) => return Err(DriverError::NotConnected),
-            };
+            Self::handle_datagram(datagrams, quic_dgram)?;
 
-            let quic_dgram = quic_connection
-                .read_datagram()
-                .await
-                .map_err(|_| DriverError::NotConnected)?;
+            // quinn has no non-blocking read: a read polled once, with a waker that is never
+            // needed, is one.
+            let mut context = Context::from_waker(Waker::noop());
+            for _ in 0..DATAGRAM_DRAIN_LIMIT {
+                match pin!(quic_connection.read_datagram()).poll(&mut context) {
+                    Poll::Ready(quic_dgram) => Self::handle_datagram(datagrams, quic_dgram)?,
+                    Poll::Pending => break,
+                }
+            }
 
-            let datagram = match Datagram::read(quic_dgram) {
-                Ok(datagram) => datagram,
-                Err(error_code) => return Err(DriverError::Proto(error_code)),
-            };
+            Ok(())
+        }
+
+        fn handle_datagram(
+            datagrams: &DatagramQueue,
+            quic_dgram: Result<Bytes, quinn::ConnectionError>,
+        ) -> Result<(), DriverError> {
+            let quic_dgram = quic_dgram.map_err(|_| DriverError::NotConnected)?;
+            let datagram = Datagram::read(quic_dgram).map_err(DriverError::Proto)?;
 
             trace!(
                 "New incoming datagram (session_id: {})",
                 datagram.session_id()
             );
 
-            slot.send(datagram);
+            datagrams.push(datagram);
 
             Ok(())
         }
@@ -668,8 +715,12 @@ mod worker {
                         }
                     };
 
+                    let session_id = stream_session.session_id();
                     match self.ready_sessions.try_send(stream_session) {
-                        Ok(()) => self.session_handed_out = true,
+                        Ok(()) => {
+                            self.session_handed_out = true;
+                            self.datagrams.set_session(session_id);
+                        }
                         Err(TrySendError::Full(mut stream)) => {
                             debug!("Discarding session request: sessions queue is full");
                             let code = ErrorCode::RequestRejected.to_code();
@@ -731,17 +782,20 @@ mod worker {
     /// runtime has shut down. Nothing serves the QUIC connection any more, so it is closed
     /// rather than left half alive, and a result is published so that the driver's callers
     /// get an error.
+    ///
+    /// Either way the datagram queue is closed, which nothing else would do.
     impl Drop for Worker {
         fn drop(&mut self) {
-            if self.published {
-                return;
+            if !self.published {
+                debug!("Ended without a result");
+
+                // Closing first means a caller woken by the result finds the connection closed.
+                self.quic_connection.close(H3_INTERNAL_ERROR, b"");
+                self.driver_result.set(DriverError::NotConnected);
             }
 
-            debug!("Ended without a result");
-
-            // Closing first means a caller woken by the result finds the connection closed.
-            self.quic_connection.close(H3_INTERNAL_ERROR, b"");
-            self.driver_result.set(DriverError::NotConnected);
+            // After the result is set, which a receiver woken by the close then reads.
+            self.datagrams.close();
         }
     }
 }
@@ -759,7 +813,9 @@ mod tests {
     use crate::test_utils::session_pair;
     use std::borrow::Cow;
     use std::time::Duration;
+    use wtransport_proto::frame::FrameKind;
     use wtransport_proto::qpack::Encoder;
+    use wtransport_proto::session::SessionResponse;
 
     /// Checks that a driver whose worker is gone reports an error, and that both ends of
     /// the QUIC connection see it closed.
@@ -970,6 +1026,90 @@ mod tests {
             assert_refused(send, recv, ErrorCode::RequestRejected).await;
         }
         assert_eq!(quic_connection.close_reason(), None);
+    }
+
+    /// Waits until `condition` holds, failing the test after two seconds.
+    async fn until(condition: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn datagrams_before_the_session_request_are_dropped() {
+        let (quic_connection, client_connection) =
+            quic_connection_pair(quinn::TransportConfig::default()).await;
+        let driver = Driver::init(quic_connection.clone());
+        let _control = open_client_control_stream(&client_connection).await;
+
+        // For the session that the CONNECT below opens.
+        client_connection
+            .send_datagram(Datagram::encode(session_id(0), b"early"))
+            .unwrap();
+        until(|| quic_connection.stats().frame_rx.datagram == 1).await;
+
+        let (_request, _response) = send_headers(&client_connection, &CONNECT).await;
+        let session = tokio::time::timeout(Duration::from_secs(2), driver.accept_session())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.session_id(), session_id(0));
+
+        client_connection
+            .send_datagram(Datagram::encode(session_id(0), b"late"))
+            .unwrap();
+        let datagram = tokio::time::timeout(Duration::from_secs(2), driver.receive_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&*datagram, b"late");
+    }
+
+    #[tokio::test]
+    async fn client_keeps_datagrams_that_arrive_before_the_response() {
+        let (server_connection, client_connection) =
+            quic_connection_pair(quinn::TransportConfig::default()).await;
+        let driver = Driver::init(client_connection.clone());
+
+        let mut session = driver
+            .open_session(SessionRequest::new("https://localhost/").unwrap())
+            .await
+            .unwrap();
+        session
+            .write_frame(session.request().headers().generate_frame())
+            .await
+            .unwrap();
+
+        let (mut response, _request) = server_connection.accept_bi().await.unwrap();
+        server_connection
+            .send_datagram(Datagram::encode(session.session_id(), b"datagram"))
+            .unwrap();
+        until(|| client_connection.stats().frame_rx.datagram == 1).await;
+
+        let mut buffer = Vec::new();
+        SessionResponse::ok()
+            .headers()
+            .generate_frame()
+            .write(&mut buffer)
+            .unwrap();
+        response.write_all(&buffer).await.unwrap();
+
+        let frame = tokio::time::timeout(Duration::from_secs(2), session.read_frame())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(frame.kind(), FrameKind::Headers));
+        driver.register_session(session).await.unwrap();
+
+        let datagram = tokio::time::timeout(Duration::from_secs(2), driver.receive_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&*datagram, b"datagram");
     }
 
     #[tokio::test]

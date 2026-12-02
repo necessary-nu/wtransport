@@ -1,9 +1,16 @@
+use crate::datagram::Datagram;
+use crate::SessionId;
 use crate::StreamId;
 use crate::VarInt;
+use std::collections::VecDeque;
+use std::fmt;
 use std::sync::Arc;
+use std::sync::PoisonError;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio::sync::Mutex;
+use tokio::sync::Notify;
+use tracing::trace;
 
 #[inline(always)]
 pub fn varint_q2w(varint: quinn::VarInt) -> VarInt {
@@ -150,6 +157,141 @@ impl<T> BiChannelEndpoint<T> {
     }
 }
 
+/// Datagrams of the connection's session, waiting for the application.
+///
+/// The worker moves every datagram out of quinn as it arrives, because a datagram left in
+/// quinn's receive buffer is charged only its own length but keeps the whole received UDP
+/// datagram allocated. Here each holds a right-sized copy of its payload, and the queue is
+/// bounded in bytes with [`DATAGRAM_ENTRY_OVERHEAD`] counted for each, so that a peer
+/// sending small datagrams cannot hold more than about the bound.
+pub struct DatagramQueue {
+    state: std::sync::Mutex<DatagramQueueState>,
+    ready: Notify,
+}
+
+struct DatagramQueueState {
+    session_id: Option<SessionId>,
+    datagrams: VecDeque<Datagram>,
+    size: usize,
+    capacity: usize,
+    closed: bool,
+}
+
+/// What a queued datagram costs beyond its payload: its slot in the queue, which may keep up
+/// to twice as many slots as entries, and the allocator's rounding of the payload's buffer.
+pub const DATAGRAM_ENTRY_OVERHEAD: usize = 2 * size_of::<Datagram>() + 16;
+
+impl DatagramQueue {
+    /// Creates a queue that holds up to `capacity` bytes, overhead included, and drops every
+    /// datagram until [`set_session`](Self::set_session) is called.
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(DatagramQueueState {
+                session_id: None,
+                datagrams: VecDeque::new(),
+                size: 0,
+                capacity,
+                closed: false,
+            }),
+            ready: Notify::new(),
+        }
+    }
+
+    /// Sets the session whose datagrams are queued. The connection carries one session, so
+    /// only the first call has an effect.
+    pub fn set_session(&self, session_id: SessionId) {
+        let mut state = self.lock();
+        if state.session_id.is_none() {
+            state.session_id = Some(session_id);
+        }
+    }
+
+    /// Queues `datagram`, dropping the oldest datagrams to make room for it. A datagram of
+    /// another session, or one that arrives before the session is set or after the queue is
+    /// closed, is dropped.
+    pub fn push(&self, datagram: Datagram) {
+        let cost = Self::cost(&datagram);
+        let mut state = self.lock();
+
+        if state.closed || state.session_id != Some(datagram.session_id()) || cost > state.capacity
+        {
+            trace!(
+                "Incoming datagram dropped (session_id: {})",
+                datagram.session_id()
+            );
+            return;
+        }
+
+        while state.size + cost > state.capacity {
+            let Some(oldest) = state.datagrams.pop_front() else {
+                break;
+            };
+            state.size -= Self::cost(&oldest);
+            trace!("Queue full: oldest datagram dropped");
+        }
+
+        state.size += cost;
+        state.datagrams.push_back(datagram);
+        drop(state);
+
+        self.ready.notify_one();
+    }
+
+    /// Takes the oldest datagram, waiting for one if the queue is empty. Returns [`None`] once
+    /// the queue is closed and empty.
+    pub async fn pop(&self) -> Option<Datagram> {
+        loop {
+            let notified = self.ready.notified();
+            let mut notified = std::pin::pin!(notified);
+            // Registered before the state is checked, so a push or close in between wakes it.
+            notified.as_mut().enable();
+
+            {
+                let mut state = self.lock();
+                if let Some(datagram) = state.datagrams.pop_front() {
+                    state.size -= Self::cost(&datagram);
+                    return Some(datagram);
+                }
+                if state.closed {
+                    return None;
+                }
+            }
+
+            notified.await;
+        }
+    }
+
+    /// Closes the queue: no more datagrams are queued, and [`pop`](Self::pop) returns [`None`]
+    /// once those already queued are taken.
+    pub fn close(&self) {
+        self.lock().closed = true;
+        self.ready.notify_waiters();
+    }
+
+    fn cost(datagram: &Datagram) -> usize {
+        datagram.len() + DATAGRAM_ENTRY_OVERHEAD
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, DatagramQueueState> {
+        // Nothing panics while the lock is held, so a poisoned state is still consistent.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Sizes only: the payloads are application data, and up to the whole capacity of it.
+impl fmt::Debug for DatagramQueue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = self.lock();
+        f.debug_struct("DatagramQueue")
+            .field("session_id", &state.session_id)
+            .field("datagrams", &state.datagrams.len())
+            .field("size", &state.size)
+            .field("capacity", &state.capacity)
+            .field("closed", &state.closed)
+            .finish()
+    }
+}
+
 pub fn bichannel<T>(capacity: usize) -> (BiChannelEndpoint<T>, BiChannelEndpoint<T>) {
     let c1 = mpsc::channel(capacity);
     let c2 = mpsc::channel(capacity);
@@ -202,6 +344,81 @@ mod tests {
 
         assert!(matches!(poll_once(get.result()).await.unwrap(), Some(1)));
         assert!(matches!(poll_once(get.result()).await.unwrap(), Some(1)));
+    }
+
+    fn session_id(session_stream_id: u32) -> SessionId {
+        SessionId::try_from_session_stream(StreamId::new(VarInt::from_u32(session_stream_id)))
+            .unwrap()
+    }
+
+    fn datagram(session_stream_id: u32, payload: &[u8]) -> Datagram {
+        Datagram::read(Datagram::encode(session_id(session_stream_id), payload)).unwrap()
+    }
+
+    /// Closes `queue` and takes all it holds.
+    async fn payloads(queue: &DatagramQueue) -> Vec<Vec<u8>> {
+        queue.close();
+        let mut payloads = Vec::new();
+        while let Some(datagram) = poll_once(queue.pop()).await.unwrap() {
+            payloads.push(datagram.to_vec());
+        }
+        payloads
+    }
+
+    #[tokio::test]
+    async fn datagram_queue_keeps_only_the_session_s_datagrams() {
+        let queue = DatagramQueue::new(1 << 20);
+        queue.push(datagram(0, b"before the session"));
+        queue.set_session(session_id(0));
+        queue.set_session(session_id(4));
+        queue.push(datagram(4, b"another session"));
+        queue.push(datagram(0, b"first"));
+        queue.push(datagram(0, b"second"));
+
+        assert!(!format!("{queue:?}").contains("first"));
+        assert_eq!(
+            payloads(&queue).await,
+            [b"first".to_vec(), b"second".to_vec()]
+        );
+    }
+
+    #[tokio::test]
+    async fn datagram_queue_drops_the_oldest_beyond_its_capacity() {
+        let entry = |payload: &[u8]| payload.len() + DATAGRAM_ENTRY_OVERHEAD;
+        let queue = DatagramQueue::new(entry(b"0") * 3 + entry(b"") - 1);
+        queue.set_session(session_id(0));
+        for payload in [b"0", b"1", b"2", b"3"] {
+            queue.push(datagram(0, payload));
+        }
+        // Only the overhead of an empty datagram, so the oldest has to go.
+        queue.push(datagram(0, b""));
+        // Larger than the whole queue: dropped, and nothing else with it.
+        queue.push(datagram(0, &[0; 1024]));
+
+        assert_eq!(
+            payloads(&queue).await,
+            [b"2".to_vec(), b"3".to_vec(), b"".to_vec()]
+        );
+    }
+
+    #[tokio::test]
+    async fn datagram_queue_wakes_a_waiting_receiver() {
+        let queue = DatagramQueue::new(1 << 20);
+        queue.set_session(session_id(0));
+
+        let mut pop = std::pin::pin!(queue.pop());
+        assert!(poll_once(pop.as_mut()).await.is_none());
+        queue.push(datagram(0, b"datagram"));
+        let received = poll_once(pop).await.unwrap().unwrap();
+        assert_eq!(&*received, b"datagram");
+
+        let mut pop = std::pin::pin!(queue.pop());
+        assert!(poll_once(pop.as_mut()).await.is_none());
+        queue.close();
+        assert!(poll_once(pop).await.unwrap().is_none());
+
+        queue.push(datagram(0, b"after the close"));
+        assert!(queue.pop().await.is_none());
     }
 
     mod utils {

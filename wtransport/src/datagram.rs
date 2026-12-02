@@ -8,8 +8,7 @@ use wtransport_proto::ids::QStreamId;
 /// An application Datagram.
 #[derive(Debug)]
 pub struct Datagram {
-    quic_dgram: Bytes,
-    payload_offset: usize,
+    payload: Bytes,
     session_id: SessionId,
 }
 
@@ -17,36 +16,31 @@ impl Datagram {
     /// Returns the datagram payload.
     #[inline(always)]
     pub fn payload(&self) -> Bytes {
-        self.quic_dgram.slice(self.payload_offset..)
+        self.payload.clone()
     }
 
+    /// Reads an HTTP/3 datagram from the payload of a QUIC datagram.
+    ///
+    /// The payload is copied: `quic_dgram` shares the buffer of the whole UDP datagram it came
+    /// in, which would otherwise stay allocated for as long as this datagram is held.
     pub(crate) fn read(quic_dgram: Bytes) -> Result<Self, ErrorCode> {
         let h3dgram = H3Datagram::read(&quic_dgram)?;
-        let payload_offset = quic_dgram.len() - h3dgram.payload().len();
-        let session_id = h3dgram.qstream_id().into_session_id();
 
         Ok(Self {
-            quic_dgram,
-            payload_offset,
-            session_id,
+            payload: Bytes::copy_from_slice(h3dgram.payload()),
+            session_id: h3dgram.qstream_id().into_session_id(),
         })
     }
 
-    pub(crate) fn write(session_id: SessionId, payload: &[u8]) -> Self {
+    /// Encodes `payload` as an HTTP/3 datagram of `session_id`, ready to be sent as the payload
+    /// of a QUIC datagram.
+    pub(crate) fn encode(session_id: SessionId, payload: &[u8]) -> Bytes {
         let h3dgram = H3Datagram::new(QStreamId::from_session_id(session_id), payload);
 
-        let mut buffer = vec![0; h3dgram.write_size()].into_boxed_slice();
+        let mut buffer = vec![0; h3dgram.write_size()];
         h3dgram.write(&mut buffer).expect("Preallocated capacity");
 
-        let quic_dgram = Bytes::from(buffer);
-
-        let payload_offset = quic_dgram.len() - payload.len();
-
-        Self {
-            quic_dgram,
-            payload_offset,
-            session_id,
-        }
+        Bytes::from(buffer)
     }
 
     #[inline(always)]
@@ -59,11 +53,6 @@ impl Datagram {
     pub fn session_id(&self) -> SessionId {
         self.session_id
     }
-
-    #[inline(always)]
-    pub(crate) fn into_quic_bytes(self) -> Bytes {
-        self.quic_dgram
-    }
 }
 
 impl Deref for Datagram {
@@ -71,6 +60,29 @@ impl Deref for Datagram {
 
     #[inline(always)]
     fn deref(&self) -> &Self::Target {
-        &self.quic_dgram[self.payload_offset..]
+        &self.payload
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_does_not_hold_the_received_buffer() {
+        let session_id =
+            SessionId::try_from_session_stream(crate::StreamId::new(crate::VarInt::from_u32(4)))
+                .unwrap();
+        let encoded = Datagram::encode(session_id, b"payload");
+
+        let mut received = vec![0xAB; 1200];
+        received[100..100 + encoded.len()].copy_from_slice(&encoded);
+        let received = Bytes::from(received);
+
+        let datagram = Datagram::read(received.slice(100..100 + encoded.len())).unwrap();
+        assert_eq!(&*datagram, b"payload");
+        assert_eq!(datagram.payload(), &b"payload"[..]);
+        assert_eq!(datagram.session_id(), session_id);
+        assert!(received.is_unique());
     }
 }

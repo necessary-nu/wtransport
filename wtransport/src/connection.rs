@@ -299,6 +299,11 @@ impl Connection {
     /// peer over the connection.
     /// It waits for a datagram to become available and returns the received [`Datagram`].
     ///
+    /// Datagrams are returned in the order they arrived. Those not yet received by the
+    /// application wait in a queue of up to 1,250,000 bytes, counting a small overhead for each
+    /// datagram; when it is full, the oldest are dropped. A server drops any datagram that
+    /// arrives before the client's session request has been received.
+    ///
     /// # Example
     ///
     /// ```no_run
@@ -311,7 +316,7 @@ impl Connection {
     /// ```
     pub async fn receive_datagram(&self) -> Result<Datagram, ConnectionError> {
         self.driver
-            .receive_datagram(self.session_id)
+            .receive_datagram()
             .await
             .map_err(|driver_error| {
                 ConnectionError::with_driver_error(driver_error, &self.quic_connection)
@@ -474,6 +479,47 @@ impl Connection {
 #[cfg(all(test, feature = "self-signed"))]
 mod tests {
     use crate::test_utils::session_pair;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn datagrams_wait_for_the_application_outside_quinn() {
+        const COUNT: u64 = 4000;
+        const BATCH: u64 = 200;
+
+        // About 1,600 small datagrams fit in quinn's buffer at this size, and all of them in
+        // the connection's own queue.
+        let mut server_transport = quinn::TransportConfig::default();
+        server_transport.datagram_receive_buffer_size(Some(64 * 1024));
+        let (server_connection, client_connection) =
+            session_pair(Some(server_transport), None).await;
+
+        // In batches far smaller than quinn's buffer, each received before the next is sent,
+        // so that what waits in quinn between two reads by the driver never overflows it.
+        for sent in (BATCH..=COUNT).step_by(BATCH as usize) {
+            for sequence in sent - BATCH..sent {
+                client_connection
+                    .send_datagram(sequence.to_be_bytes())
+                    .unwrap();
+            }
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while server_connection.quic_connection.stats().frame_rx.datagram < sent {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        for sequence in 0..COUNT {
+            let datagram =
+                tokio::time::timeout(Duration::from_secs(2), server_connection.receive_datagram())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(*datagram, sequence.to_be_bytes());
+        }
+    }
 
     #[tokio::test]
     async fn max_datagram_size_leaves_room_for_session_header() {

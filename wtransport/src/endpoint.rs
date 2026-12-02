@@ -853,9 +853,13 @@ impl IncomingSessionFuture {
     /// [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) of 10
     /// seconds, to the future and to the returned [`SessionRequest`];
     /// [`with_quic_incoming_and_timeout`](Self::with_quic_incoming_and_timeout) takes another.
-    /// The connection has the receive window of the quinn configuration it was accepted with
-    /// from the start, and header names with upper-case letters are refused (see
-    /// [`accept_upper_case_header_names`](crate::config::ServerConfigBuilder::accept_upper_case_header_names)).
+    ///
+    /// Header names with upper-case letters are always refused:
+    /// [`accept_upper_case_header_names`](crate::config::ServerConfigBuilder::accept_upper_case_header_names)
+    /// does not apply, and cannot be set here. The connection keeps whatever windows the
+    /// caller's quinn configuration set, from the start, with no staging: it does not start at
+    /// the small receive window an [`Endpoint`] grants until the session is accepted, and
+    /// [`SessionRequest::accept`] does not raise it.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_quic_incoming(quic_incoming: quinn::Incoming) -> Self {
@@ -869,6 +873,11 @@ impl IncomingSessionFuture {
     ///
     /// `None` removes the deadline: a client can then hold the connection, and the task
     /// awaiting it, for as long as it keeps the connection alive.
+    ///
+    /// As with `with_quic_incoming`, header names with upper-case letters are always refused
+    /// ([`accept_upper_case_header_names`](crate::config::ServerConfigBuilder::accept_upper_case_header_names)
+    /// does not apply), and the connection keeps whatever windows the caller's quinn
+    /// configuration set, with no staging.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_quic_incoming_and_timeout(
@@ -895,9 +904,14 @@ impl IncomingSessionFuture {
     /// [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) of 10
     /// seconds, to the future and to the returned [`SessionRequest`];
     /// [`with_quic_connecting_and_timeout`](Self::with_quic_connecting_and_timeout) takes
-    /// another. The connection has the receive window of the quinn configuration it was
-    /// accepted with from the start, and header names with upper-case letters are refused (see
-    /// [`accept_upper_case_header_names`](crate::config::ServerConfigBuilder::accept_upper_case_header_names)).
+    /// another.
+    ///
+    /// Header names with upper-case letters are always refused:
+    /// [`accept_upper_case_header_names`](crate::config::ServerConfigBuilder::accept_upper_case_header_names)
+    /// does not apply, and cannot be set here. The connection keeps whatever windows the
+    /// caller's quinn configuration set, from the start, with no staging: it does not start at
+    /// the small receive window an [`Endpoint`] grants until the session is accepted, and
+    /// [`SessionRequest::accept`] does not raise it.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_quic_connecting(quic_connecting: quinn::Connecting) -> Self {
@@ -911,6 +925,11 @@ impl IncomingSessionFuture {
     ///
     /// `None` removes the deadline: a client can then hold the connection, and the task
     /// awaiting it, for as long as it keeps the connection alive.
+    ///
+    /// As with `with_quic_connecting`, header names with upper-case letters are always refused
+    /// ([`accept_upper_case_header_names`](crate::config::ServerConfigBuilder::accept_upper_case_header_names)
+    /// does not apply), and the connection keeps whatever windows the caller's quinn
+    /// configuration set, with no staging.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_quic_connecting_and_timeout(

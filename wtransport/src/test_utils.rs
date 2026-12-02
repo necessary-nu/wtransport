@@ -47,6 +47,14 @@ pub(crate) fn plain_quic_client(
 
 /// Connects a plain QUIC client to a server [`Endpoint`], returning the server's and
 /// the client's side of the connection.
+///
+/// The server's side is accepted straight from the endpoint's quinn configuration, the one it
+/// gives a connection until its session is accepted, and not through [`IncomingSession`],
+/// which alone raises the window: it stays at the pre-session receive window of 65,536 bytes
+/// for as long as it lasts, a session accepted on it included. Only the client's side has
+/// `transport_config`.
+///
+/// [`IncomingSession`]: crate::endpoint::IncomingSession
 pub(crate) async fn quic_connection_pair(
     transport_config: quinn::TransportConfig,
 ) -> (quinn::Connection, quinn::Connection) {

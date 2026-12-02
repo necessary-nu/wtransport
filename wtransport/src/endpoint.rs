@@ -1180,8 +1180,11 @@ impl SessionRequest {
     ///
     /// [`Headers`] checks each field as it is inserted (see [`Headers::insert`]), so an
     /// invalid name or value is refused there, before this is called and while the request can
-    /// still be answered; and it holds no pseudo-header fields, so `:status` is always the
-    /// `200` this method sets.
+    /// still be answered. `insert` also refuses pseudo-header fields, but [`Headers`] taken
+    /// from a request ([`headers`](Self::headers)) or a response
+    /// ([`Connection::response_headers`]), or read from a frame, hold theirs: build the
+    /// response's headers from their regular fields only. `:status` is always the `200` this
+    /// method sets.
     ///
     /// ```no_run
     /// # use anyhow::Result;
@@ -1207,8 +1210,13 @@ impl SessionRequest {
     /// - if the client advertised none, 4,096 bytes of HEADERS frame payload once encoded, the
     ///   most that releases of this crate that advertise none read.
     ///
-    /// No response is sent then: the connection is closed with `H3_INTERNAL_ERROR`, which the
-    /// client sees in place of the response.
+    /// Returns [`AcceptError::InvalidHeader`] with [`InvalidHeader::PseudoHeader`] if
+    /// `headers` holds a pseudo-header field. Such a field is never skipped: a forwarded
+    /// `:status` of `404` would otherwise turn into a `200`.
+    ///
+    /// No response is sent in either case: the request is gone, as this method took it, and
+    /// the connection is closed with `H3_INTERNAL_ERROR`, which the client sees in place of the
+    /// response.
     ///
     /// Otherwise as [`accept`](Self::accept).
     pub async fn accept_with_headers(self, headers: Headers) -> Result<Connection, AcceptError> {
@@ -1268,15 +1276,16 @@ impl SessionRequest {
         let quic_connection = self.quic_connection.clone();
 
         let response = session_response(&headers).and_then(|response| {
-            check_peer_limit(response.headers(), &self.client_settings)?;
+            check_peer_limit(response.headers(), &self.client_settings)
+                .map_err(AcceptError::ResponseTooLarge)?;
             Ok(response)
         });
 
         let response = match response {
             Ok(response) => response,
-            Err(too_large) => {
+            Err(error) => {
                 quic_connection.close(H3_INTERNAL_ERROR, b"");
-                return Err(AcceptError::ResponseTooLarge(too_large));
+                return Err(error);
             }
         };
 
@@ -1406,47 +1415,47 @@ fn session_request(
     let mut request = SessionRequestProto::new(url.as_str())
         .map_err(|error| ConnectingError::InvalidUrl(error.to_string()))?;
 
-    // The request holds only pseudo-header fields and `additional_headers` none, so no field
-    // replaces another and the sizes add up. Each field was checked as it was added, a `host`
-    // field against the authority of this same URL, so once the size is, inserting cannot
-    // fail.
+    // The request holds only pseudo-header fields, and `add_header` refuses them, so no field
+    // replaces another and the sizes add up: within the limit, no insert fails for size.
     let size = request
         .headers()
         .field_section_size()
         .saturating_add(additional_headers.field_section_size());
-    let too_large = section_limit(size);
 
     if size > MAX_FIELD_SECTION_SIZE {
-        return Err(ConnectingError::RequestTooLarge(too_large));
+        return Err(ConnectingError::RequestTooLarge(section_limit(size)));
     }
 
     for (name, value) in additional_headers {
         request
             .insert(name, value)
-            .map_err(|_: InvalidHeader| ConnectingError::RequestTooLarge(too_large))?;
+            .map_err(ConnectingError::InvalidHeader)?;
     }
 
     Ok(request)
 }
 
-fn session_response(headers: &Headers) -> Result<SessionResponseProto, HeadersTooLarge> {
+/// The response that accepts a session, with `headers`.
+///
+/// `headers` may hold pseudo-header fields, as those taken from a request or a response do.
+/// They are refused, never skipped: skipping a forwarded `:status` of `404` would answer `200`.
+fn session_response(headers: &Headers) -> Result<SessionResponseProto, AcceptError> {
     let mut response = SessionResponseProto::ok();
 
-    // As for the request: `headers` cannot replace `:status`, and the sizes add up.
+    // `add` refuses `:status`, so, as for the request, the sizes add up.
     let size = response
         .headers()
         .field_section_size()
         .saturating_add(headers.field_section_size());
-    let too_large = section_limit(size);
 
     if size > MAX_FIELD_SECTION_SIZE {
-        return Err(too_large);
+        return Err(AcceptError::ResponseTooLarge(section_limit(size)));
     }
 
     for (name, value) in headers {
         response
             .add(name, value)
-            .map_err(|_: InvalidHeader| too_large)?;
+            .map_err(AcceptError::InvalidHeader)?;
     }
 
     Ok(response)
@@ -2492,6 +2501,51 @@ mod tests {
             ))
         );
         assert_closed_with_internal_error(connected);
+    }
+
+    #[tokio::test]
+    async fn response_with_the_request_headers_is_refused_for_its_pseudo_header_fields() {
+        let (server, certificate_chain) = server_with_handshake_timeout(None);
+        let client = pinning_client(&certificate_chain);
+        let url = format!("https://{}/", server.local_addr().unwrap());
+        let options = ConnectOptions::builder(&url)
+            .add_header("x-trace", "abc")
+            .unwrap();
+
+        let (accepted, connected) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                async {
+                    let request = server.accept().await.unwrap().await.unwrap();
+                    let echoed = request.headers().clone();
+                    request.accept_with_headers(echoed).await
+                },
+                client.connect(options)
+            )
+        })
+        .await
+        .expect("the session request ends");
+
+        assert_eq!(
+            accepted.err(),
+            Some(AcceptError::InvalidHeader(InvalidHeader::PseudoHeader))
+        );
+        assert_closed_with_internal_error(connected);
+    }
+
+    #[test]
+    fn request_header_the_request_refuses_is_not_reported_as_too_large() {
+        let url = Url::parse("https://example.com/").unwrap();
+        // `Headers` knows no authority, so it takes a `host` that the request refuses.
+        let headers = Headers::try_from_iter([("host", "other.example")]).unwrap();
+
+        assert!(
+            matches!(
+                session_request(&url, &headers),
+                Err(ConnectingError::InvalidHeader(InvalidHeader::HostMismatch))
+            ),
+            "{:?}",
+            session_request(&url, &headers).map(|_| ())
+        );
     }
 
     /// `~` repeated to make a field `x-a` that brings a message whose other fields are `base`

@@ -185,7 +185,10 @@ impl ReceiveOptions {
 ///
 /// Every field is checked as it is inserted, with the rules [`Headers::with_frame`] applies
 /// on receipt (see [`InvalidHeader`]), and pseudo-header fields cannot be inserted at all: a
-/// [`Frame`] generated from any `Headers` decodes back to the same fields.
+/// [`Frame`] generated from any `Headers` decodes back to the same fields. A `Headers` read
+/// with `with_frame`, as those of a received request or response are, does hold the
+/// pseudo-header fields the frame carried, so [`insert`](Self::insert) refuses some of the
+/// fields it holds.
 ///
 /// A value holds no control character other than horizontal tab, but it may hold any other
 /// Unicode text, bidirectional controls such as U+202E included: escape a received value

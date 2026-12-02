@@ -6,6 +6,7 @@ use std::fmt::Display;
 use std::fmt::Write;
 use std::net::SocketAddr;
 use wtransport_proto::error::ErrorCode;
+use wtransport_proto::headers::InvalidHeader;
 use wtransport_proto::ids::StatusCode;
 
 /// An enumeration representing various errors that can occur during a WebTransport connection.
@@ -21,10 +22,12 @@ pub enum ConnectionError {
     #[error("connection closed by peer: {0}")]
     ApplicationClosed(ApplicationClose),
 
-    /// The peer aborted the WebTransport session: it reset its CONNECT stream with this HTTP/3
-    /// error code, which draft-ietf-webtrans-http3 lets either side do to end a session, rather
-    /// than closing the session with a code and reason of its own
-    /// ([`ApplicationClosed`](Self::ApplicationClosed)). This side then closed the connection
+    /// The peer aborted the WebTransport session with this HTTP/3 error code, rather than
+    /// closing it with a code and reason of its own
+    /// ([`ApplicationClosed`](Self::ApplicationClosed)): it reset its CONNECT stream, which
+    /// draft-ietf-webtrans-http3 lets either side do to end a session, or, as a client that
+    /// cancels its request does (RFC 9114 §4.1.1), stopped this side's half of the CONNECT
+    /// stream before a server had answered the request. This side then closed the connection
     /// with `H3_NO_ERROR`.
     #[error("session reset by peer with HTTP/3 error code {:#x}", .0.into_inner())]
     SessionReset(VarInt),
@@ -125,6 +128,14 @@ pub enum ConnectingError {
     #[error("session request too large: {0}")]
     RequestTooLarge(HeadersTooLarge),
 
+    /// An additional header cannot go in the session request, for this reason, and the
+    /// request was not sent.
+    ///
+    /// [`ConnectRequestBuilder::add_header`](crate::endpoint::ConnectRequestBuilder::add_header)
+    /// refuses such a header as it is added, so options it built do not get here.
+    #[error("session request header refused: {0}")]
+    InvalidHeader(InvalidHeader),
+
     /// The endpoint can no longer create new connections
     ///
     /// Indicates that a necessary component of the endpoint has been dropped or otherwise disabled.
@@ -211,6 +222,15 @@ pub enum AcceptError {
     /// connection with `H3_INTERNAL_ERROR`, so the client is not left waiting for one.
     #[error("session response too large: {0}")]
     ResponseTooLarge(HeadersTooLarge),
+
+    /// A header given for the response cannot go in it, for this reason: a pseudo-header
+    /// field ([`InvalidHeader::PseudoHeader`]), such as those of [`Headers`] taken from a
+    /// request or a response. No response was sent: the server closed the connection with
+    /// `H3_INTERNAL_ERROR`, as for [`ResponseTooLarge`](Self::ResponseTooLarge).
+    ///
+    /// [`Headers`]: crate::proto::headers::Headers
+    #[error("session response header refused: {0}")]
+    InvalidHeader(InvalidHeader),
 
     /// The connection failed or timed out.
     #[error(transparent)]

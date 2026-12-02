@@ -11,8 +11,11 @@ use wtransport_proto::bytes;
 use wtransport_proto::error::ErrorCode;
 use wtransport_proto::frame::Frame;
 use wtransport_proto::frame::FrameKind;
+use wtransport_proto::headers::MAX_FIELD_SECTION_SIZE;
 use wtransport_proto::settings::Settings;
 use wtransport_proto::stream_header::StreamKind;
+
+const _: () = assert!(MAX_FIELD_SECTION_SIZE <= u32::MAX as usize);
 
 pub struct LocalSettingsStream {
     stream: Option<StreamUniLocalH3>,
@@ -24,6 +27,7 @@ impl LocalSettingsStream {
         let settings = Settings::builder()
             .qpack_max_table_capacity(VarInt::from_u32(0))
             .qpack_blocked_streams(VarInt::from_u32(0))
+            .max_field_section_size(VarInt::from_u32(MAX_FIELD_SECTION_SIZE as u32))
             .enable_connect_protocol() // TODO(biagio): it would be nice to have this only for server
             .enable_webtransport()
             .enable_h3_datagrams()

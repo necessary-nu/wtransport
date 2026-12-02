@@ -127,7 +127,9 @@ pub struct Frame<'a> {
 }
 
 impl<'a> Frame<'a> {
-    const MAX_PARSE_PAYLOAD_ALLOWED: usize = 4096;
+    /// The largest payload, in bytes, of a frame that [`Frame::read`] and its asynchronous
+    /// counterparts hold whole: of a larger one they return [`ParseError::PayloadTooBig`].
+    pub const MAX_PARSE_PAYLOAD_ALLOWED: usize = 4096;
 
     /// Creates a new frame of type [`FrameKind::Headers`].
     ///

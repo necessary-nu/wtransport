@@ -93,8 +93,12 @@ pub enum ConnectingError {
     #[error("server rejected WebTransport session request")]
     SessionRejected,
 
-    /// The session request is too large to send. It is refused before the server name is
-    /// resolved, so nothing is sent.
+    /// The session request is too large to send, and was not sent.
+    ///
+    /// A request larger than this crate sends or reads is refused before the server name is
+    /// resolved. One larger than the server's `SETTINGS_MAX_FIELD_SECTION_SIZE` is refused
+    /// once the server's SETTINGS have arrived, and the connection is then closed with
+    /// `H3_NO_ERROR`.
     #[error("session request too large: {0}")]
     RequestTooLarge(HeadersTooLarge),
 
@@ -190,6 +194,27 @@ pub enum HeadersTooLarge {
         size: usize,
         /// The limit it exceeds.
         limit: usize,
+    },
+
+    /// The HEADERS frame that carries the field section has a payload larger than
+    /// [`Frame::MAX_PARSE_PAYLOAD_ALLOWED`](crate::proto::frame::Frame::MAX_PARSE_PAYLOAD_ALLOWED),
+    /// the most that this crate reads: a peer built on it would close the connection.
+    #[error("{size}-byte HEADERS frame exceeds the {limit} bytes this crate reads")]
+    FrameLimit {
+        /// The size of the frame's payload.
+        size: usize,
+        /// The limit it exceeds.
+        limit: usize,
+    },
+
+    /// The field section is larger than the `SETTINGS_MAX_FIELD_SECTION_SIZE` the peer
+    /// advertised (RFC 9114 §4.2.2).
+    #[error("{size}-byte field section exceeds the peer's limit of {limit} bytes")]
+    PeerLimit {
+        /// The size of the field section.
+        size: usize,
+        /// The limit the peer advertised.
+        limit: u64,
     },
 }
 

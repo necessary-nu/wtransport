@@ -33,6 +33,7 @@ use tracing::debug;
 use url::Host;
 use url::Url;
 use wtransport_proto::error::ErrorCode;
+use wtransport_proto::frame::Frame;
 use wtransport_proto::frame::FrameKind;
 use wtransport_proto::headers::Headers;
 use wtransport_proto::headers::InvalidHeader;
@@ -323,7 +324,13 @@ impl Endpoint<endpoint_side::Client> {
     /// URL is not an `https` URL, if its host has a character that RFC 3986 does not allow in
     /// a host, such as `{`, or if the URL alone makes the request larger than
     /// [`MAX_FIELD_SECTION_SIZE`](crate::proto::headers::MAX_FIELD_SECTION_SIZE) bytes; and
-    /// [`ConnectingError::RequestTooLarge`] if the URL and the additional headers together do.
+    /// [`ConnectingError::RequestTooLarge`] if the URL and the additional headers together do,
+    /// or if, once encoded, they are larger than
+    /// [`Frame::MAX_PARSE_PAYLOAD_ALLOWED`](crate::proto::frame::Frame::MAX_PARSE_PAYLOAD_ALLOWED)
+    /// bytes, the largest HEADERS frame this crate reads. Once the server's SETTINGS have
+    /// arrived, it returns [`ConnectingError::RequestTooLarge`], and closes the connection, if
+    /// the request is larger than the `SETTINGS_MAX_FIELD_SECTION_SIZE` they carry. No request
+    /// is sent in any of these cases.
     pub async fn connect<O>(&self, options: O) -> Result<Connection, ConnectingError>
     where
         O: IntoConnectOptions,
@@ -408,6 +415,11 @@ impl Endpoint<endpoint_side::Client> {
             return Err(ConnectingError::ConnectionError(requirements_not_met(
                 &quic_connection,
             )));
+        }
+
+        if let Err(too_large) = check_peer_limit(session_request_proto.headers(), &settings) {
+            close_with(&quic_connection, ErrorCode::NoError);
+            return Err(ConnectingError::RequestTooLarge(too_large));
         }
 
         let mut stream_session = match driver.open_session(session_request_proto).await {
@@ -846,6 +858,7 @@ impl IncomingSessionFuture {
             quic_connection,
             driver,
             stream_session,
+            client_settings: settings,
             handshake_timeout,
             session_receive_window,
         })
@@ -868,6 +881,7 @@ pub struct SessionRequest {
     quic_connection: quinn::Connection,
     driver: Driver,
     stream_session: StreamSession,
+    client_settings: Settings,
     handshake_timeout: Option<Duration>,
     session_receive_window: Option<VarInt>,
 }
@@ -958,10 +972,16 @@ impl SessionRequest {
     ///
     /// # Errors
     ///
-    /// Returns [`AcceptError::ResponseTooLarge`] if `headers` and `:status` together are
-    /// larger than [`MAX_FIELD_SECTION_SIZE`](crate::proto::headers::MAX_FIELD_SECTION_SIZE)
-    /// bytes. No response is sent: the connection is closed with `H3_INTERNAL_ERROR`, which
-    /// the client sees in place of the response.
+    /// Returns [`AcceptError::ResponseTooLarge`] if the response, `headers` and `:status`
+    /// together, is larger than one of these (see [`HeadersTooLarge`]):
+    /// - [`MAX_FIELD_SECTION_SIZE`](crate::proto::headers::MAX_FIELD_SECTION_SIZE) bytes, as
+    ///   RFC 9114 §4.2.2 counts them;
+    /// - the `SETTINGS_MAX_FIELD_SECTION_SIZE` the client advertised;
+    /// - [`Frame::MAX_PARSE_PAYLOAD_ALLOWED`](crate::proto::frame::Frame::MAX_PARSE_PAYLOAD_ALLOWED)
+    ///   bytes once encoded, the largest HEADERS frame this crate reads.
+    ///
+    /// No response is sent then: the connection is closed with `H3_INTERNAL_ERROR`, which the
+    /// client sees in place of the response.
     ///
     /// Otherwise as [`accept`](Self::accept).
     pub async fn accept_with_headers(self, headers: Headers) -> Result<Connection, AcceptError> {
@@ -981,6 +1001,10 @@ impl SessionRequest {
     /// the connection, if the response is not written within the
     /// [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) of this
     /// call.
+    ///
+    /// Returns [`AcceptError::ResponseTooLarge`], as
+    /// [`accept_with_headers`](Self::accept_with_headers) does, if the client advertised a
+    /// `SETTINGS_MAX_FIELD_SECTION_SIZE` too small even for `:status` alone.
     pub async fn accept(self) -> Result<Connection, AcceptError> {
         self.accept_impl(Headers::new()).await
     }
@@ -1013,7 +1037,12 @@ impl SessionRequest {
     async fn accept_impl(self, headers: Headers) -> Result<Connection, AcceptError> {
         let quic_connection = self.quic_connection.clone();
 
-        let response = match session_response(&headers) {
+        let response = session_response(&headers).and_then(|response| {
+            check_peer_limit(response.headers(), &self.client_settings)?;
+            Ok(response)
+        });
+
+        let response = match response {
             Ok(response) => response,
             Err(too_large) => {
                 quic_connection.close(H3_INTERNAL_ERROR, b"");
@@ -1122,6 +1151,8 @@ fn session_request(
             .map_err(|_: InvalidHeader| ConnectingError::RequestTooLarge(too_large))?;
     }
 
+    check_frame_limit(request.headers()).map_err(ConnectingError::RequestTooLarge)?;
+
     Ok(request)
 }
 
@@ -1145,6 +1176,8 @@ fn session_response(headers: &Headers) -> Result<SessionResponseProto, HeadersTo
             .map_err(|_: InvalidHeader| too_large)?;
     }
 
+    check_frame_limit(response.headers())?;
+
     Ok(response)
 }
 
@@ -1153,6 +1186,39 @@ fn section_limit(size: usize) -> HeadersTooLarge {
         size,
         limit: MAX_FIELD_SECTION_SIZE,
     }
+}
+
+/// Refuses `headers` whose HEADERS frame is larger than this crate reads, so that a peer built
+/// on it would close the connection rather than refuse the message.
+fn check_frame_limit(headers: &Headers) -> Result<(), HeadersTooLarge> {
+    let size = headers.generate_frame().payload().len();
+
+    if size > Frame::MAX_PARSE_PAYLOAD_ALLOWED {
+        return Err(HeadersTooLarge::FrameLimit {
+            size,
+            limit: Frame::MAX_PARSE_PAYLOAD_ALLOWED,
+        });
+    }
+
+    Ok(())
+}
+
+/// Refuses `headers` larger than the `SETTINGS_MAX_FIELD_SECTION_SIZE` of the peer's
+/// `settings`, which RFC 9114 §4.2.2 says not to send.
+fn check_peer_limit(headers: &Headers, settings: &Settings) -> Result<(), HeadersTooLarge> {
+    let Some(limit) = settings.max_field_section_size() else {
+        return Ok(());
+    };
+    let size = headers.field_section_size();
+
+    if size as u64 > limit.into_inner() {
+        return Err(HeadersTooLarge::PeerLimit {
+            size,
+            limit: limit.into_inner(),
+        });
+    }
+
+    Ok(())
 }
 
 /// Whether a server's SETTINGS let a client establish a WebTransport session, under
@@ -1241,9 +1307,10 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
     use tokio::task::JoinHandle;
+    use wtransport_proto::bytes::BufferReader;
     use wtransport_proto::bytes::BytesWriter;
-    use wtransport_proto::frame::Frame;
     use wtransport_proto::stream_header::StreamHeader;
+    use wtransport_proto::stream_header::StreamKind;
 
     /// Handshake timeout of the tests that let it pass.
     const DEADLINE: Duration = Duration::from_millis(400);
@@ -1380,7 +1447,6 @@ mod tests {
 
     /// A plain QUIC server endpoint with the QUIC configuration of a server configuration with
     /// the default options, and the certificate chain its clients are to trust.
-    #[cfg(feature = "quinn")]
     fn plain_quic_server() -> (quinn::Endpoint, CertificateChain) {
         let identity = Identity::self_signed(["localhost"]).unwrap();
         let certificate_chain = identity.certificate_chain().clone();
@@ -1749,38 +1815,265 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn response_larger_than_the_limit_closes_the_connection() {
+    async fn response_larger_than_this_crate_sends_closes_the_connection() {
         let (server, certificate_chain) = server_with_handshake_timeout(None);
         let client = pinning_client(&certificate_chain);
         let url = format!("https://{}/", server.local_addr().unwrap());
-        // As large as headers can be, which leaves no room for `:status`.
-        let value = "a".repeat(MAX_FIELD_SECTION_SIZE - "x-a".len() - 32);
-        let headers = Headers::try_from_iter([("x-a", value)]).unwrap();
         let status_size = SessionResponseProto::ok().headers().field_section_size();
+        // As large as headers can be, which leaves no room for `:status`.
+        let largest = "a".repeat(MAX_FIELD_SECTION_SIZE - "x-a".len() - 32);
+        // Well within the section limit, but QPACK does not compress `~`, so its frame is
+        // larger than this crate reads.
+        let incompressible = "~".repeat(Frame::MAX_PARSE_PAYLOAD_ALLOWED);
+        let mut response = SessionResponseProto::ok();
+        response.add("x-a", &incompressible).unwrap();
+        let frame_size = response.headers().generate_frame().payload().len();
 
-        let (accepted, connected) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(
-                async {
-                    let request = server.accept().await.unwrap().await.unwrap();
-                    request.accept_with_headers(headers).await
+        for (value, expected) in [
+            (
+                largest,
+                HeadersTooLarge::SectionLimit {
+                    size: MAX_FIELD_SECTION_SIZE + status_size,
+                    limit: MAX_FIELD_SECTION_SIZE,
                 },
-                client.connect(url)
-            )
-        })
-        .await
-        .expect("the session request ends");
+            ),
+            (
+                incompressible,
+                HeadersTooLarge::FrameLimit {
+                    size: frame_size,
+                    limit: Frame::MAX_PARSE_PAYLOAD_ALLOWED,
+                },
+            ),
+        ] {
+            let headers = Headers::try_from_iter([("x-a", value)]).unwrap();
+
+            let (accepted, connected) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(
+                    async {
+                        let request = server.accept().await.unwrap().await.unwrap();
+                        request.accept_with_headers(headers).await
+                    },
+                    client.connect(url.as_str())
+                )
+            })
+            .await
+            .expect("the session request ends");
+
+            assert_eq!(
+                accepted.err(),
+                Some(AcceptError::ResponseTooLarge(expected))
+            );
+            assert_closed_with_internal_error(connected);
+        }
+    }
+
+    #[tokio::test]
+    async fn request_too_large_for_a_frame_is_refused_before_the_server_name_is_resolved() {
+        let client = client_that_never_resolves();
+        let url = "https://localhost/";
+        // QPACK does not compress `~`, so this is larger than a frame this crate reads, though
+        // well within the section limit.
+        let value = "~".repeat(Frame::MAX_PARSE_PAYLOAD_ALLOWED);
+        let mut request = SessionRequestProto::new(url).unwrap();
+        request.insert("authorization", &value).unwrap();
+        let frame_size = request.headers().generate_frame().payload().len();
+        let options = ConnectOptions::builder(url)
+            .add_header("Authorization", &value)
+            .unwrap();
+
+        let connected = tokio::time::timeout(Duration::from_secs(2), client.connect(options))
+            .await
+            .expect("the request is refused at once");
 
         assert!(
             matches!(
-                accepted,
-                Err(AcceptError::ResponseTooLarge(HeadersTooLarge::SectionLimit {
+                connected,
+                Err(ConnectingError::RequestTooLarge(HeadersTooLarge::FrameLimit {
                     size,
-                    limit: MAX_FIELD_SECTION_SIZE
-                })) if size == MAX_FIELD_SECTION_SIZE + status_size
+                    limit: Frame::MAX_PARSE_PAYLOAD_ALLOWED,
+                })) if size == frame_size
             ),
-            "{accepted:?}"
+            "{connected:?}"
         );
-        assert_closed_with_internal_error(connected);
+    }
+
+    /// Opens a control stream on `connection` and sends `settings` on it.
+    async fn open_control_stream(
+        connection: &quinn::Connection,
+        settings: Settings,
+    ) -> quinn::SendStream {
+        let mut buffer = Vec::new();
+        StreamHeader::new_control().write(&mut buffer).unwrap();
+        settings.generate_frame().write(&mut buffer).unwrap();
+
+        let mut control = connection.open_uni().await.unwrap();
+        control.write_all(&buffer).await.unwrap();
+        control
+    }
+
+    /// Reads the SETTINGS the peer of `connection` sends on its control stream, the first
+    /// unidirectional stream it opens.
+    async fn read_peer_settings(connection: &quinn::Connection) -> Settings {
+        let mut control = connection.accept_uni().await.unwrap();
+        let mut received = Vec::new();
+
+        loop {
+            let mut reader = BufferReader::new(&received);
+            if let Some(header) = StreamHeader::read(&mut reader).unwrap() {
+                assert!(matches!(header.kind(), StreamKind::Control));
+                if let Some(frame) = Frame::read(&mut reader).unwrap() {
+                    return Settings::with_frame(&frame).unwrap();
+                }
+            }
+
+            let chunk = control.read_chunk(usize::MAX, true).await.unwrap().unwrap();
+            received.extend_from_slice(&chunk.bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn both_ends_advertise_the_largest_field_section_they_accept() {
+        let advertised = Some(VarInt::from_u32(MAX_FIELD_SECTION_SIZE as u32));
+
+        let (server, certificate_chain) = server_with_handshake_timeout(None);
+        let handshake = PlainHandshake::start(&server, &certificate_chain, keep_alive()).await;
+        let server_settings = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_peer_settings(&handshake.connection),
+        )
+        .await
+        .expect("the server sends its SETTINGS");
+        assert_eq!(server_settings.max_field_section_size(), advertised);
+
+        let (server, certificate_chain) = plain_quic_server();
+        let client = pinning_client(&certificate_chain);
+        let url = format!("https://{}/", server.local_addr().unwrap());
+        let connecting = client.connect(url);
+        let client_settings = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                _ = connecting => panic!("the client gets no SETTINGS"),
+                settings = async {
+                    let connection = server.accept().await.unwrap().await.unwrap();
+                    read_peer_settings(&connection).await
+                } => settings,
+            }
+        })
+        .await
+        .expect("the client sends its SETTINGS");
+        assert_eq!(client_settings.max_field_section_size(), advertised);
+    }
+
+    /// SETTINGS that let a client open a WebTransport session, with the given
+    /// `SETTINGS_MAX_FIELD_SECTION_SIZE`.
+    fn settings_with_limit(max_field_section_size: u32) -> Settings {
+        Settings::builder()
+            .enable_webtransport()
+            .enable_connect_protocol()
+            .enable_h3_datagrams()
+            .webtransport_max_sessions(VarInt::from_u32(1))
+            .max_field_section_size(VarInt::from_u32(max_field_section_size))
+            .build()
+    }
+
+    #[tokio::test]
+    async fn request_larger_than_the_server_accepts_is_not_sent() {
+        const LIMIT: u32 = 300;
+        let (server, certificate_chain) = plain_quic_server();
+        let client = pinning_client(&certificate_chain);
+        let url = format!("https://{}/", server.local_addr().unwrap());
+        let options = ConnectOptions::builder(&url)
+            .add_header("x-a", "a".repeat(LIMIT as usize))
+            .unwrap();
+        let request_size = SessionRequestProto::new(&url)
+            .unwrap()
+            .headers()
+            .field_section_size()
+            + "x-a".len()
+            + LIMIT as usize
+            + 32;
+
+        let (connected, (connection, request_stream)) =
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(client.connect(options), async {
+                    let connection = server.accept().await.unwrap().await.unwrap();
+                    let _control =
+                        open_control_stream(&connection, settings_with_limit(LIMIT)).await;
+                    let request_stream = connection.accept_bi().await;
+                    (connection, request_stream)
+                })
+            })
+            .await
+            .expect("the session request ends");
+
+        assert!(
+            matches!(
+                connected,
+                Err(ConnectingError::RequestTooLarge(HeadersTooLarge::PeerLimit {
+                    size,
+                    limit,
+                })) if size == request_size && limit == u64::from(LIMIT)
+            ),
+            "{connected:?}"
+        );
+        assert!(
+            request_stream.is_err(),
+            "the client opened a request stream"
+        );
+        assert_closed_with(&connection, ErrorCode::NoError).await;
+    }
+
+    #[tokio::test]
+    async fn response_larger_than_the_client_accepts_closes_the_connection() {
+        const LIMIT: u32 = 100;
+        let (server, certificate_chain) = server_with_handshake_timeout(None);
+        let status_size = SessionResponseProto::ok().headers().field_section_size();
+
+        // `:status` alone fits; with `x-a` it does not. Then a limit too small for `:status`.
+        let padding = "a".repeat(LIMIT as usize - status_size);
+        for (limit, headers) in [
+            (LIMIT, Headers::try_from_iter([("x-a", padding)]).unwrap()),
+            (status_size as u32 - 1, Headers::new()),
+        ] {
+            let size = status_size + headers.field_section_size();
+            let mut handshake =
+                PlainHandshake::start(&server, &certificate_chain, keep_alive()).await;
+            let _control =
+                open_control_stream(&handshake.connection, settings_with_limit(limit)).await;
+            let (_request, mut response) =
+                send_session_request(&handshake.connection, "https://localhost/").await;
+            let request = handshake.server_result().await.0.unwrap();
+
+            let accepted = tokio::time::timeout(Duration::from_secs(2), async {
+                if headers.is_empty() {
+                    request.accept().await
+                } else {
+                    request.accept_with_headers(headers).await
+                }
+            })
+            .await
+            .expect("accept ends");
+
+            assert_eq!(
+                accepted.err(),
+                Some(AcceptError::ResponseTooLarge(HeadersTooLarge::PeerLimit {
+                    size,
+                    limit: u64::from(limit),
+                }))
+            );
+            let read = tokio::time::timeout(Duration::from_secs(2), response.read_to_end(1024))
+                .await
+                .expect("the response stream ends");
+            assert!(read.is_err(), "{read:?}");
+            assert_eq!(
+                handshake.connection.close_reason(),
+                Some(quinn::ConnectionError::ApplicationClosed(
+                    quinn::ApplicationClose {
+                        error_code: H3_INTERNAL_ERROR,
+                        reason: Default::default(),
+                    }
+                ))
+            );
+        }
     }
 
     /// Names written in mixed case go on the wire in lower case, and both ends find them again

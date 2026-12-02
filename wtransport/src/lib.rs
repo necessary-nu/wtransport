@@ -88,6 +88,8 @@
 //! for the complete code.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs, clippy::doc_markdown)]
+// A link to an item behind a feature resolves only in builds with that feature.
+#![deny(rustdoc::broken_intra_doc_links)]
 
 /// Client and server configurations.
 pub mod config;

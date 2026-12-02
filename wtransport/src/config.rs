@@ -424,13 +424,21 @@ fn default_alpn(alpn_protocols: &mut Vec<Vec<u8>>) {
 ///   a TLS [`Identity`] for the server.
 /// - [`with_custom_tls`](ServerConfigBuilder::with_custom_tls): sets the TLS
 ///   server configuration manually.
-/// - [`with_custom_transport`](ServerConfigBuilder::with_custom_transport): sets the QUIC
-///   transport configuration manually (using default TLS).
-/// - [`with_custom_tls_and_transport`](ServerConfigBuilder::with_custom_tls_and_transport): sets both
-///   a custom TLS and QUIC transport configuration.
-/// - [`build_with_quic_config`](ServerConfigBuilder::build_with_quic_config): directly builds
-///   [`ServerConfig`] providing both TLS and QUIC transport configuration given by
-///   [`quic_config`](QuicServerConfig).
+#[cfg_attr(
+    feature = "quinn",
+    doc = " - [`with_custom_transport`](ServerConfigBuilder::with_custom_transport): sets the QUIC",
+    doc = "   transport configuration manually (using default TLS).",
+    doc = " - [`with_custom_tls_and_transport`](ServerConfigBuilder::with_custom_tls_and_transport):",
+    doc = "   sets both a custom TLS and QUIC transport configuration.",
+    doc = " - [`build_with_quic_config`](ServerConfigBuilder::build_with_quic_config): directly",
+    doc = "   builds [`ServerConfig`] providing both TLS and QUIC transport configuration given by",
+    doc = "   [`quic_config`](QuicServerConfig)."
+)]
+#[cfg_attr(
+    not(feature = "quinn"),
+    doc = " - With the `quinn` feature, `with_custom_transport`, `with_custom_tls_and_transport`",
+    doc = "   and `build_with_quic_config` take a QUIC configuration of the caller's."
+)]
 ///
 /// #### Examples:
 /// ```
@@ -1309,19 +1317,30 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
 ///   *some* certificates mapped to hashes. This can be used to connect to self signed
 ///   certificates securely, where the hash of the certificate is shared in advance
 ///   through some other mechanism (such as an invite link).
-/// - (**insecure**) [`with_no_cert_validation`](ClientConfigBuilder::with_no_cert_validation):
-///   configure to skip server certificate validation. This might be handy for testing purpose
-///   to accept *self-signed* certificate, but you should almost always prefer
-///   [`with_server_certificate_hashes`][cert_hashes] for that use case.
+#[cfg_attr(
+    feature = "dangerous-configuration",
+    doc = " - (**insecure**) [`with_no_cert_validation`](ClientConfigBuilder::with_no_cert_validation):",
+    doc = "   configure to skip server certificate validation. This might be handy for testing purpose",
+    doc = "   to accept *self-signed* certificate, but you should almost always prefer",
+    doc = "   [`with_server_certificate_hashes`][cert_hashes] for that use case."
+)]
 /// - [`with_custom_tls`](ClientConfigBuilder::with_custom_tls): sets the TLS client
 ///   configuration manually.
-/// - [`with_custom_transport`](ClientConfigBuilder::with_custom_transport): sets the QUIC
-///   transport configuration manually (using default TLS).
-/// - [`with_custom_tls_and_transport`](ClientConfigBuilder::with_custom_tls_and_transport): sets both
-///   a custom TLS and QUIC transport configuration.
-/// - [`build_with_quic_config`](ClientConfigBuilder::build_with_quic_config): directly builds
-///   [`ClientConfig`] providing both TLS and QUIC transport configuration given by
-///   [`quic_config`](QuicClientConfig).
+#[cfg_attr(
+    feature = "quinn",
+    doc = " - [`with_custom_transport`](ClientConfigBuilder::with_custom_transport): sets the QUIC",
+    doc = "   transport configuration manually (using default TLS).",
+    doc = " - [`with_custom_tls_and_transport`](ClientConfigBuilder::with_custom_tls_and_transport):",
+    doc = "   sets both a custom TLS and QUIC transport configuration.",
+    doc = " - [`build_with_quic_config`](ClientConfigBuilder::build_with_quic_config): directly",
+    doc = "   builds [`ClientConfig`] providing both TLS and QUIC transport configuration given by",
+    doc = "   [`quic_config`](QuicClientConfig)."
+)]
+#[cfg_attr(
+    not(feature = "quinn"),
+    doc = " - With the `quinn` feature, `with_custom_transport`, `with_custom_tls_and_transport`",
+    doc = "   and `build_with_quic_config` take a QUIC configuration of the caller's."
+)]
 ///
 /// Only one of these options can be selected during the client configuration process.
 ///

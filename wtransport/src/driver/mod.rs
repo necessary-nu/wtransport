@@ -802,8 +802,10 @@ mod tests {
             Driver::init(quic_connection.clone())
         };
 
-        // The worker's control stream reaching the client shows the worker has started.
-        client_connection.accept_uni().await.unwrap();
+        // The worker's control stream reaching the client shows the worker has started. It is
+        // held until the end: dropping it would stop the stream, and a worker that saw that
+        // before it was killed would close with H3_CLOSED_CRITICAL_STREAM instead.
+        let _control = client_connection.accept_uni().await.unwrap();
         worker_runtime.shutdown_background();
 
         assert_worker_end_reported(&driver, &quic_connection, &client_connection).await;

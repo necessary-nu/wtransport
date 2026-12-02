@@ -2187,6 +2187,39 @@ mod tests {
         }
     }
 
+    /// What the client is configured with is what it keeps, `None` included: a wait for a
+    /// silent server could not tell `None` from the 10 second default.
+    #[tokio::test]
+    async fn client_keeps_the_handshake_timeout_configured() {
+        let (server, certificate_chain) = plain_quic_server();
+
+        for configured in [None, Some(KEPT_DEADLINE)] {
+            let client = client_with_handshake_timeout(&certificate_chain, configured);
+            assert_eq!(client.side.handshake_timeout, configured);
+        }
+        let client = pinning_client(&certificate_chain);
+        assert_eq!(client.side.handshake_timeout, Some(Duration::from_secs(10)));
+
+        // And without a deadline, connect still waits for the answer once three times
+        // `DEADLINE` have passed since the server took the request.
+        let client = client_with_handshake_timeout(&certificate_chain, None);
+        let url = format!("https://{}/", server.local_addr().unwrap());
+        tokio::time::timeout(HANG_GUARD, async {
+            tokio::select! {
+                connected = client.connect(url) => panic!("connect ended: {connected:?}"),
+                _streams = async {
+                    let (connection, control, response, mut request) =
+                        accept_request_stream(&server).await;
+                    read_headers_frame_len(&mut request).await;
+                    tokio::time::sleep(3 * DEADLINE).await;
+                    (connection, control, response, request)
+                } => {}
+            }
+        })
+        .await
+        .expect("the server takes the request");
+    }
+
     #[tokio::test]
     async fn reloaded_handshake_timeout_applies_to_later_accepts() {
         let identity = Identity::self_signed(["localhost"]).unwrap();

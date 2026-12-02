@@ -323,11 +323,25 @@ fn create_sibling(
     use std::os::unix::fs::OpenOptionsExt;
 
     const ATTEMPTS: usize = 16;
+    // The temporary name starts with at most this many bytes of the target's name, which
+    // tells an operator what a leftover temporary file was for. The whole temporary name is
+    // then at most 54 bytes whatever the length of the target's name, well within the
+    // 255-byte limit of common file systems.
+    const NAME_PREFIX_MAX: usize = 32;
 
     let file_name = filepath.file_name().ok_or_else(|| {
         std::io::Error::new(ErrorKind::InvalidInput, "the path does not name a file")
     })?;
     let directory = filepath.parent().unwrap_or(Path::new(""));
+
+    // Some file systems refuse names that are not UTF-8, so the prefix is cut at a
+    // character boundary of a UTF-8 rendering of the name.
+    let file_name = file_name.to_string_lossy();
+    let mut prefix_len = file_name.len().min(NAME_PREFIX_MAX);
+    while !file_name.is_char_boundary(prefix_len) {
+        prefix_len -= 1;
+    }
+    let prefix = &file_name[..prefix_len];
 
     let mut attempt = 1;
     loop {
@@ -335,10 +349,7 @@ fn create_sibling(
         // for each instance, so concurrent writers, in this process or another, pick
         // different names.
         let suffix = std::collections::hash_map::RandomState::new().hash_one(attempt);
-        let mut temp_name = std::ffi::OsString::from(".");
-        temp_name.push(file_name);
-        temp_name.push(format!(".{suffix:016x}.tmp"));
-        let temp_path = directory.join(temp_name);
+        let temp_path = directory.join(format!(".{prefix}.{suffix:016x}.tmp"));
 
         let created = std::fs::OpenOptions::new()
             .write(true)
@@ -1908,6 +1919,44 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn names_up_to_the_file_name_limit_are_stored() {
+        let directory = temp_dir("long-names");
+        let key = PrivateKey::from_der_pkcs8(b"not-a-real-key".to_vec());
+        let certificate = Certificate::from_rustls_pki(CertificateDer::from(vec![1; 600]));
+        let chain = CertificateChain::single(certificate);
+
+        let mut names = Vec::new();
+        // A three-byte character, so that cutting the name at a byte count can split one.
+        for stem in ["k".repeat(251), "€".repeat(83)] {
+            let key_name = format!("{stem}.key");
+            let chain_name = format!("{stem}.crt");
+            assert!(key_name.len() <= 255 && chain_name.len() <= 255);
+
+            key.store_secret_pemfile(directory.0.join(&key_name))
+                .await
+                .unwrap();
+            chain
+                .store_pemfile(directory.0.join(&chain_name))
+                .await
+                .unwrap();
+
+            assert_eq!(
+                std::fs::read_to_string(directory.0.join(&key_name)).unwrap(),
+                key.to_secret_pem()
+            );
+            assert_eq!(
+                std::fs::read_to_string(directory.0.join(&chain_name)).unwrap(),
+                chain.as_slice()[0].to_pem()
+            );
+            names.extend([key_name, chain_name]);
+        }
+
+        names.sort();
+        assert_eq!(entries(&directory.0), names);
     }
 
     #[cfg(unix)]

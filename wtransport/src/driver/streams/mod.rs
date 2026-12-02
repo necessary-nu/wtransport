@@ -35,23 +35,31 @@ pub struct AlreadyStop;
 #[derive(Debug)]
 pub struct QuicSendStream {
     stream: quinn::SendStream,
-    reset_on_drop: bool,
+    reset_on_drop: Option<VarInt>,
 }
 
 impl QuicSendStream {
     fn new(stream: quinn::SendStream) -> Self {
         Self {
             stream,
-            reset_on_drop: false,
+            reset_on_drop: None,
         }
     }
 
-    /// Sets whether dropping this handle resets the stream with [`RESET_ON_DROP_CODE`]. If it
-    /// does not, quinn finishes the stream when it is dropped, so a peer cannot tell a writer that
-    /// gave up part way through a message from one that sent all of it.
+    /// Sets the code dropping this handle resets the stream with, or, with [`None`], that
+    /// dropping it does not reset it. quinn then finishes the stream when it is dropped, so a
+    /// peer cannot tell a writer that gave up part way through a message from one that sent all
+    /// of it.
+    #[inline(always)]
+    pub fn set_reset_on_drop_code(&mut self, code: Option<VarInt>) {
+        self.reset_on_drop = code;
+    }
+
+    /// Sets whether dropping this handle resets the stream with [`RESET_ON_DROP_CODE`] (see
+    /// [`set_reset_on_drop_code`](Self::set_reset_on_drop_code)).
     #[inline(always)]
     pub fn set_reset_on_drop(&mut self, reset_on_drop: bool) {
-        self.reset_on_drop = reset_on_drop;
+        self.set_reset_on_drop_code(reset_on_drop.then_some(RESET_ON_DROP_CODE));
     }
 
     #[inline(always)]
@@ -196,8 +204,8 @@ impl tokio::io::AsyncWrite for QuicSendStream {
 
 impl Drop for QuicSendStream {
     fn drop(&mut self) {
-        if self.reset_on_drop {
-            let _ = self.stream.reset(varint_w2q(RESET_ON_DROP_CODE));
+        if let Some(code) = self.reset_on_drop {
+            let _ = self.stream.reset(varint_w2q(code));
         }
     }
 }
@@ -343,10 +351,16 @@ pub mod biremote {
         Stream<(QuicSendStream, QuicRecvStream), stream_proto::biremote::StreamBiRemoteWT>;
 
     impl StreamBiRemoteQuic {
+        /// Accepts a bidirectional stream, whose reply half, until it is given another code or
+        /// none, is reset with `WEBTRANSPORT_SESSION_GONE` when it is dropped: a request that
+        /// nobody read never gets a reply that ends cleanly, empty or cut short.
         pub async fn accept_bi(quic_connection: &quinn::Connection) -> Option<Self> {
             let stream = quic_connection.accept_bi().await.ok()?;
+            let mut send = QuicSendStream::new(stream.0);
+            send.set_reset_on_drop_code(Some(ErrorCode::SessionGone.to_code()));
+
             Some(Self {
-                stream: (QuicSendStream::new(stream.0), QuicRecvStream::new(stream.1)),
+                stream: (send, QuicRecvStream::new(stream.1)),
                 proto: StreamProto::accept_bi(),
             })
         }
@@ -388,7 +402,11 @@ pub mod biremote {
             self.stream.0.id()
         }
 
-        pub fn into_session(self, session_request: SessionRequest) -> session::StreamSession {
+        /// The stream as a CONNECT stream, which dropping finishes: its end, clean, is how the
+        /// session ends when nothing else ends it first.
+        pub fn into_session(mut self, session_request: SessionRequest) -> session::StreamSession {
+            self.stream.0.set_reset_on_drop_code(None);
+
             session::StreamSession {
                 stream: self.stream,
                 proto: self.proto.into_session(session_request),
@@ -718,3 +736,86 @@ impl From<quinn::ReadError> for StreamReadError {
 pub mod connect;
 pub mod qpack;
 pub mod settings;
+
+#[cfg(all(test, feature = "self-signed"))]
+mod tests {
+    use super::biremote::StreamBiRemoteQuic;
+    use crate::driver::utils::varint_w2q;
+    use crate::stream::SendStream;
+    use crate::stream::RESET_ON_DROP_CODE;
+    use crate::test_utils::quic_connection_pair;
+    use crate::SessionId;
+    use crate::StreamId;
+    use crate::VarInt;
+    use std::time::Duration;
+    use wtransport_proto::error::ErrorCode;
+    use wtransport_proto::session::SessionRequest;
+
+    /// Has the client of a new connection send a request on a bidirectional stream, lets the
+    /// server accept it and do `handle` with it, and returns how the client then reads the
+    /// reply: its bytes, or the code it was reset with.
+    async fn reply_after(
+        handle: impl FnOnce(StreamBiRemoteQuic),
+    ) -> Result<Vec<u8>, quinn::VarInt> {
+        let (server, client) = quic_connection_pair(quinn::TransportConfig::default()).await;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (mut request, mut reply) = client.open_bi().await.unwrap();
+            request.write_all(b"POST DEBIT 100.00").await.unwrap();
+            request.finish().unwrap();
+
+            handle(StreamBiRemoteQuic::accept_bi(&server).await.unwrap());
+
+            match reply.read_to_end(usize::MAX).await {
+                Ok(reply) => Ok(reply),
+                Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code))) => Err(code),
+                Err(error) => panic!("the connection stays open: {error}"),
+            }
+        })
+        .await
+        .expect("the reply ends")
+    }
+
+    fn session_id() -> SessionId {
+        SessionId::try_from_session_stream(StreamId::new(VarInt::from_u32(0))).unwrap()
+    }
+
+    #[tokio::test]
+    async fn reply_half_the_driver_drops_is_reset_with_session_gone() {
+        let session_gone = Err(varint_w2q(ErrorCode::SessionGone.to_code()));
+
+        assert_eq!(reply_after(drop).await, session_gone);
+        assert_eq!(
+            reply_after(|stream| drop(stream.upgrade())).await,
+            session_gone
+        );
+
+        let as_webtransport = |stream: StreamBiRemoteQuic| {
+            drop(stream.upgrade().upgrade(session_id()));
+        };
+        assert_eq!(reply_after(as_webtransport).await, session_gone);
+    }
+
+    #[tokio::test]
+    async fn reply_half_the_application_drops_is_reset_with_its_code() {
+        let accepted = |stream: StreamBiRemoteQuic| {
+            let (send, _recv) = stream.upgrade().upgrade(session_id()).into_stream();
+            drop(SendStream::new(send));
+        };
+
+        assert_eq!(
+            reply_after(accepted).await,
+            Err(varint_w2q(RESET_ON_DROP_CODE))
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_stream_dropped_ends_cleanly() {
+        let session = |stream: StreamBiRemoteQuic| {
+            let request = SessionRequest::new("https://localhost/").unwrap();
+            drop(stream.upgrade().into_session(request));
+        };
+
+        assert_eq!(reply_after(session).await, Ok(Vec::new()));
+    }
+}

@@ -2222,15 +2222,40 @@ pub trait DnsLookupFuture: Future<Output = std::io::Result<Option<SocketAddr>>> 
 
 impl<F> DnsLookupFuture for F where F: Future<Output = std::io::Result<Option<SocketAddr>>> + Send {}
 
+/// Future resolving domain name to every IP address it has.
+///
+/// See [`DnsResolver::resolve_all`].
+pub trait DnsLookupAllFuture: Future<Output = std::io::Result<Vec<SocketAddr>>> + Send {}
+
+impl<F> DnsLookupAllFuture for F where F: Future<Output = std::io::Result<Vec<SocketAddr>>> + Send {}
+
 /// A trait for asynchronously resolving domain names to IP addresses using DNS.
+///
+/// [`Endpoint::connect`](crate::Endpoint::connect) calls
+/// [`resolve_all`](Self::resolve_all), and connects to the first address it returns of an
+/// address family the client's socket can send to: an IPv4 socket cannot send to IPv6
+/// addresses, nor an IPv6 socket that is IPv6-only to IPv4 ones. If none is, it uses the first
+/// address, and the connection fails.
 pub trait DnsResolver: Debug {
     /// Resolves a domain name to one IP address.
     fn resolve(&self, host: &str) -> Pin<Box<dyn DnsLookupFuture>>;
+
+    /// Resolves a domain name to every IP address it has, in the order to prefer them.
+    ///
+    /// The default returns the one address [`resolve`](Self::resolve) gives, which may be of
+    /// a family the client's socket cannot send to while the name has addresses of the other.
+    fn resolve_all(&self, host: &str) -> Pin<Box<dyn DnsLookupAllFuture>> {
+        let lookup = self.resolve(host);
+
+        Box::pin(async move { Ok(lookup.await?.into_iter().collect()) })
+    }
 }
 
 /// A DNS resolver implementation using the *Tokio* asynchronous runtime.
 ///
-/// Internally, it uses [`tokio::net::lookup_host`].
+/// Internally, it uses [`tokio::net::lookup_host`], whose first address
+/// [`resolve`](DnsResolver::resolve) returns, and all of whose addresses, in the order the
+/// system resolver gives them, [`resolve_all`](DnsResolver::resolve_all) does.
 #[derive(Default)]
 pub struct TokioDnsResolver;
 
@@ -2239,6 +2264,12 @@ impl DnsResolver for TokioDnsResolver {
         let host = host.to_string();
 
         Box::pin(async move { Ok(tokio::net::lookup_host(host).await?.next()) })
+    }
+
+    fn resolve_all(&self, host: &str) -> Pin<Box<dyn DnsLookupAllFuture>> {
+        let host = host.to_string();
+
+        Box::pin(async move { Ok(tokio::net::lookup_host(host).await?.collect()) })
     }
 }
 
@@ -2461,6 +2492,41 @@ mod tests {
     async fn is_pending(future: impl Future) -> bool {
         let mut future = std::pin::pin!(future);
         std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx).is_pending())).await
+    }
+
+    #[tokio::test]
+    async fn tokio_resolver_gives_every_address_of_a_name() {
+        let expected: Vec<SocketAddr> = tokio::net::lookup_host("localhost:4433")
+            .await
+            .unwrap()
+            .collect();
+
+        let resolved = TokioDnsResolver
+            .resolve_all("localhost:4433")
+            .await
+            .unwrap();
+        assert_eq!(resolved, expected);
+
+        let first = TokioDnsResolver.resolve("localhost:4433").await.unwrap();
+        assert_eq!(first, expected.first().copied());
+    }
+
+    #[derive(Debug)]
+    struct OneAddressResolver;
+
+    impl DnsResolver for OneAddressResolver {
+        fn resolve(&self, _host: &str) -> Pin<Box<dyn DnsLookupFuture>> {
+            Box::pin(async { Ok(Some(SocketAddr::from(([192, 0, 2, 1], 4433)))) })
+        }
+    }
+
+    #[tokio::test]
+    async fn resolver_without_resolve_all_gives_its_one_address() {
+        let resolved = OneAddressResolver.resolve_all("example.com:4433").await;
+        assert_eq!(
+            resolved.unwrap(),
+            [SocketAddr::from(([192, 0, 2, 1], 4433))]
+        );
     }
 
     #[test]

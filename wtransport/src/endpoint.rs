@@ -63,6 +63,7 @@ pub mod endpoint_side {
         pub(super) dns_resolver: Arc<dyn DnsResolver + Send + Sync>,
         pub(super) handshake_timeout: Option<Duration>,
         pub(super) receive_options: ReceiveOptions,
+        pub(super) reach: Reach,
     }
 }
 
@@ -248,6 +249,7 @@ impl Endpoint<endpoint_side::Client> {
         let endpoint_config = client_config.endpoint_config;
         let quic_config = client_config.quic_config;
         let socket = client_config.bind_address_config.bind_socket()?;
+        let reach = Reach::of(&socket)?;
         let runtime = Arc::new(TokioRuntime);
 
         let mut endpoint = quinn::Endpoint::new(endpoint_config, None, socket, runtime)?;
@@ -260,6 +262,7 @@ impl Endpoint<endpoint_side::Client> {
                 dns_resolver: client_config.dns_resolver,
                 handshake_timeout: client_config.handshake_timeout,
                 receive_options: receive_options(client_config.accept_upper_case_header_names),
+                reach,
             },
         })
     }
@@ -277,7 +280,9 @@ impl Endpoint<endpoint_side::Client> {
     ///   The URL can specify either an IP address or a hostname.
     ///   When specifying a hostname, the method will internally perform DNS resolution,
     ///   configured with
-    ///   [`ClientConfigBuilder::dns_resolver`](crate::config::ClientConfigBuilder::dns_resolver).
+    ///   [`ClientConfigBuilder::dns_resolver`](crate::config::ClientConfigBuilder::dns_resolver),
+    ///   and connect to the first address of a family the client's socket can send to (see
+    ///   [`DnsResolver`]).
     ///
     /// # Examples
     ///
@@ -381,12 +386,16 @@ impl Endpoint<endpoint_side::Client> {
 
         let (socket_address, server_name) = match host {
             Host::Domain(domain) => {
-                let socket_address = self
+                let socket_addresses = self
                     .side
                     .dns_resolver
-                    .resolve(&format!("{domain}:{port}"))
+                    .resolve_all(&format!("{domain}:{port}"))
                     .await
-                    .map_err(ConnectingError::DnsLookup)?
+                    .map_err(ConnectingError::DnsLookup)?;
+                let socket_address = self
+                    .side
+                    .reach
+                    .choose(&socket_addresses)
                     .ok_or(ConnectingError::DnsNotFound)?;
 
                 (socket_address, domain.to_string())
@@ -554,7 +563,9 @@ impl ConnectOptions {
     ///   The URL can specify either an IP address or a hostname.
     ///   When specifying a hostname, the method will internally perform DNS resolution,
     ///   configured with
-    ///   [`ClientConfigBuilder::dns_resolver`](crate::config::ClientConfigBuilder::dns_resolver).
+    ///   [`ClientConfigBuilder::dns_resolver`](crate::config::ClientConfigBuilder::dns_resolver),
+    ///   and connect to the first address of a family the client's socket can send to (see
+    ///   [`DnsResolver`]).
     pub fn builder<S>(url: S) -> ConnectRequestBuilder
     where
         S: ToString,
@@ -1339,6 +1350,44 @@ where
     }
 }
 
+/// The address families a client's socket can send to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    Ipv4,
+    Ipv6,
+    Both,
+}
+
+impl Reach {
+    /// The families `socket` can send to: those of its address, and IPv4 too for an IPv6
+    /// socket that is not IPv6-only, through IPv4-mapped addresses.
+    fn of(socket: &std::net::UdpSocket) -> std::io::Result<Self> {
+        Ok(match socket.local_addr()? {
+            SocketAddr::V4(_) => Reach::Ipv4,
+            SocketAddr::V6(_) if socket2::SockRef::from(socket).only_v6()? => Reach::Ipv6,
+            SocketAddr::V6(_) => Reach::Both,
+        })
+    }
+
+    fn reaches(self, socket_address: &SocketAddr) -> bool {
+        match self {
+            Reach::Ipv4 => socket_address.is_ipv4(),
+            Reach::Ipv6 => socket_address.is_ipv6(),
+            Reach::Both => true,
+        }
+    }
+
+    /// The first of `socket_addresses` this reaches, or else the first, which quinn then
+    /// refuses or fails to reach.
+    fn choose(self, socket_addresses: &[SocketAddr]) -> Option<SocketAddr> {
+        socket_addresses
+            .iter()
+            .find(|socket_address| self.reaches(socket_address))
+            .or(socket_addresses.first())
+            .copied()
+    }
+}
+
 /// How far a handshake has got, kept apart from the handshake's future so that it outlives the
 /// future when the deadline drops it.
 #[derive(Default)]
@@ -1369,7 +1418,9 @@ impl HandshakeProgress {
 #[cfg(all(test, feature = "self-signed"))]
 mod tests {
     use super::*;
+    use crate::config::DnsLookupAllFuture;
     use crate::config::DnsLookupFuture;
+    use crate::config::TokioDnsResolver;
     use crate::test_utils::open_client_control_stream;
     use crate::test_utils::plain_quic_client;
     use crate::test_utils::quic_connection_pair;
@@ -1755,6 +1806,113 @@ mod tests {
                 matches!(connected, Err(ConnectingError::InvalidQuicConfig(_))),
                 "{connected:?}"
             );
+        }
+    }
+
+    #[test]
+    fn address_chosen_is_the_first_the_socket_reaches() {
+        let ipv4 = SocketAddr::from(([127, 0, 0, 1], 4433));
+        let ipv6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 4433));
+
+        for (reach, addresses, expected) in [
+            (Reach::Ipv4, vec![ipv6, ipv4], Some(ipv4)),
+            (Reach::Ipv6, vec![ipv4, ipv6], Some(ipv6)),
+            (Reach::Both, vec![ipv6, ipv4], Some(ipv6)),
+            (Reach::Both, vec![ipv4, ipv6], Some(ipv4)),
+            (Reach::Ipv4, vec![ipv6], Some(ipv6)),
+            (Reach::Ipv4, vec![], None),
+        ] {
+            assert_eq!(
+                reach.choose(&addresses),
+                expected,
+                "{reach:?} {addresses:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reach_is_that_of_the_socket() {
+        use crate::config::BindAddressConfig;
+        use crate::config::Ipv6DualStackConfig;
+        use std::net::Ipv6Addr;
+        use std::net::SocketAddrV6;
+
+        let socket = BindAddressConfig::from(loopback()).bind_socket().unwrap();
+        assert_eq!(Reach::of(&socket).unwrap(), Reach::Ipv4);
+
+        let unspecified_v6 = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0);
+        for (dual_stack, expected) in [
+            (Ipv6DualStackConfig::Deny, Reach::Ipv6),
+            (Ipv6DualStackConfig::Allow, Reach::Both),
+        ] {
+            // A host without IPv6 has nothing to check.
+            let Ok(socket) = BindAddressConfig::AddressV6(unspecified_v6, dual_stack).bind_socket()
+            else {
+                return;
+            };
+            assert_eq!(Reach::of(&socket).unwrap(), expected);
+        }
+    }
+
+    /// Resolves every name to the IPv6 loopback address, then the IPv4 one, as some systems
+    /// resolve `localhost`.
+    #[derive(Debug)]
+    struct Ipv6FirstResolver;
+
+    impl DnsResolver for Ipv6FirstResolver {
+        fn resolve(&self, host: &str) -> Pin<Box<dyn DnsLookupFuture>> {
+            let lookup = self.resolve_all(host);
+            Box::pin(async move { Ok(lookup.await?.into_iter().next()) })
+        }
+
+        fn resolve_all(&self, host: &str) -> Pin<Box<dyn DnsLookupAllFuture>> {
+            let port = host
+                .rsplit_once(':')
+                .and_then(|(_, port)| port.parse::<u16>().ok());
+            Box::pin(async move {
+                let port = port.ok_or_else(|| std::io::Error::other("no port"))?;
+                Ok(vec![
+                    SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
+                    SocketAddr::from(([127, 0, 0, 1], port)),
+                ])
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv4_client_connects_to_the_ipv4_address_of_a_name() {
+        let (server, certificate_chain) = server_with_handshake_timeout(None);
+        let port = server.local_addr().unwrap().port();
+        let url = format!("https://localhost:{port}/");
+        let client = |resolver: Arc<dyn DnsResolver + Send + Sync>| {
+            let mut config = ClientConfig::builder()
+                .with_bind_address(loopback())
+                .with_server_certificate_hashes([certificate_chain.as_slice()[0].hash()])
+                .build();
+            config.dns_resolver = resolver;
+            Endpoint::client(config).unwrap()
+        };
+
+        let mut resolvers: Vec<Arc<dyn DnsResolver + Send + Sync>> =
+            vec![Arc::new(Ipv6FirstResolver)];
+        // The default resolver, where the system resolves `localhost` to an IPv4 address.
+        let localhost = tokio::net::lookup_host(("localhost", port)).await.unwrap();
+        if localhost.into_iter().any(|address| address.is_ipv4()) {
+            resolvers.push(Arc::new(TokioDnsResolver));
+        }
+
+        for resolver in resolvers {
+            let client = client(resolver);
+            let (connected, accepted) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(client.connect(url.as_str()), async {
+                    server.accept().await.unwrap().await.unwrap().accept().await
+                })
+            })
+            .await
+            .expect("the client connects to the IPv4 address");
+
+            connected.unwrap();
+            accepted.unwrap();
         }
     }
 

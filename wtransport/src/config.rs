@@ -1227,8 +1227,9 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
 /// The following options are mutually exclusive:
 ///
 /// - [`with_native_certs`](ClientConfigBuilder::with_native_certs): configures to use
-///   root certificates found in the platform's native certificate store. This is the *default*
-///   configuration as it uses root store installed on the current machine.
+///   root certificates found in the platform's native certificate store, or in the files the
+///   `SSL_CERT_FILE` and `SSL_CERT_DIR` environment variables name if either is set. This is
+///   the *default* configuration as it uses root store installed on the current machine.
 /// - [`with_server_certificate_hashes`][cert_hashes]: configures the client to accept
 ///   *some* certificates mapped to hashes. This can be used to connect to self signed
 ///   certificates securely, where the hash of the certificate is shared in advance
@@ -1373,6 +1374,9 @@ impl ClientConfig {
 }
 
 impl Default for ClientConfig {
+    /// A client configuration bound to any address that trusts the root certificates
+    /// [`with_native_certs`](ClientConfigBuilder::with_native_certs) loads, which are the files
+    /// `SSL_CERT_FILE` and `SSL_CERT_DIR` name instead of the platform's store if either is set.
     fn default() -> Self {
         ClientConfig::builder()
             .with_bind_default()
@@ -1467,6 +1471,16 @@ impl ClientConfigBuilder<states::WantsRootStore> {
     /// ensuring that your client can trust certificates signed by well-known authorities.
     ///
     /// It configures safe default TLS configuration.
+    ///
+    /// # Environment variables
+    ///
+    /// If `SSL_CERT_FILE` or `SSL_CERT_DIR` is set, the root certificates are loaded only from
+    /// the PEM file and the directories they name, and the system's store is not consulted
+    /// (see [`build_native_cert_store`]). A variable left over in the environment therefore
+    /// decides what the client trusts: one that names a narrower bundle, or a file that is
+    /// missing or unreadable, leaves fewer or no root certificates, and every connection to a
+    /// server outside them fails certificate verification, while one that names a wider bundle
+    /// widens what the client trusts. This method does not fail in either case.
     pub fn with_native_certs(self) -> ClientConfigBuilder<states::WantsTransportConfigClient> {
         use crate::tls::client::build_default_tls_config;
 

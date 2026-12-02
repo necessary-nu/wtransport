@@ -30,9 +30,9 @@ use wtransport_proto::stream_header::StreamHeader;
 /// A writer that is cancelled part way through a message (a timeout, an aborted task, an early
 /// return through `?`) therefore cannot pass a truncated message off as a complete one.
 ///
-/// Dropping does nothing more once [`finish`](Self::finish) has been called, the stream has been
-/// shut down through [`AsyncWrite::poll_shutdown`](tokio::io::AsyncWrite::poll_shutdown) (as
-/// [`AsyncWriteExt::shutdown`](tokio::io::AsyncWriteExt::shutdown) does), it has been
+/// Dropping does nothing more once a [`finish`](Self::finish) future has been polled, the stream
+/// has been shut down through [`AsyncWrite::poll_shutdown`](tokio::io::AsyncWrite::poll_shutdown)
+/// (as [`AsyncWriteExt::shutdown`](tokio::io::AsyncWriteExt::shutdown) does), it has been
 /// [reset](Self::reset), or the underlying QUIC stream has been reached through
 /// `quic_stream_mut`.
 ///
@@ -68,19 +68,28 @@ impl SendStream {
         self.stream.write_all(buf).await
     }
 
-    /// Shuts down the send stream gracefully.
+    /// Shuts down the send stream gracefully, then waits for the peer to acknowledge it.
     ///
-    /// The stream is finished when this method is called, before the returned future is first
-    /// polled: the peer reads every byte written so far and then a clean end of the stream. No new
-    /// data may be written afterwards.
+    /// The stream is finished when the returned future is first polled: from then on the peer
+    /// reads every byte written so far and then a clean end of the stream, no new data may be
+    /// written, and dropping this `SendStream` no longer resets it. Dropping the future after
+    /// that first poll does not undo the finish.
     ///
-    /// The returned future completes when the peer has acknowledged all sent data, retransmitting
-    /// data as needed. Dropping it early does not undo the finish, and the stream is not reset
-    /// when it is dropped (see [Ending the stream](Self#ending-the-stream)).
-    pub fn finish(&mut self) -> impl Future<Output = Result<(), StreamWriteError>> + '_ {
+    /// A future that is never polled changes nothing: the stream stays open and is still reset
+    /// when dropped (see [Ending the stream](Self#ending-the-stream)). This keeps
+    /// `stream.finish()` harmless in a disabled branch of a `tokio::select!` loop, whose future
+    /// the macro builds on every pass without polling it.
+    ///
+    /// The future completes once the peer has acknowledged all sent data, retransmitting data as
+    /// needed. [`AsyncWriteExt::shutdown`](tokio::io::AsyncWriteExt::shutdown) finishes the
+    /// stream in the same way but does not wait for that acknowledgement.
+    ///
+    /// Returns [`StreamWriteError::Stopped`] if the peer stops the stream before acknowledging
+    /// all of its data, and [`StreamWriteError::NotConnected`] if the connection is lost first.
+    pub async fn finish(&mut self) -> Result<(), StreamWriteError> {
         self.stream.queue_finish();
         self.reset_on_drop = false;
-        self.stream.finished()
+        self.stream.finished().await
     }
 
     /// Returns the [`StreamId`] associated.
@@ -465,6 +474,12 @@ mod tests {
             .expect("completes in time")
     }
 
+    /// Polls `future` exactly once, then drops it.
+    async fn poll_once<F: Future>(future: F) -> Poll<F::Output> {
+        let mut future = std::pin::pin!(future);
+        std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
+    }
+
     async fn open_uni(connection: &Connection) -> SendStream {
         within(connection.open_uni()).await.unwrap().await.unwrap()
     }
@@ -536,12 +551,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_stream_is_finished_when_finish_is_called() {
+    async fn send_stream_is_finished_when_finish_is_first_polled() {
         let (server, client) = session_pair(None, None).await;
 
         let mut stream = open_uni(&client).await;
         stream.write_all(MESSAGE).await.unwrap();
+        let _ = poll_once(stream.finish()).await;
+
+        let mut received = within(server.accept_uni()).await.unwrap();
+        assert_eq!(read_to_end(&mut received).await, (MESSAGE.to_vec(), Ok(())));
+        drop(stream);
+    }
+
+    #[tokio::test]
+    async fn finish_future_never_polled_changes_nothing() {
+        let (server, client) = session_pair(None, None).await;
+
+        let mut stream = open_uni(&client).await;
+        stream.write_all(TRUNCATED).await.unwrap();
+
+        let mut received_stream = within(server.accept_uni()).await.unwrap();
+        let mut received = [0; TRUNCATED.len()];
+        within(received_stream.read_exact(&mut received))
+            .await
+            .unwrap();
+
         drop(stream.finish());
+        drop(stream);
+
+        assert_eq!(
+            read_to_end(&mut received_stream).await,
+            (Vec::new(), Err(reset_on_drop()))
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_in_a_disabled_select_branch_does_not_end_the_stream() {
+        let (server, client) = session_pair(None, None).await;
+
+        let (chunks, mut queue) = tokio::sync::mpsc::channel(2);
+        chunks.send(&MESSAGE[..5]).await.unwrap();
+        chunks.send(&MESSAGE[5..]).await.unwrap();
+        drop(chunks);
+
+        let mut stream = open_uni(&client).await;
+        let mut done = false;
+        let sent = within(async {
+            loop {
+                tokio::select! {
+                    chunk = queue.recv(), if !done => match chunk {
+                        Some(chunk) => stream.write_all(chunk).await?,
+                        None => done = true,
+                    },
+                    result = stream.finish(), if done => return result,
+                }
+            }
+        })
+        .await;
+        assert_eq!(sent, Ok(()));
         drop(stream);
 
         let mut stream = within(server.accept_uni()).await.unwrap();

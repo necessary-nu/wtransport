@@ -428,6 +428,17 @@ impl Connection {
     /// estimate. The peer can also enforce an arbitrarily small fixed limit, but if the peer's
     /// limit is large this is guaranteed to be a little over a kilobyte at minimum.
     ///
+    /// # Peers with a small datagram buffer
+    ///
+    /// The size returned keeps within the limit the peer advertises. A quinn peer advertises its
+    /// whole `datagram_receive_buffer_size` (up to 65,535 bytes) as that limit, but refuses any
+    /// datagram larger than the buffer less 32 bytes (on 64-bit targets), and closes the whole
+    /// connection with `PROTOCOL_VIOLATION` for one. When such a peer's buffer, rather than the
+    /// path MTU, sets the size returned, as a buffer below about 1,500 bytes does, a datagram of
+    /// that size closes the connection: the largest the peer accepts is 23 bytes smaller. With
+    /// quinn's default buffer of 1,250,000 bytes the path MTU sets the size, and the peer accepts
+    /// datagrams of the size returned.
+    ///
     /// Not necessarily the maximum size of received datagrams.
     #[inline(always)]
     pub fn max_datagram_size(&self) -> Option<usize> {
@@ -554,10 +565,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn datagram_of_max_datagram_size_reaches_a_default_peer() {
+        let (server_connection, client_connection) = session_pair(None, None).await;
+
+        for (sender, receiver) in [
+            (&server_connection, &client_connection),
+            (&client_connection, &server_connection),
+        ] {
+            let size = sender.max_datagram_size().unwrap();
+            let payload: Vec<u8> = (0..size).map(|index| index as u8).collect();
+            sender.send_datagram(&payload).unwrap();
+
+            let datagram =
+                tokio::time::timeout(Duration::from_secs(2), receiver.receive_datagram())
+                    .await
+                    .expect("the datagram arrives")
+                    .unwrap();
+            assert_eq!(*datagram, payload[..]);
+        }
+
+        assert_eq!(server_connection.quic_connection.close_reason(), None);
+        assert_eq!(client_connection.quic_connection.close_reason(), None);
+    }
+
+    #[tokio::test]
     async fn max_datagram_size_leaves_room_for_session_header() {
         // The client advertises its datagram receive buffer as its max_datagram_frame_size.
         // quinn keeps 9 bytes of that limit for the DATAGRAM frame's own header, and the
-        // session ID of the first session takes 1 more.
+        // session ID of the first session takes 1 more. These sizes are what is reported,
+        // not what a quinn client with such a buffer accepts (see max_datagram_size).
         for (peer_limit, expected) in [(1, None), (9, None), (10, Some(0)), (64, Some(54))] {
             let mut client_transport = quinn::TransportConfig::default();
             client_transport.datagram_receive_buffer_size(Some(peer_limit));

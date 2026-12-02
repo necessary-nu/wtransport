@@ -823,6 +823,16 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     /// state in proportion to the stream limits when it is created. Connections get the whole
     /// receive window from the start, not only once their session is accepted.
     ///
+    /// # Datagrams
+    ///
+    /// quinn advertises the `datagram_receive_buffer_size` of `quic_transport_config`, up to
+    /// 65,535 bytes, as the largest datagram this endpoint takes, but refuses one larger than
+    /// that buffer less 32 bytes (on 64-bit targets), and closes the connection for it. Below
+    /// about 1,500 bytes, a peer that keeps to the advertised limit, as
+    /// [`Connection::max_datagram_size`](crate::Connection::max_datagram_size) does, can
+    /// therefore close the connection with a datagram: keep the buffer at least 32 bytes larger
+    /// than the largest datagram the peer may send.
+    ///
     /// # Errors
     ///
     /// Returns an [`InvalidIdentity`] error if the certificate chain and private key of
@@ -898,6 +908,16 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     /// state in proportion to the stream limits when it is created. Connections get the whole
     /// receive window from the start, not only once their session is accepted.
     ///
+    /// # Datagrams
+    ///
+    /// quinn advertises the `datagram_receive_buffer_size` of `quic_transport_config`, up to
+    /// 65,535 bytes, as the largest datagram this endpoint takes, but refuses one larger than
+    /// that buffer less 32 bytes (on 64-bit targets), and closes the connection for it. Below
+    /// about 1,500 bytes, a peer that keeps to the advertised limit, as
+    /// [`Connection::max_datagram_size`](crate::Connection::max_datagram_size) does, can
+    /// therefore close the connection with a datagram: keep the buffer at least 32 bytes larger
+    /// than the largest datagram the peer may send.
+    ///
     /// # ALPN
     ///
     /// If `tls_config` has no [`alpn_protocols`](rustls::ServerConfig::alpn_protocols), they
@@ -948,6 +968,16 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     /// [`receive_window`](ServerConfigBuilder::receive_window)). Each connection also allocates
     /// state in proportion to the stream limits when it is created. Connections get the whole
     /// receive window from the start, not only once their session is accepted.
+    ///
+    /// # Datagrams
+    ///
+    /// quinn advertises the `datagram_receive_buffer_size` of the transport configuration of
+    /// `quic_config`, up to 65,535 bytes, as the largest datagram this endpoint takes, but
+    /// refuses one larger than that buffer less 32 bytes (on 64-bit targets), and closes the
+    /// connection for it. Below about 1,500 bytes, a peer that keeps to the advertised limit, as
+    /// [`Connection::max_datagram_size`](crate::Connection::max_datagram_size) does, can
+    /// therefore close the connection with a datagram: keep the buffer at least 32 bytes larger
+    /// than the largest datagram the peer may send.
     ///
     /// # Handshake timeout
     ///
@@ -1704,6 +1734,16 @@ impl ClientConfigBuilder<states::WantsRootStore> {
     /// [`receive_window`](ClientConfigBuilder::receive_window)). Each connection also allocates
     /// state in proportion to the stream limits when it is created.
     ///
+    /// # Datagrams
+    ///
+    /// quinn advertises the `datagram_receive_buffer_size` of `quic_transport_config`, up to
+    /// 65,535 bytes, as the largest datagram this endpoint takes, but refuses one larger than
+    /// that buffer less 32 bytes (on 64-bit targets), and closes the connection for it. Below
+    /// about 1,500 bytes, a peer that keeps to the advertised limit, as
+    /// [`Connection::max_datagram_size`](crate::Connection::max_datagram_size) does, can
+    /// therefore close the connection with a datagram: keep the buffer at least 32 bytes larger
+    /// than the largest datagram the peer may send.
+    ///
     /// # Example
     ///
     /// ```
@@ -1766,6 +1806,16 @@ impl ClientConfigBuilder<states::WantsRootStore> {
     /// [`receive_window`](ClientConfigBuilder::receive_window)). Each connection also allocates
     /// state in proportion to the stream limits when it is created.
     ///
+    /// # Datagrams
+    ///
+    /// quinn advertises the `datagram_receive_buffer_size` of `quic_transport_config`, up to
+    /// 65,535 bytes, as the largest datagram this endpoint takes, but refuses one larger than
+    /// that buffer less 32 bytes (on 64-bit targets), and closes the connection for it. Below
+    /// about 1,500 bytes, a peer that keeps to the advertised limit, as
+    /// [`Connection::max_datagram_size`](crate::Connection::max_datagram_size) does, can
+    /// therefore close the connection with a datagram: keep the buffer at least 32 bytes larger
+    /// than the largest datagram the peer may send.
+    ///
     /// # ALPN
     ///
     /// If `tls_config` has no [`alpn_protocols`](rustls::ClientConfig::alpn_protocols), they
@@ -1815,6 +1865,16 @@ impl ClientConfigBuilder<states::WantsRootStore> {
     /// limits times the stream receive window (see
     /// [`receive_window`](ClientConfigBuilder::receive_window)). Each connection also allocates
     /// state in proportion to the stream limits when it is created.
+    ///
+    /// # Datagrams
+    ///
+    /// quinn advertises the `datagram_receive_buffer_size` of the transport configuration of
+    /// `quic_config`, up to 65,535 bytes, as the largest datagram this endpoint takes, but
+    /// refuses one larger than that buffer less 32 bytes (on 64-bit targets), and closes the
+    /// connection for it. Below about 1,500 bytes, a peer that keeps to the advertised limit, as
+    /// [`Connection::max_datagram_size`](crate::Connection::max_datagram_size) does, can
+    /// therefore close the connection with a datagram: keep the buffer at least 32 bytes larger
+    /// than the largest datagram the peer may send.
     ///
     /// # Handshake timeout
     ///

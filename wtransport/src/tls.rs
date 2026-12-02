@@ -1904,8 +1904,164 @@ mod tests {
         }
     }
 
+    /// [`build_native_cert_store`] reads `SSL_CERT_FILE` and `SSL_CERT_DIR`. Setting them in
+    /// this process would race with every other test that reads the environment, so each
+    /// case runs [`probe`](native_cert_store::probe) in a child process of this test binary,
+    /// given the case's variables.
+    #[cfg(feature = "self-signed")]
+    mod native_cert_store {
+        use super::*;
+        use std::ffi::OsStr;
+        use std::ffi::OsString;
+
+        const PROBE: &str = "tls::tests::native_cert_store::probe";
+        const PROBE_MARKER: &str = "WTRANSPORT_TEST_NATIVE_CERT_STORE_PROBE";
+        const REPORT_PREFIX: &str = "native-cert-store-probe: ";
+        const FILE_VAR: &str = "SSL_CERT_FILE";
+        const DIR_VAR: &str = "SSL_CERT_DIR";
+
+        /// What [`probe`] saw in the child process.
+        #[derive(Debug)]
+        struct Report {
+            roots: usize,
+            environment_changed: bool,
+        }
+
+        /// Runs [`probe`] in a child process whose `SSL_CERT_FILE` and `SSL_CERT_DIR` are
+        /// `file` and `dir`, or unset for `None`.
+        fn run_probe(file: Option<&OsStr>, dir: Option<&OsStr>) -> Report {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([PROBE, "--exact", "--ignored", "--nocapture"])
+                .env(PROBE_MARKER, "1")
+                .env_remove(FILE_VAR)
+                .env_remove(DIR_VAR);
+            if let Some(file) = file {
+                command.env(FILE_VAR, file);
+            }
+            if let Some(dir) = dir {
+                command.env(DIR_VAR, dir);
+            }
+
+            let output = command.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stdout}\n{stderr}");
+
+            let lines = stdout
+                .lines()
+                .filter_map(|line| line.strip_prefix(REPORT_PREFIX))
+                .collect::<Vec<_>>();
+            let value = |key: &str| {
+                lines
+                    .iter()
+                    .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+                    .unwrap_or_else(|| panic!("the probe did not report {key}:\n{stdout}"))
+            };
+
+            Report {
+                roots: value("roots").parse().unwrap(),
+                environment_changed: value("environment-changed").parse().unwrap(),
+            }
+        }
+
+        /// Builds the native certificate store with the environment the parent test set, and
+        /// prints what it saw for [`run_probe`].
+        #[test]
+        #[ignore = "run in a child process by the other tests of this module"]
+        fn probe() {
+            use std::sync::atomic::AtomicBool;
+            use std::sync::atomic::Ordering;
+
+            if std::env::var_os(PROBE_MARKER).is_none() {
+                return;
+            }
+
+            fn variables() -> [Option<OsString>; 2] {
+                [std::env::var_os(FILE_VAR), std::env::var_os(DIR_VAR)]
+            }
+
+            fn environment() -> Vec<(OsString, OsString)> {
+                let mut variables = std::env::vars_os().collect::<Vec<_>>();
+                variables.sort();
+                variables
+            }
+
+            let before = environment();
+            let watched = variables();
+
+            // Catches a change that is undone before the call returns.
+            let done = Arc::new(AtomicBool::new(false));
+            let watcher = std::thread::spawn({
+                let done = done.clone();
+                let watched = watched.clone();
+                move || {
+                    let mut changed = false;
+                    while !done.load(Ordering::Relaxed) {
+                        changed |= variables() != watched;
+                    }
+                    changed
+                }
+            });
+
+            let store = build_native_cert_store();
+
+            done.store(true, Ordering::Relaxed);
+            let changed_during = watcher.join().unwrap();
+            let changed = changed_during || environment() != before;
+
+            println!("{REPORT_PREFIX}roots={}", store.len());
+            println!("{REPORT_PREFIX}environment-changed={changed}");
+        }
+
+        /// Writes a self-signed certificate in PEM format to `path`.
+        fn write_certificate(path: &Path) {
+            let identity = Identity::self_signed(["localhost"]).unwrap();
+            std::fs::write(path, identity.certificate_chain().as_slice()[0].to_pem()).unwrap();
+        }
+
+        #[test]
+        fn certificate_file_replaces_the_platform_store() {
+            let directory = temp_dir("native-file");
+            let file = directory.0.join("roots.pem");
+            write_certificate(&file);
+
+            let report = run_probe(Some(file.as_os_str()), None);
+
+            assert_eq!(report.roots, 1, "{report:?}");
+            assert!(!report.environment_changed, "{report:?}");
+        }
+
+        #[test]
+        fn certificate_directory_replaces_the_platform_store() {
+            let directory = temp_dir("native-dir");
+            // The name `openssl rehash` gives a certificate.
+            write_certificate(&directory.0.join("01234567.0"));
+
+            let report = run_probe(None, Some(directory.0.as_os_str()));
+
+            assert_eq!(report.roots, 1, "{report:?}");
+            assert!(!report.environment_changed, "{report:?}");
+        }
+
+        #[test]
+        fn certificate_file_and_directory_are_both_read() {
+            let directory = temp_dir("native-both");
+            let file = directory.0.join("roots.pem");
+            write_certificate(&file);
+            let certificates = directory.0.join("certificates");
+            std::fs::create_dir(&certificates).unwrap();
+            write_certificate(&certificates.join("01234567.0"));
+
+            let report = run_probe(Some(file.as_os_str()), Some(certificates.as_os_str()));
+
+            assert_eq!(report.roots, 2, "{report:?}");
+            assert!(!report.environment_changed, "{report:?}");
+        }
+    }
+
     /// Creates a directory of its own under the system temporary directory.
-    #[cfg(unix)]
+    #[cfg(any(unix, feature = "self-signed"))]
     fn temp_dir(name: &str) -> TempPath {
         let directory = TempPath::new(name);
         std::fs::create_dir(&directory.0).unwrap();

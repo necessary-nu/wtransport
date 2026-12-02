@@ -1323,6 +1323,8 @@ mod tests {
 
         let frame = stream.read_frame_async(&mut reader).await.unwrap();
         assert!(matches!(frame.kind(), FrameKind::Exercise(_)));
-        assert_eq!(frame.payload(), b"grease");
+        // Skipped rather than read, as a reserved frame carries nothing.
+        assert!(frame.payload().is_empty());
+        assert!(reader.is_empty());
     }
 }

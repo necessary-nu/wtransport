@@ -237,6 +237,9 @@ impl<'a> Frame<'a> {
     /// so the next frame can be read right after it. Its payload is skipped as it arrives,
     /// without being buffered, so unlike that of a known frame its size is not limited.
     ///
+    /// A reserved frame ([`FrameKind::Exercise`]) carries nothing (RFC 9114 §7.2.8), so its
+    /// payload is skipped in the same way and it is returned with an empty payload.
+    ///
     /// Not cancel-safe: see [`FrameReader`] for a version that is.
     #[cfg(feature = "async")]
     #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
@@ -460,7 +463,7 @@ pub struct FrameReader {
     header_len: usize,
     /// The payload of a known frame, allocated once its length is known.
     payload: Vec<u8>,
-    /// How much of the payload has been read, or skipped for an unknown frame.
+    /// How much of the payload has been read, or skipped for a frame that is discarded.
     payload_read: u64,
 }
 
@@ -486,20 +489,24 @@ impl FrameReader {
         R: AsyncRead + Unpin + ?Sized,
     {
         let result = ready!(self.poll_frame(cx, reader));
-
-        // The frame is over, read in full or failed.
-        self.header_len = 0;
-        self.payload = Vec::new();
-        self.payload_read = 0;
-
+        self.reset();
         Poll::Ready(result)
     }
 
-    fn poll_frame<R>(
+    /// Forgets the frame being read, which is over: read in full or failed.
+    fn reset(&mut self) {
+        self.header_len = 0;
+        self.payload = Vec::new();
+        self.payload_read = 0;
+    }
+
+    /// Reads the frame type and the varint that follows it: the payload length or, for a
+    /// WebTransport frame, the session ID.
+    fn poll_full_header<R>(
         &mut self,
         cx: &mut Context<'_>,
         reader: &mut R,
-    ) -> Poll<Result<Frame<'static>, IoReadError>>
+    ) -> Poll<Result<(VarInt, VarInt), IoReadError>>
     where
         R: AsyncRead + Unpin + ?Sized,
     {
@@ -514,12 +521,29 @@ impl FrameReader {
         let kind_id = header.get_varint().expect("Header is complete");
         let value = header.get_varint().expect("Header is complete");
 
+        Poll::Ready(Ok((kind_id, value)))
+    }
+
+    fn poll_frame<R>(
+        &mut self,
+        cx: &mut Context<'_>,
+        reader: &mut R,
+    ) -> Poll<Result<Frame<'static>, IoReadError>>
+    where
+        R: AsyncRead + Unpin + ?Sized,
+    {
+        let (kind_id, value) = ready!(self.poll_full_header(cx, reader))?;
+
         match FrameKind::parse(kind_id) {
             Some(FrameKind::WebTransport) => {
                 let session_id = SessionId::try_from_varint(value)
                     .map_err(|InvalidSessionId| IoReadError::Parse(ParseError::InvalidSessionId))?;
 
                 Poll::Ready(Ok(Frame::new_webtransport(session_id)))
+            }
+            Some(FrameKind::Exercise(id)) => {
+                ready!(self.poll_skip_payload(cx, reader, value))?;
+                Poll::Ready(Ok(Frame::new_exercise(id, Cow::Owned(Vec::new()))))
             }
             Some(kind) => {
                 if value.into_inner() > Frame::MAX_PARSE_PAYLOAD_ALLOWED as u64 {
@@ -542,20 +566,33 @@ impl FrameReader {
                 Poll::Ready(Ok(Frame::new(kind, Cow::Owned(payload), None)))
             }
             None => {
-                // Unknown frames are discarded (RFC 9114 §9), so the payload is skipped
-                // rather than buffered.
-                let mut discard = [0; 256];
-
-                while self.payload_read < value.into_inner() {
-                    let remaining = value.into_inner() - self.payload_read;
-                    let len = remaining.min(discard.len() as u64) as usize;
-                    let read = ready!(Self::poll_read_some(cx, reader, &mut discard[..len]))?;
-                    self.payload_read += read as u64;
-                }
-
+                // Unknown frames are discarded (RFC 9114 §9).
+                ready!(self.poll_skip_payload(cx, reader, value))?;
                 Poll::Ready(Err(IoReadError::Parse(ParseError::UnknownFrame)))
             }
         }
+    }
+
+    /// Reads and discards a payload of `length` bytes, without buffering it.
+    fn poll_skip_payload<R>(
+        &mut self,
+        cx: &mut Context<'_>,
+        reader: &mut R,
+        length: VarInt,
+    ) -> Poll<Result<(), IoReadError>>
+    where
+        R: AsyncRead + Unpin + ?Sized,
+    {
+        let mut discard = [0; 256];
+
+        while self.payload_read < length.into_inner() {
+            let remaining = length.into_inner() - self.payload_read;
+            let len = remaining.min(discard.len() as u64) as usize;
+            let read = ready!(Self::poll_read_some(cx, reader, &mut discard[..len]))?;
+            self.payload_read += read as u64;
+        }
+
+        Poll::Ready(Ok(()))
     }
 
     /// Reads into the header until it holds `end` bytes.
@@ -927,6 +964,23 @@ mod tests {
         assert!(reader.is_empty());
     }
 
+    #[tokio::test]
+    async fn exercise_frame_large_async() {
+        let payload = vec![0; Frame::MAX_PARSE_PAYLOAD_ALLOWED * 4];
+        let id = VarInt::from_u32(0x21 + 0x1f * 3);
+        let mut buffer = Frame::serialize_any(id, &payload);
+        buffer.extend(Frame::serialize_any(FrameKind::Data.id(), b"next"));
+        let mut reader = buffer.as_slice();
+        let mut frame_reader = FrameReader::default();
+
+        let frame = frame_reader.read_async(&mut reader).await.unwrap();
+        assert!(matches!(frame.kind(), FrameKind::Exercise(kind) if kind == id));
+        assert!(frame.payload().is_empty());
+        let frame = frame_reader.read_async(&mut reader).await.unwrap();
+        assert_eq!(frame.payload(), b"next");
+        assert!(reader.is_empty());
+    }
+
     /// Hands out its data only as far as `released`, and is pending beyond that.
     struct Trickle {
         data: Vec<u8>,
@@ -960,6 +1014,7 @@ mod tests {
             VarInt::from_u32(0x0042_4242),
             b"unknown",
         ));
+        data.extend(Frame::serialize_any(VarInt::from_u32(0x21), b"reserved"));
         data.extend(Frame::serialize_webtransport(SessionId::maybe_invalid(
             VarInt::from_u32(0),
         )));
@@ -983,12 +1038,13 @@ mod tests {
             }
         }
 
-        let [first, unknown, webtransport, last] = results.try_into().unwrap();
+        let [first, unknown, reserved, webtransport, last] = results.try_into().unwrap();
         assert_eq!(first.unwrap().payload(), b"first");
         assert!(matches!(
             unknown,
             Err(IoReadError::Parse(ParseError::UnknownFrame))
         ));
+        assert!(matches!(reserved.unwrap().kind(), FrameKind::Exercise(_)));
         assert!(matches!(
             webtransport.unwrap().kind(),
             FrameKind::WebTransport

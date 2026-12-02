@@ -22,7 +22,7 @@ macro_rules! const_assert {
 /// Generated from [`Decoder::decode`].
 #[derive(Debug, thiserror::Error)]
 pub enum DecodingError {
-    /// During decoding input data raeched unexpected EOF.
+    /// During decoding input data reached unexpected EOF.
     #[error("end of stream reached prematurely")]
     UnexpectedFin,
 
@@ -269,12 +269,15 @@ impl Decoder {
 
 /// QPACK encoder.
 ///
-/// It only supports stateless decoding, so all encoding
+/// It only supports stateless encoding, so all encoding
 /// will be performed by means of the static table.
 pub struct Encoder;
 
 impl Encoder {
-    /// Encodes headers into data to be transmitted.
+    /// Encodes headers into data to be transmitted, one field line per pair, in the order
+    /// given and as given: nothing is validated or lower-cased. Use
+    /// [`Headers::generate_frame`](crate::headers::Headers::generate_frame) to send a field
+    /// section that a peer validating it accepts.
     pub fn encode<H, K, V>(headers: H) -> Box<[u8]>
     where
         H: IntoIterator<Item = (K, V)>,

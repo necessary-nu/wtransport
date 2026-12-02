@@ -247,7 +247,8 @@ impl SessionRequest {
         self.0.get("user-agent")
     }
 
-    /// Gets a field from the request (if present).
+    /// Gets a field from the request (if present), matching the name regardless of ASCII
+    /// case, as [`Headers::get`] does.
     pub fn get<K>(&self, key: K) -> Option<&str>
     where
         K: AsRef<str>,
@@ -274,7 +275,8 @@ impl SessionRequest {
         self.0.insert(key, value)
     }
 
-    /// Returns the whole headers associated with the request.
+    /// Returns the whole headers associated with the request, its pseudo-header fields
+    /// included.
     pub fn headers(&self) -> &Headers {
         &self.0
     }

@@ -180,6 +180,9 @@ impl Headers {
     /// or if it is larger than [`MAX_FIELD_SECTION_SIZE`]. Decoding stops there, so a
     /// section that expands past the limit is never held in full.
     ///
+    /// [`with_frame_and_options`](Self::with_frame_and_options) can lower-case upper-case
+    /// names rather than refuse them.
+    ///
     /// # Panics
     ///
     /// Panics if `frame` is not type [`FrameKind::Headers`].
@@ -226,7 +229,11 @@ impl Headers {
             .fold(0, usize::saturating_add)
     }
 
-    /// Generates a [`Frame`] with these headers.
+    /// Generates a [`Frame`] with these headers: one field line per field, pseudo-header
+    /// fields first, as RFC 9114 §4.3 requires.
+    ///
+    /// The frame is not checked against the `SETTINGS_MAX_FIELD_SECTION_SIZE` of the peer;
+    /// compare [`field_section_size`](Self::field_section_size) with it before sending.
     pub fn generate_frame(&self) -> Frame<'static> {
         let headers = self.sorted_headers();
         let payload = Encoder::encode(headers);

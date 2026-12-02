@@ -1480,7 +1480,9 @@ impl ClientConfigBuilder<states::WantsRootStore> {
     /// decides what the client trusts: one that names a narrower bundle, or a file that is
     /// missing or unreadable, leaves fewer or no root certificates, and every connection to a
     /// server outside them fails certificate verification, while one that names a wider bundle
-    /// widens what the client trusts. This method does not fail in either case.
+    /// widens what the client trusts. This method does not fail in either case: each error met
+    /// while loading certificates is logged as a warning with `tracing`, and so is a store left
+    /// empty, naming the variables in effect.
     pub fn with_native_certs(self) -> ClientConfigBuilder<states::WantsTransportConfigClient> {
         use crate::tls::client::build_default_tls_config;
 

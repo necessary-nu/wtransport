@@ -157,6 +157,13 @@ enum TlsConfigRefusal {
     Rustls(rustls::Error),
     #[error("no TLS13_AES_128_GCM_SHA256 cipher suite, which protects QUIC initial packets")]
     NoInitialCipherSuite,
+    #[error("ALPN protocol {index} is {length} bytes long, where TLS takes 1 to 255 bytes")]
+    AlpnProtocolLength { index: usize, length: usize },
+    #[error(
+        "the ALPN protocols take {0} bytes with their lengths, more than the \
+         {MAX_ALPN_PROTOCOLS_LENGTH} a client hello leaves them"
+    )]
+    AlpnProtocolsLength(usize),
 }
 
 impl Display for InvalidTlsConfig {
@@ -173,9 +180,44 @@ impl std::error::Error for InvalidTlsConfig {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.0 {
             TlsConfigRefusal::Rustls(error) => Some(error),
-            TlsConfigRefusal::NoInitialCipherSuite => None,
+            TlsConfigRefusal::NoInitialCipherSuite
+            | TlsConfigRefusal::AlpnProtocolLength { .. }
+            | TlsConfigRefusal::AlpnProtocolsLength(_) => None,
         }
     }
+}
+
+/// The most bytes the ALPN protocols of a TLS configuration may take, each with its length
+/// byte: half of the 65,535 bytes TLS gives all the extensions of a client hello, leaving the
+/// other half for the rest of them.
+///
+/// rustls checks no length when it encodes a client hello. Past what fits, or with a protocol
+/// that is empty or longer than 255 bytes, it panics in a build with debug assertions, and
+/// without them writes a hello the server refuses.
+const MAX_ALPN_PROTOCOLS_LENGTH: usize = 32_768;
+
+/// Checks that rustls can encode `alpn_protocols` in a handshake.
+fn check_alpn(alpn_protocols: &[Vec<u8>]) -> Result<(), InvalidTlsConfig> {
+    let refused = |refusal| Err(InvalidTlsConfig(refusal));
+
+    if let Some((index, protocol)) = alpn_protocols
+        .iter()
+        .enumerate()
+        .find(|(_, protocol)| !(1..=255).contains(&protocol.len()))
+    {
+        let length = protocol.len();
+        return refused(TlsConfigRefusal::AlpnProtocolLength { index, length });
+    }
+
+    let length = alpn_protocols
+        .iter()
+        .map(|protocol| 1 + protocol.len())
+        .sum();
+    if length > MAX_ALPN_PROTOCOLS_LENGTH {
+        return refused(TlsConfigRefusal::AlpnProtocolsLength(length));
+    }
+
+    Ok(())
 }
 
 /// Server name of the QUIC connection a client TLS configuration is checked with. The `.invalid`
@@ -191,6 +233,7 @@ const TLS_PROBE_SERVER_NAME: &str = "wtransport.invalid";
 fn quic_server_crypto(
     tls_config: TlsServerConfig,
 ) -> Result<Arc<quinn::crypto::rustls::QuicServerConfig>, InvalidTlsConfig> {
+    check_alpn(&tls_config.alpn_protocols)?;
     let tls_config = Arc::new(tls_config);
 
     rustls::quic::ServerConnection::new(tls_config.clone(), rustls::quic::Version::V1, Vec::new())
@@ -212,6 +255,7 @@ fn default_client_crypto(
 fn quic_client_crypto(
     tls_config: TlsClientConfig,
 ) -> Result<Arc<quinn::crypto::rustls::QuicClientConfig>, InvalidTlsConfig> {
+    check_alpn(&tls_config.alpn_protocols)?;
     let tls_config = Arc::new(tls_config);
     let server_name = rustls::pki_types::ServerName::try_from(TLS_PROBE_SERVER_NAME)
         .expect("the probe's server name is a DNS name");
@@ -859,6 +903,8 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     /// If `tls_config` has no [`alpn_protocols`](rustls::ServerConfig::alpn_protocols), they
     /// are set to [`WEBTRANSPORT_ALPN`], so the server refuses clients that do not offer
     /// HTTP/3. Protocols the caller set are kept as they are.
+    /// Each has to be 1 to 255 bytes long, and together, with a length byte each, they may
+    /// take at most 32,768 bytes, or the configuration is refused.
     ///
     /// # Errors
     ///
@@ -867,9 +913,10 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     /// [`TLS13_AES_128_GCM_SHA256`](rustls::CipherSuite::TLS13_AES_128_GCM_SHA256), which
     /// protects QUIC's initial packets, and have a
     /// [`max_early_data_size`](rustls::ServerConfig::max_early_data_size) of either `0` or
-    /// `u32::MAX`, as QUIC carries early data on streams. The check makes a rustls QUIC
-    /// connection from the configuration, so whatever rustls refuses over QUIC fails here
-    /// rather than when the first client connects.
+    /// `u32::MAX`, as QUIC carries early data on streams. Its ALPN protocols have to be of a
+    /// length TLS can carry (see *ALPN* above). The check makes a rustls QUIC connection from
+    /// the configuration, so whatever rustls refuses over QUIC fails here rather than when the
+    /// first client connects.
     ///
     /// # Example
     ///
@@ -1038,6 +1085,8 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     /// If `tls_config` has no [`alpn_protocols`](rustls::ServerConfig::alpn_protocols), they
     /// are set to [`WEBTRANSPORT_ALPN`], so the server refuses clients that do not offer
     /// HTTP/3. Protocols the caller set are kept as they are.
+    /// Each has to be 1 to 255 bytes long, and together, with a length byte each, they may
+    /// take at most 32,768 bytes, or the configuration is refused.
     ///
     /// # Errors
     ///
@@ -1864,13 +1913,16 @@ impl ClientConfigBuilder<states::WantsRootStore> {
     /// If `tls_config` has no [`alpn_protocols`](rustls::ClientConfig::alpn_protocols), they
     /// are set to [`WEBTRANSPORT_ALPN`], so the client offers HTTP/3 and refuses servers that
     /// do not select it. Protocols the caller set are kept as they are.
+    /// Each has to be 1 to 255 bytes long, and together, with a length byte each, they may
+    /// take at most 32,768 bytes, or the configuration is refused.
     ///
     /// # Errors
     ///
     /// Returns [`InvalidTlsConfig`] if `tls_config` cannot secure QUIC connections. It has to
     /// support TLS 1.3 with a cipher suite usable over QUIC and offer
     /// [`TLS13_AES_128_GCM_SHA256`](rustls::CipherSuite::TLS13_AES_128_GCM_SHA256), which
-    /// protects QUIC's initial packets. The check makes a rustls QUIC connection from the
+    /// protects QUIC's initial packets, and its ALPN protocols have to be of a length TLS can
+    /// carry (see *ALPN* above). The check makes a rustls QUIC connection from the
     /// configuration, so whatever rustls refuses over QUIC fails here rather than in
     /// [`Endpoint::connect`](crate::Endpoint::connect).
     pub fn with_custom_tls(
@@ -1993,6 +2045,8 @@ impl ClientConfigBuilder<states::WantsRootStore> {
     /// If `tls_config` has no [`alpn_protocols`](rustls::ClientConfig::alpn_protocols), they
     /// are set to [`WEBTRANSPORT_ALPN`], so the client offers HTTP/3 and refuses servers that
     /// do not select it. Protocols the caller set are kept as they are.
+    /// Each has to be 1 to 255 bytes long, and together, with a length byte each, they may
+    /// take at most 32,768 bytes, or the configuration is refused.
     ///
     /// # Errors
     ///
@@ -3831,6 +3885,89 @@ mod tests {
                 assert_eq!(refusal(error), expected);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn alpn_protocols_tls_cannot_carry_are_refused() {
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+        let hash = identity.certificate_chain().as_slice()[0].hash();
+        let server = || ServerConfig::builder().with_bind_address(localhost());
+        let client = || ClientConfig::builder().with_bind_address(localhost());
+        let longest = vec![b'a'; 255];
+        // 128 protocols of 255 bytes, with a length byte each.
+        let most = vec![longest.clone(); 128];
+        let mut too_many = most.clone();
+        too_many.push(b"h3".to_vec());
+
+        let refused = |reason: &str| {
+            Some(format!(
+                "TLS configuration cannot secure QUIC connections: {reason}"
+            ))
+        };
+        let cases = [
+            (
+                vec![Vec::new()],
+                refused("ALPN protocol 0 is 0 bytes long, where TLS takes 1 to 255 bytes"),
+            ),
+            (
+                vec![b"h3".to_vec(), Vec::new()],
+                refused("ALPN protocol 1 is 0 bytes long, where TLS takes 1 to 255 bytes"),
+            ),
+            (
+                vec![vec![b'a'; 256]],
+                refused("ALPN protocol 0 is 256 bytes long, where TLS takes 1 to 255 bytes"),
+            ),
+            (
+                too_many,
+                refused(
+                    "the ALPN protocols take 32771 bytes with their lengths, more than the 32768 \
+                     a client hello leaves them",
+                ),
+            ),
+            (vec![longest.clone()], None),
+            (most.clone(), None),
+        ];
+        for (protocols, expected) in cases {
+            let mut server_tls = server_tls(identity.clone_identity(), &[]);
+            server_tls.alpn_protocols = protocols.clone();
+            let mut client_tls = client_tls(hash.clone(), &[]);
+            client_tls.alpn_protocols = protocols;
+            let outcome = |error: Option<InvalidTlsConfig>| {
+                error.map(|error| {
+                    assert!(std::error::Error::source(&error).is_none());
+                    error.to_string()
+                })
+            };
+
+            assert_eq!(
+                outcome(server().with_custom_tls(server_tls.clone()).err()),
+                expected
+            );
+            assert_eq!(
+                outcome(client().with_custom_tls(client_tls.clone()).err()),
+                expected
+            );
+            #[cfg(feature = "quinn")]
+            {
+                let transport = QuicTransportConfig::default;
+                let server = server().with_custom_tls_and_transport(server_tls, transport());
+                assert_eq!(outcome(server.err()), expected);
+                let client = client().with_custom_tls_and_transport(client_tls, transport());
+                assert_eq!(outcome(client.err()), expected);
+            }
+        }
+
+        // The most that is taken still makes a handshake.
+        let mut client_tls = client_tls(hash, &[]);
+        client_tls.alpn_protocols = most;
+        let client_config = client().with_custom_tls(client_tls).unwrap().build();
+        let server_config = server()
+            .with_custom_tls(server_tls(identity, &[&longest]))
+            .unwrap()
+            .build();
+        let (server_connection, client_connection) = quic_pair(server_config, client_config).await;
+        assert_eq!(alpn(&server_connection), Some(longest.clone()));
+        assert_eq!(alpn(&client_connection), Some(longest));
     }
 
     #[test]

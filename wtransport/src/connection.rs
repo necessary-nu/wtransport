@@ -317,7 +317,8 @@ impl Connection {
     /// 2. The second `await` is internal to the returned [`OpeningBiStream`] object when it is used to initialize
     ///    the WebTransport stream. Dropping this latter future before it completes resets the stream's sending
     ///    side, as dropping an unfinished [`SendStream`] does, so the peer never takes a partly written
-    ///    stream header for a stream that ended cleanly.
+    ///    stream header for a stream that ended cleanly, and stops its receiving side, as dropping a
+    ///    [`RecvStream`] does (see [`OpeningBiStream`]).
     ///
     /// # Flow control
     ///

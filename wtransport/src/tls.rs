@@ -1082,8 +1082,9 @@ impl NativeCertOverrides {
     /// Loads the certificates of the file and of every directory, adding each error met to
     /// `warnings`.
     ///
-    /// The entries taken from a directory are those `rustls_native_certs` takes, but each is
-    /// read through [`read_cert_file`], as the file is.
+    /// The files read from a directory are those `rustls_native_certs` reads, each through
+    /// [`read_cert_file`], as the file is. An entry it passes over silently for not being a
+    /// regular file, such as a FIFO, is refused there with a warning.
     fn load(&self, warnings: &mut Warnings) -> Vec<CertificateDer<'static>> {
         let mut loader = CertFileLoader {
             warnings,

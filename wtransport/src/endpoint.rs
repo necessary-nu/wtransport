@@ -138,16 +138,18 @@ pub mod endpoint_side {
 ///   [`handshake_timeout`](crate::config::ServerConfigBuilder::handshake_timeout) has passed,
 ///   10 seconds by default, but the [`SessionRequest`] it yields keeps the connection until
 ///   the application answers it or drops it, which closes the connection.
-/// - Once its session is accepted: up to the whole `receive_window`, 11,428,572 bytes by
+/// - Once its session is accepted: up to the whole `receive_window`, 45,714,286 bytes by
 ///   default, of stream data the application has not read, and the packets that carried it,
 ///   and about the same 1,250,000 bytes of datagrams, for as long as the client keeps the
 ///   connection alive and the application a [`Connection`] handle: dropping the last one
-///   closes the connection.
+///   closes the connection. [Receive windows and stream
+///   limits](crate::config#receive-windows-and-stream-limits) gives how the window follows
+///   from the stream window and limits, and what a smaller one costs.
 /// - State for every stream that
 ///   [`max_concurrent_bidi_streams`](crate::config::ServerConfigBuilder::max_concurrent_bidi_streams)
 ///   and
 ///   [`max_concurrent_uni_streams`](crate::config::ServerConfigBuilder::max_concurrent_uni_streams)
-///   let the client open, 100 of each by default, once its session is accepted, and for at
+///   let the client open, 16 of each by default, once its session is accepted, and for at
 ///   most the 8 and 3 above until then.
 /// - From the start: a HEADERS frame of up to [`MAX_FIELD_SECTION_SIZE`] (16,384) bytes, which
 ///   it reads whole before it parses the request, one request stream at a time; and, once the

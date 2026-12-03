@@ -205,10 +205,11 @@ impl Connection {
     /// moment the stream opens, whether or not it has been accepted. The window the
     /// configuration builders derive by default is 8/7 of the stream limits times the stream
     /// receive window: (`max_concurrent_bidi_streams` + `max_concurrent_uni_streams`) ×
-    /// `stream_receive_window` × 8/7. That is room for a full stream receive window on every
-    /// stream the peer may open, and a seventh more, as quinn returns the credit the
-    /// application frees to the peer only once it amounts to an eighth of the window. So
-    /// streams may be accepted and read one at a time.
+    /// `stream_receive_window` × 8/7, 45,714,286 bytes with their defaults (see [Receive
+    /// windows and stream limits](crate::config#receive-windows-and-stream-limits)). That is
+    /// room for a full stream receive window on every stream the peer may open, and a seventh
+    /// more, as quinn returns the credit the application frees to the peer only once it
+    /// amounts to an eighth of the window. So streams may be accepted and read one at a time.
     ///
     /// A connection receive window below 8/7 of the stream limits times the stream receive
     /// window, set with

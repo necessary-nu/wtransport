@@ -33,6 +33,92 @@
 //!     .with_native_certs()
 //!     .build();
 //! ```
+//!
+//! # Receive windows and stream limits
+//!
+//! Three quantities, set by options of the same names on [`ServerConfigBuilder`] and
+//! [`ClientConfigBuilder`], decide how much stream data the peer can make an endpoint hold
+//! and how fast a stream moves. The server's options govern what clients send, the client's
+//! what servers send.
+//!
+//! - `stream_receive_window`: the bytes the peer may send on one stream before the
+//!   application reads from it. One stream moves at most about 0.95 × this window per round
+//!   trip, however fast the path, as quinn returns the credit as the application reads, an
+//!   eighth of the window at a time.
+//! - `max_concurrent_bidi_streams` and `max_concurrent_uni_streams`: the streams of each kind
+//!   the peer may have open at once, from when it opens one until it is closed, whether or
+//!   not the application has accepted it.
+//! - `receive_window`: the bytes the peer may send across all streams of a connection before
+//!   the application reads some of them. This bounds the unread stream data the peer can make
+//!   the endpoint hold per connection (the packets that carry it can take more memory: see
+//!   [`ServerConfigBuilder::receive_window`]).
+//!
+//! Unless `receive_window` is set, the builders derive it from the other three, rounded up:
+//!
+//! ```text
+//! receive_window = (max_concurrent_bidi_streams + max_concurrent_uni_streams)
+//!                  × stream_receive_window × 8/7
+//! ```
+//!
+//! That is room for a full stream window on every stream the peer may have open, and a seventh
+//! more, so the application may read streams one at a time (see
+//! [`ServerConfigBuilder::receive_window`]). Each stream allowed adds 8/7 of the stream window
+//! to the bound.
+//!
+//! ## Defaults
+//!
+//! The builders' own transport configuration has a `stream_receive_window` of 1,250,000 bytes
+//! and allows 16 streams of each kind, which derive a `receive_window` of 45,714,286 bytes: a
+//! peer can make the endpoint hold up to that much unread stream data per connection, and each
+//! stream allowed adds about 1,428,572 bytes to it. Measured over a lossless path with a round
+//! trip of 100 ms, one stream of 16 MB moved at about 7.4 MB/s. Until the application accepts
+//! a session, a server endpoint grants the connection less (see
+//! [`ServerConfigBuilder::receive_window`]).
+//!
+//! HTTP/3 keeps some of the streams for the whole connection, so a WebTransport session has
+//! fewer of its own:
+//!
+//! - On a server, a client of this crate takes 1 unidirectional stream for its control
+//!   stream, and a browser 3 for its control and QPACK streams; the session request takes 1
+//!   bidirectional stream. Of the default 16 of each kind, a client's session may thus have
+//!   15 unidirectional (a browser's 13) and 15 bidirectional streams of its own open at once.
+//! - On a client, a server of this crate takes 1 unidirectional stream for its control
+//!   stream, and one that also opens QPACK streams 3. The session request is the client's own
+//!   stream and does not count, so the server may have 15 unidirectional (13 if it opens QPACK
+//!   streams) and 16 bidirectional streams of the session open at once.
+//!
+//! A peer that wants more streams open at once waits for one to close. Over a lossless path
+//! with a round trip of 50 ms, fifty concurrent unidirectional streams of 256 KB took about
+//! 0.7 s with 100 streams of each kind allowed, 0.8 s with 16, 1.1 s with 8 and 1.5 s with 4,
+//! under stream windows of 312,500 bytes or more. Raise the limits where an application needs
+//! more streams at once: each adds 8/7 of the stream window to the bound.
+//!
+//! ## A smaller bound
+//!
+//! A smaller `stream_receive_window` lowers the bound in proportion and slows each stream.
+//! These were measured with one stream of 16 MB over a lossless path with a round trip of
+//! 100 ms:
+//!
+//! | `stream_receive_window` | One stream | Derived `receive_window` with 16 + 16 streams |
+//! |---|---|---|
+//! | 50,000 | 0.47 MB/s | 1,828,572 |
+//! | 312,500 | 2.7 MB/s | 11,428,572 |
+//! | 625,000 | 4.7 MB/s | 22,857,143 |
+//! | 1,250,000 | 7.4 MB/s | 45,714,286 |
+//!
+//! A transfer of 16 MB spends part of its time growing quinn's congestion window, so the
+//! larger windows come out below 0.95 × the window per round trip. Exchanges of a request and
+//! a response are not slowed: 200 exchanges of 4 KB took a round trip each under windows of
+//! 50,000, 312,500 and 1,250,000 bytes alike. Fewer streams lower the bound too, at the cost
+//! of the streams a session may have open at once.
+//!
+//! Setting `receive_window` below the derived value lowers the bound and keeps each stream's
+//! window, but is a hazard for an application that reads streams one at a time (see
+//! [`ServerConfigBuilder::receive_window`]).
+//!
+//! [`ServerConfigBuilder`]: crate::config::ServerConfigBuilder
+//! [`ClientConfigBuilder`]: crate::config::ClientConfigBuilder
+//! [`ServerConfigBuilder::receive_window`]: crate::config::ServerConfigBuilder::receive_window
 
 use crate::driver::utils::varint_w2q;
 use crate::driver::QUEUED_BI_STREAMS;
@@ -283,14 +369,18 @@ fn quic_client_crypto(
 /// Handshake timeout of every configuration whose builder was not given one.
 pub(crate) const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Stream receive window of the transport configuration the builders create.
+/// Stream receive window of the transport configuration the builders create: quinn's own, which
+/// lets one stream move about 7.4 MB/s at a round trip of 100 ms.
 ///
-/// With the default stream limits it makes a connection receive window of 11,428,572 bytes.
-const DEFAULT_STREAM_RECEIVE_WINDOW: u32 = 50_000;
+/// With the default stream limits it makes a connection receive window of 45,714,286 bytes.
+const DEFAULT_STREAM_RECEIVE_WINDOW: u32 = 1_250_000;
 
 /// Number of bidirectional, and of unidirectional, streams the transport configuration the
-/// builders create lets a peer have open at once. quinn has the same defaults.
-const DEFAULT_MAX_CONCURRENT_STREAMS: u16 = 100;
+/// builders create lets a peer have open at once.
+///
+/// Fewer than quinn's 100: every stream a peer may have open adds 8/7 of the stream receive
+/// window to the data it can make the endpoint hold.
+const DEFAULT_MAX_CONCURRENT_STREAMS: u16 = 16;
 
 /// The most of its connection receive window a server endpoint grants a connection until the
 /// application accepts its session: room for the client's SETTINGS, its session request and
@@ -980,7 +1070,10 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     /// [`receive_window`](ServerConfigBuilder::receive_window)). Each connection also allocates
     /// state in proportion to the stream limits when it is created. Connections get the whole
     /// receive window and stream limits from the start, not only once their session is
-    /// accepted.
+    /// accepted. The builder's own transport configuration keeps quinn's stream receive window
+    /// but allows 16 streams of each kind rather than 100, and bounds the receive window at
+    /// 45,714,286 bytes (see [Receive windows and stream
+    /// limits](crate::config#receive-windows-and-stream-limits)).
     ///
     /// # Datagrams
     ///
@@ -1066,7 +1159,10 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     /// [`receive_window`](ServerConfigBuilder::receive_window)). Each connection also allocates
     /// state in proportion to the stream limits when it is created. Connections get the whole
     /// receive window and stream limits from the start, not only once their session is
-    /// accepted.
+    /// accepted. The builder's own transport configuration keeps quinn's stream receive window
+    /// but allows 16 streams of each kind rather than 100, and bounds the receive window at
+    /// 45,714,286 bytes (see [Receive windows and stream
+    /// limits](crate::config#receive-windows-and-stream-limits)).
     ///
     /// # Datagrams
     ///
@@ -1130,7 +1226,10 @@ impl ServerConfigBuilder<states::WantsIdentity> {
     /// [`receive_window`](ServerConfigBuilder::receive_window)). Each connection also allocates
     /// state in proportion to the stream limits when it is created. Connections get the whole
     /// receive window and stream limits from the start, not only once their session is
-    /// accepted.
+    /// accepted. The builder's own transport configuration keeps quinn's stream receive window
+    /// but allows 16 streams of each kind rather than 100, and bounds the receive window at
+    /// 45,714,286 bytes (see [Receive windows and stream
+    /// limits](crate::config#receive-windows-and-stream-limits)).
     ///
     /// # Datagrams
     ///
@@ -1312,10 +1411,10 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// connection's throughput to about this many bytes per round trip.
     ///
     /// The memory behind that data can be more. quinn keeps each received packet whole while
-    /// any stream data it carries is unread, and compacts a stream only once the packets it
-    /// keeps exceed its data by more than 32 KB and by more than half as much again. A client
-    /// that sends its data in small pieces, each in a packet of its own, can thus make a
-    /// stream hold its data and 32 KB more, or 2.5 times its data if that is more.
+    /// any stream data it carries is unread, and compacts a stream once the packets it keeps
+    /// exceed its data by more than 32 KB and by more than half as much again. A client that
+    /// sends its data in small pieces, each in a packet of its own, can thus make a stream hold
+    /// its data and 32 KB more, or 2.5 times its data if that is more.
     ///
     /// Until the application accepts a connection's session, with
     /// [`SessionRequest::accept`](crate::endpoint::SessionRequest::accept) or
@@ -1334,11 +1433,11 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// per connection for its streams. One that sent a byte on each stream it could open in
     /// each of its packets, each packet filled out with a datagram the endpoint drops, held
     /// 0.38 MB of heap per connection on macOS, of which 0.10 MB was the connection itself,
-    /// and 6.3 MB with every stream of the default limits allowed from the start, as a
-    /// transport configuration of the caller's allows them. Where quinn receives with UDP GRO,
-    /// as on Linux, packets that arrive together share one buffer of up to 64 KB that quinn
-    /// counts per packet, so a stream may hold more there; that was not measured. About
-    /// 1,250,000 bytes of datagrams come on top once the session request has arrived.
+    /// and 6.3 MB with 100 streams of each kind allowed from the start, as quinn's default
+    /// transport configuration allows them when the caller supplies it. Where quinn receives
+    /// with UDP GRO, as on Linux, packets that arrive together share one buffer of up to 64 KB
+    /// that quinn counts per packet, so a stream may hold more there; that was not measured.
+    /// About 1,250,000 bytes of datagrams come on top once the session request has arrived.
     ///
     /// This takes the transport configuration the builder makes: with one the caller supplied,
     /// set through `ServerConfig::quic_config_mut` included, and on a quinn endpoint made from
@@ -1351,13 +1450,15 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// ([`max_concurrent_bidi_streams`](Self::max_concurrent_bidi_streams) +
     /// [`max_concurrent_uni_streams`](Self::max_concurrent_uni_streams)) ×
     /// `stream_receive_window` × 8/7, rounded up and at most [`VarInt::MAX`], which is
-    /// 11,428,572 bytes with the defaults. The seventh is there because quinn returns the
+    /// 45,714,286 bytes with the defaults. The seventh is there because quinn returns the
     /// credit the application frees to the client only once it amounts to an eighth of this
     /// window. Data the client sends on streams the application is not reading then cannot
     /// keep the stream it is reading from getting credit, so the application may read streams
     /// one at a time. That holds for the streams the client opens: on bidirectional streams
     /// this endpoint opens, the client's replies take from the same window, so the application
-    /// has to read them or stop them.
+    /// has to read them or stop them. [Receive windows and stream
+    /// limits](crate::config#receive-windows-and-stream-limits) gives what other stream
+    /// windows and limits cost and allow.
     ///
     /// Setting this replaces the derived window. Below 8/7 of the streams' windows it is a
     /// hazard: once data on streams the application is not reading, streams it has not yet
@@ -1389,38 +1490,15 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// and in reply on each stream this endpoint opens, within the connection's
     /// [`receive_window`](Self::receive_window).
     ///
-    /// # Throughput
-    ///
     /// It also bounds what a client sends on one stream, however fast the path, to about 0.95
     /// of this window per round trip: quinn returns the credit as the application reads, an
-    /// eighth of the window at a time. Measured with one 16 MB stream over lossless paths with
-    /// round trips of 20, 50, 100 and 200 ms, the default of 50,000 bytes gave 2.1, 0.9, 0.47
-    /// and 0.24 MB/s, and a window of 1,250,000 bytes 31, 14, 7.4 and 3.8 MB/s. Exchanges of a
-    /// request and a response are not slowed, nor are many small streams at once: 200
-    /// exchanges of 4 KB took a round trip each under either window, and fifty concurrent
-    /// streams of 256 KB took 0.77 s at 50 ms under the default, against 0.69 s.
+    /// eighth of the window at a time. A smaller window lowers the stream data a client can
+    /// make this endpoint hold, through the derived [`receive_window`](Self::receive_window),
+    /// and slows each stream in proportion: [Receive windows and stream
+    /// limits](crate::config#receive-windows-and-stream-limits) gives what the default and
+    /// smaller windows measured.
     ///
-    /// An application whose clients upload documents of several megabytes can raise this
-    /// window and lower the stream limits with it. That keeps the derived
-    /// [`receive_window`](Self::receive_window), the stream data a client can make this
-    /// endpoint hold per connection, at the default's 11,428,572 bytes, and costs streams the
-    /// client may have open at once. A client of this crate takes 1 of the unidirectional
-    /// streams for its control stream, and a browser 3 for its control and QPACK streams; the
-    /// session request takes 1 bidirectional stream. These were measured:
-    ///
-    /// | Window | Limits (uni, bidi) | Streams left to the application | One stream at 50, 100, 200 ms |
-    /// |---|---|---|---|
-    /// | 50,000 | 100, 100 | 99 uni and 99 bidi (a browser: 97 and 99) | 0.9, 0.47, 0.24 MB/s |
-    /// | 625,000 | 8, 8 | 7 and 7 (a browser: 5 and 7) | 8.8, 4.7, 2.4 MB/s |
-    /// | 1,250,000 | 4, 4 | 3 and 3 (a browser: 1 and 3) | 14, 7.3, 3.8 MB/s |
-    ///
-    /// A client that wants more streams at once than are left waits for one to close: at
-    /// 50 ms, fifty concurrent streams of 256 KB took 1.07 s with limits of 8 and 1.49 s with
-    /// limits of 4. Size the limits for the streams a browser needs if browsers connect:
-    /// limits of 7 and 5 leave a browser 4 streams of each kind, and with 1,250,000-byte
-    /// windows make a window of 17,142,858 bytes.
-    ///
-    /// The default is 50,000 bytes. HTTP/3 expects at least 1,024 bytes (RFC 9114, section
+    /// The default is 1,250,000 bytes. HTTP/3 expects at least 1,024 bytes (RFC 9114, section
     /// 6.2), so smaller values are raised to 1,024: with a window of `0` the client could not
     /// send even its SETTINGS, and every connection would end in the
     /// [`handshake_timeout`](Self::handshake_timeout).
@@ -1437,7 +1515,9 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// the application has accepted it. Every WebTransport session takes one for its request,
     /// so a value of `0` is raised to `1`. With
     /// [`stream_receive_window`](Self::stream_receive_window) and the unidirectional limit it
-    /// sets the default [`receive_window`](Self::receive_window).
+    /// sets the default [`receive_window`](Self::receive_window), to which each stream allowed
+    /// adds 8/7 of the stream window (see [Receive windows and stream
+    /// limits](crate::config#receive-windows-and-stream-limits)).
     ///
     /// An [`Endpoint`](crate::Endpoint) lets a client have at most 3 bidirectional streams
     /// open until the application accepts its session, and raises the limit to this value
@@ -1446,7 +1526,8 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// which gets this limit from the start, each connection attempt, even an unauthenticated
     /// one, costs memory and time in proportion to this value before its handshake.
     ///
-    /// The default is 100.
+    /// The default is 16, which leaves the session 15 bidirectional streams the client may
+    /// open at once.
     pub fn max_concurrent_bidi_streams(mut self, value: u16) -> Self {
         self.0
             .transport
@@ -1457,11 +1538,13 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// Maximum number of unidirectional streams a client may have open at once.
     ///
     /// A stream counts from the moment the client opens it until it is closed, whether or not
-    /// the application has accepted it. The client's HTTP/3 control and QPACK streams take
-    /// three for the whole connection, so HTTP/3 requires allowing at least 3 (RFC 9114,
-    /// section 6.2) and smaller values are raised to 3. With
-    /// [`stream_receive_window`](Self::stream_receive_window) and the bidirectional limit it
-    /// sets the default [`receive_window`](Self::receive_window).
+    /// the application has accepted it. A client's HTTP/3 control stream takes one for the
+    /// whole connection, and its QPACK streams, which browsers open, two more, so HTTP/3
+    /// requires allowing at least 3 (RFC 9114, section 6.2) and smaller values are raised to
+    /// 3. With [`stream_receive_window`](Self::stream_receive_window) and the bidirectional
+    /// limit it sets the default [`receive_window`](Self::receive_window), to which each stream
+    /// allowed adds 8/7 of the stream window (see [Receive windows and stream
+    /// limits](crate::config#receive-windows-and-stream-limits)).
     ///
     /// An [`Endpoint`](crate::Endpoint) lets a client have at most 8 unidirectional streams
     /// open until the application accepts its session, and raises the limit to this value
@@ -1470,7 +1553,8 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
     /// which gets this limit from the start, each connection attempt, even an unauthenticated
     /// one, costs memory and time in proportion to this value before its handshake.
     ///
-    /// The default is 100.
+    /// The default is 16, which leaves the session 15 unidirectional streams a client of this
+    /// crate may open at once, and 13 for a browser.
     pub fn max_concurrent_uni_streams(mut self, value: u16) -> Self {
         self.0
             .transport
@@ -1978,7 +2062,10 @@ impl ClientConfigBuilder<states::WantsRootStore> {
     /// stream limits times the stream receive window: data on streams the application is not
     /// reading could then stall the stream it is reading (see
     /// [`receive_window`](ClientConfigBuilder::receive_window)). Each connection also allocates
-    /// state in proportion to the stream limits when it is created.
+    /// state in proportion to the stream limits when it is created. The builder's own transport
+    /// configuration keeps quinn's stream receive window but allows 16 streams of each kind
+    /// rather than 100, and bounds the receive window at 45,714,286 bytes (see [Receive windows
+    /// and stream limits](crate::config#receive-windows-and-stream-limits)).
     ///
     /// # Datagrams
     ///
@@ -2050,7 +2137,10 @@ impl ClientConfigBuilder<states::WantsRootStore> {
     /// stream limits times the stream receive window: data on streams the application is not
     /// reading could then stall the stream it is reading (see
     /// [`receive_window`](ClientConfigBuilder::receive_window)). Each connection also allocates
-    /// state in proportion to the stream limits when it is created.
+    /// state in proportion to the stream limits when it is created. The builder's own transport
+    /// configuration keeps quinn's stream receive window but allows 16 streams of each kind
+    /// rather than 100, and bounds the receive window at 45,714,286 bytes (see [Receive windows
+    /// and stream limits](crate::config#receive-windows-and-stream-limits)).
     ///
     /// # Datagrams
     ///
@@ -2112,7 +2202,10 @@ impl ClientConfigBuilder<states::WantsRootStore> {
     /// Bound it with [`QuicTransportConfig::receive_window`], though not below 8/7 of the
     /// stream limits times the stream receive window (see
     /// [`receive_window`](ClientConfigBuilder::receive_window)). Each connection also allocates
-    /// state in proportion to the stream limits when it is created.
+    /// state in proportion to the stream limits when it is created. The builder's own transport
+    /// configuration keeps quinn's stream receive window but allows 16 streams of each kind
+    /// rather than 100, and bounds the receive window at 45,714,286 bytes (see [Receive windows
+    /// and stream limits](crate::config#receive-windows-and-stream-limits)).
     ///
     /// # Datagrams
     ///
@@ -2276,13 +2369,15 @@ impl ClientConfigBuilder<states::WantsTransportConfigClient> {
     /// ([`max_concurrent_bidi_streams`](Self::max_concurrent_bidi_streams) +
     /// [`max_concurrent_uni_streams`](Self::max_concurrent_uni_streams)) ×
     /// `stream_receive_window` × 8/7, rounded up and at most [`VarInt::MAX`], which is
-    /// 11,428,572 bytes with the defaults. The seventh is there because quinn returns the
+    /// 45,714,286 bytes with the defaults. The seventh is there because quinn returns the
     /// credit the application frees to the server only once it amounts to an eighth of this
     /// window. Data the server sends on streams the application is not reading then cannot
     /// keep the stream it is reading from getting credit, so the application may read streams
     /// one at a time. That holds for the streams the server opens: on bidirectional streams
     /// this endpoint opens, the request stream of the session among them, the server's replies
-    /// take from the same window, so the application has to read them or stop them.
+    /// take from the same window, so the application has to read them or stop them. [Receive
+    /// windows and stream limits](crate::config#receive-windows-and-stream-limits) gives what
+    /// other stream windows and limits cost and allow.
     ///
     /// Setting this replaces the derived window. Below 8/7 of the streams' windows it is a
     /// hazard: once data on streams the application is not reading, streams it has not yet
@@ -2314,37 +2409,16 @@ impl ClientConfigBuilder<states::WantsTransportConfigClient> {
     /// and in reply on each stream this endpoint opens, within the connection's
     /// [`receive_window`](Self::receive_window).
     ///
-    /// # Throughput
-    ///
     /// It also bounds what a server sends on one stream, the response to a request this
     /// endpoint sends included, however fast the path, to about 0.95 of this window per round
     /// trip: quinn returns the credit as the application reads, an eighth of the window at a
-    /// time. Measured with one 16 MB stream over lossless paths with round trips of 20, 50, 100
-    /// and 200 ms, the default of 50,000 bytes gave 2.0, 0.9, 0.46 and 0.24 MB/s, and a window
-    /// of 1,250,000 bytes 33, 15, 7.6 and 3.9 MB/s. Exchanges of a request and a response are
-    /// not slowed, nor are many small streams at once: 200 exchanges of 4 KB took a round trip
-    /// each under either window, and fifty concurrent streams of 256 KB, sent the other way,
-    /// took 0.77 s at 50 ms under the default, against 0.69 s.
+    /// time. A smaller window lowers the stream data a server can make this endpoint hold,
+    /// through the derived [`receive_window`](Self::receive_window), and slows each stream in
+    /// proportion: [Receive windows and stream
+    /// limits](crate::config#receive-windows-and-stream-limits) gives what the default and
+    /// smaller windows measured.
     ///
-    /// An application that downloads documents of several megabytes can raise this window and
-    /// lower the stream limits with it. That keeps the derived
-    /// [`receive_window`](Self::receive_window), the stream data a server can make this
-    /// endpoint hold per connection, at the default's 11,428,572 bytes, and costs streams the
-    /// server may have open at once. A server of this crate takes 1 of the unidirectional
-    /// streams for its control stream; one that also opens QPACK streams takes 3. These were
-    /// measured:
-    ///
-    /// | Window | Limits (uni, bidi) | Streams left to the application | One stream at 50, 100, 200 ms |
-    /// |---|---|---|---|
-    /// | 50,000 | 100, 100 | 99 uni and 100 bidi | 0.9, 0.46, 0.24 MB/s |
-    /// | 625,000 | 8, 8 | 7 and 8 | 9.1, 4.8, 2.4 MB/s |
-    /// | 1,250,000 | 4, 4 | 3 and 4 | 14, 7.5, 3.9 MB/s |
-    ///
-    /// A server that wants more streams at once than are left waits for one to close: at
-    /// 50 ms, fifty concurrent streams of 256 KB, sent the other way, took 1.07 s with limits
-    /// of 8 and 1.49 s with limits of 4.
-    ///
-    /// The default is 50,000 bytes. HTTP/3 expects at least 1,024 bytes (RFC 9114, section
+    /// The default is 1,250,000 bytes. HTTP/3 expects at least 1,024 bytes (RFC 9114, section
     /// 6.2), so smaller values are raised to 1,024: with a window of `0` the server could not
     /// send even its SETTINGS, and every connection would end in the
     /// [`handshake_timeout`](Self::handshake_timeout).
@@ -2362,12 +2436,14 @@ impl ClientConfigBuilder<states::WantsTransportConfigClient> {
     /// stream of each session, do not count, and HTTP/3 does not need the server to open any,
     /// so `0` refuses every bidirectional stream the server opens. With
     /// [`stream_receive_window`](Self::stream_receive_window) and the unidirectional limit it
-    /// sets the default [`receive_window`](Self::receive_window).
+    /// sets the default [`receive_window`](Self::receive_window), to which each stream allowed
+    /// adds 8/7 of the stream window (see [Receive windows and stream
+    /// limits](crate::config#receive-windows-and-stream-limits)).
     ///
     /// Every connection allocates state for each stream this allows when it is created, before
     /// its handshake, so each connection costs memory and time in proportion to this value.
     ///
-    /// The default is 100.
+    /// The default is 16, all of which the server may open for the session.
     pub fn max_concurrent_bidi_streams(mut self, value: u16) -> Self {
         self.0.transport.max_concurrent_bidi_streams(value);
         self
@@ -2376,16 +2452,19 @@ impl ClientConfigBuilder<states::WantsTransportConfigClient> {
     /// Maximum number of unidirectional streams a server may have open at once.
     ///
     /// A stream counts from the moment the server opens it until it is closed, whether or not
-    /// the application has accepted it. The server's HTTP/3 control and QPACK streams take
-    /// three for the whole connection, so HTTP/3 requires allowing at least 3 (RFC 9114,
-    /// section 6.2) and smaller values are raised to 3. With
+    /// the application has accepted it. A server's HTTP/3 control stream takes one for the
+    /// whole connection, and its QPACK streams, if it opens them, two more, so HTTP/3 requires
+    /// allowing at least 3 (RFC 9114, section 6.2) and smaller values are raised to 3. With
     /// [`stream_receive_window`](Self::stream_receive_window) and the bidirectional limit it
-    /// sets the default [`receive_window`](Self::receive_window).
+    /// sets the default [`receive_window`](Self::receive_window), to which each stream allowed
+    /// adds 8/7 of the stream window (see [Receive windows and stream
+    /// limits](crate::config#receive-windows-and-stream-limits)).
     ///
     /// Every connection allocates state for each stream this allows when it is created, before
     /// its handshake, so each connection costs memory and time in proportion to this value.
     ///
-    /// The default is 100.
+    /// The default is 16, which leaves the session 15 unidirectional streams a server of this
+    /// crate may open at once, and 13 for a server that opens QPACK streams.
     pub fn max_concurrent_uni_streams(mut self, value: u16) -> Self {
         self.0
             .transport
@@ -2618,7 +2697,7 @@ mod tests {
     const STREAM_RECEIVE_WINDOW: u64 = DEFAULT_STREAM_RECEIVE_WINDOW as u64;
 
     /// The connection receive window the builders derive from their defaults.
-    const RECEIVE_WINDOW: u64 = 11_428_572;
+    const RECEIVE_WINDOW: u64 = 45_714_286;
 
     /// The number of streams of each kind a peer may open by default.
     const STREAMS: usize = DEFAULT_MAX_CONCURRENT_STREAMS as usize;
@@ -2917,12 +2996,13 @@ mod tests {
         let options = TransportOptions::default();
         let mut expected = quinn::TransportConfig::default();
         expected
-            .receive_window(quinn::VarInt::from_u32(11_428_572))
-            .stream_receive_window(quinn::VarInt::from_u32(50_000))
-            .max_concurrent_bidi_streams(quinn::VarInt::from_u32(100))
-            .max_concurrent_uni_streams(quinn::VarInt::from_u32(100));
+            .receive_window(quinn::VarInt::from_u32(45_714_286))
+            .stream_receive_window(quinn::VarInt::from_u32(1_250_000))
+            .max_concurrent_bidi_streams(quinn::VarInt::from_u32(16))
+            .max_concurrent_uni_streams(quinn::VarInt::from_u32(16));
 
-        assert_eq!(options.receive_window(), VarInt::from_u32(11_428_572));
+        // 32 streams × 1,250,000 bytes, and a seventh more, rounded up.
+        assert_eq!(options.receive_window(), VarInt::from_u32(45_714_286));
         assert_eq!(
             format!("{:?}", options.transport_config()),
             format!("{expected:?}")
@@ -3052,11 +3132,11 @@ mod tests {
 
         let (builder, _) = self_signed_server();
         let mut config = builder.build();
-        assert_eq!(session_limits(&config), limits(11_428_572, 100, 100));
+        assert_eq!(session_limits(&config), limits(45_714_286, 16, 16));
         let mut pre_session = quinn::TransportConfig::default();
         pre_session
             .receive_window(quinn::VarInt::from_u32(PRE_SESSION_RECEIVE_WINDOW))
-            .stream_receive_window(quinn::VarInt::from_u32(50_000))
+            .stream_receive_window(quinn::VarInt::from_u32(1_250_000))
             .max_concurrent_bidi_streams(quinn::VarInt::from_u32(3))
             .max_concurrent_uni_streams(quinn::VarInt::from_u32(8));
         assert_eq!(
@@ -3092,8 +3172,8 @@ mod tests {
             .max_concurrent_bidi_streams(bidi)
             .max_concurrent_uni_streams(uni)
             .build();
-        // 11 streams × 50,000 bytes, and a seventh more.
-        assert_eq!(session_limits(&config), limits(628_572, bidi, uni));
+        // 11 streams × 1,250,000 bytes, and a seventh more, rounded up.
+        assert_eq!(session_limits(&config), limits(15_714_286, bidi, uni));
 
         #[cfg(feature = "quinn")]
         {
@@ -3115,7 +3195,7 @@ mod tests {
             let handshake = DefaultServerHandshake::new(reloaded).await;
 
             // Every stream the client may open before its session is accepted, which take
-            // 550 KB if the stream windows alone bound them.
+            // 13.75 MB if the stream windows alone bound them.
             let uni = usize::from(PRE_SESSION_UNI_STREAMS);
             let bidi = usize::from(PRE_SESSION_BIDI_STREAMS);
             let accepted: u64 = fill_streams(&handshake.connection, uni, bidi)
@@ -3514,8 +3594,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reader_taking_streams_one_at_a_time_gets_every_stream() {
-        // With quinn's 1.25 MB stream window, the streams after the first can take all of a
-        // 10 MB connection window before the first has any data.
+        // The streams after the first can hold 11.25 MB, a full stream receive window each,
+        // before the first has any data: under a connection window of 10 MB they would take
+        // all of it.
         const WRITERS: usize = 10;
         const STREAM_LENGTH: usize = 2_000_000;
         let (server, client) = crate::test_utils::session_pair(None, None).await;
@@ -3610,78 +3691,93 @@ mod tests {
         .expect("the session is established")
     }
 
-    /// Has `writer` open `uni` unidirectional and `bidi` bidirectional streams and write
-    /// `length` bytes on each, while `reader` reads them one at a time, each to its end before
-    /// it takes the next. Each stream's bytes are its index.
+    /// Has `writer` open `uni` unidirectional and `bidi` bidirectional streams, while `reader`
+    /// reads them one at a time, each to its end before it takes the next. Each stream's bytes
+    /// are its index.
     ///
-    /// The first stream is unidirectional and the first the reader takes. It writes nothing
-    /// until every other stream has written what flow control lets it write at once, so it is
-    /// read while all the others hold a full stream receive window.
+    /// Every stream but the first carries `window` bytes with its header, which fills the
+    /// reader's stream receive window when `window` is that window. The first is
+    /// unidirectional, the first the reader takes, and carries `first_length` bytes, which go
+    /// out only after the others' bytes: it is read while each of the others holds all of its
+    /// own.
     ///
     /// Panics if the reader waits [`STALLED_AFTER`] for a stream or for data.
     async fn read_streams_one_at_a_time(
         writer: &crate::Connection,
         reader: &crate::Connection,
-        uni: usize,
-        bidi: usize,
-        length: usize,
+        (uni, bidi): (usize, usize),
+        first_length: usize,
+        window: usize,
     ) {
         let streams = uni + bidi;
         assert!(uni > 0 && streams <= 256);
+        let session_id = writer.session_id();
+        let mut uni_header = Vec::new();
+        StreamHeader::new_webtransport(session_id)
+            .write(&mut uni_header)
+            .unwrap();
+        let mut bi_header = Vec::new();
+        Frame::new_webtransport(session_id)
+            .write(&mut bi_header)
+            .unwrap();
+        let uni_length = window - uni_header.len();
+        let bi_length = window - bi_header.len();
+
         let mut first = opened(async { writer.open_uni().await.unwrap().await.unwrap() }).await;
+        first.set_priority(-1).unwrap();
         let mut reading = tokio::time::timeout(STALLED_AFTER, reader.accept_uni())
             .await
             .expect("the first stream arrives")
             .unwrap();
 
-        let (blocked, mut all_blocked) = tokio::sync::mpsc::unbounded_channel();
-        let mut writers = JoinSet::new();
+        // Each stream opens before any writes: an opening stream writes its header, which has
+        // to wait for the others' data to be acknowledged once that fills the send window.
+        let mut others = Vec::new();
         for index in 1..streams {
-            let writer = writer.clone();
-            let blocked = blocked.clone();
-            writers.spawn(async move {
-                let payload = vec![index as u8; length];
-                let mut stream = opened(async {
+            others.push(
+                opened(async {
                     if index < uni {
-                        writer.open_uni().await.unwrap().await.unwrap()
+                        (writer.open_uni().await.unwrap().await.unwrap(), uni_length)
                     } else {
-                        writer.open_bi().await.unwrap().await.unwrap().0
+                        (writer.open_bi().await.unwrap().await.unwrap().0, bi_length)
                     }
                 })
-                .await;
-                let mut written = 0;
-                while written < length {
-                    match poll_once(stream.write(&payload[written..])).await {
-                        Poll::Ready(result) => written += result.unwrap(),
-                        Poll::Pending => break,
-                    }
-                }
-                blocked.send(()).unwrap();
-                stream.write_all(&payload[written..]).await.unwrap();
+                .await,
+            );
+        }
+
+        let (written, mut all_written) = tokio::sync::mpsc::unbounded_channel();
+        let mut writers = JoinSet::new();
+        for (index, (mut stream, length)) in others.into_iter().enumerate() {
+            let written = written.clone();
+            writers.spawn(async move {
+                let byte = (index + 1) as u8;
+                stream.write_all(&vec![byte; length]).await.unwrap();
+                written.send(()).unwrap();
                 stream.finish().await.unwrap();
             });
         }
         for _ in 1..streams {
-            tokio::time::timeout(STALLED_AFTER, all_blocked.recv())
+            tokio::time::timeout(STALLED_AFTER, all_written.recv())
                 .await
-                .expect("every other stream opens and fills its window");
+                .expect("every other stream takes its bytes");
         }
         writers.spawn(async move {
-            first.write_all(&vec![0; length]).await.unwrap();
+            first.write_all(&vec![0; first_length]).await.unwrap();
             first.finish().await.unwrap();
         });
 
         let mut progress = (0, 0);
-        let mut indices = vec![read_whole_stream(&mut reading, length, &mut progress).await];
+        let mut indices = vec![read_whole_stream(&mut reading, first_length, &mut progress).await];
         for _ in 1..streams {
             let accepted = tokio::time::timeout(STALLED_AFTER, async {
                 tokio::select! {
-                    stream = reader.accept_uni() => stream.unwrap(),
-                    stream = reader.accept_bi() => stream.unwrap().1,
+                    stream = reader.accept_uni() => (stream.unwrap(), uni_length),
+                    stream = reader.accept_bi() => (stream.unwrap().1, bi_length),
                 }
             })
             .await;
-            let Ok(mut stream) = accepted else {
+            let Ok((mut stream, length)) = accepted else {
                 panic!("no stream arrives after {progress:?} (streams, bytes) were read");
             };
             indices.push(read_whole_stream(&mut stream, length, &mut progress).await);
@@ -3708,26 +3804,35 @@ mod tests {
         length: usize,
         progress: &mut (usize, usize),
     ) -> u8 {
-        let mut buffer = vec![0; 64 * 1024];
-        let mut bytes = Vec::new();
+        const CHUNK: usize = 64 * 1024;
+        let mut buffer = vec![0; CHUNK];
+        let mut expected: Option<Vec<u8>> = None;
+        let mut received = 0;
         loop {
             let read = tokio::time::timeout(STALLED_AFTER, stream.read(&mut buffer)).await;
             let Ok(read) = read else {
                 panic!(
-                    "a stream stalls after {} bytes, with {progress:?} (streams, bytes) read",
-                    bytes.len()
+                    "a stream stalls after {received} bytes, with {progress:?} (streams, bytes) \
+                     read"
                 );
             };
             let Some(read) = read.unwrap() else { break };
-            bytes.extend_from_slice(&buffer[..read]);
+            let expected = expected.get_or_insert_with(|| vec![buffer[0]; CHUNK]);
+            assert!(buffer[..read] == expected[..read], "a stream mixes bytes");
+            received += read;
             progress.1 += read;
         }
         progress.0 += 1;
 
-        assert_eq!(bytes.len(), length);
-        assert!(bytes.iter().all(|&byte| byte == bytes[0]));
-        bytes[0]
+        assert_eq!(received, length);
+        expected.expect("the stream holds bytes")[0]
     }
+
+    /// The length of the first stream [`read_streams_one_at_a_time`] has the reader take under
+    /// the default configuration. Beside a full window on every other stream a peer of this
+    /// crate may open, the derived window leaves that stream 6.6 to 7.6 stream windows, so
+    /// reading 8 to its end takes connection credit that quinn grants while they hold theirs.
+    const DEFAULT_FIRST_LENGTH: usize = 8 * STREAM_RECEIVE_WINDOW as usize;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn server_reading_streams_one_at_a_time_gets_every_stream_the_client_may_open() {
@@ -3741,9 +3846,9 @@ mod tests {
         read_streams_one_at_a_time(
             &client,
             &server,
-            UNI,
-            BIDI,
-            4 * STREAM_RECEIVE_WINDOW as usize,
+            (UNI, BIDI),
+            DEFAULT_FIRST_LENGTH,
+            STREAM_RECEIVE_WINDOW as usize,
         )
         .await;
     }
@@ -3760,33 +3865,40 @@ mod tests {
         read_streams_one_at_a_time(
             &server,
             &client,
-            UNI,
-            BIDI,
-            4 * STREAM_RECEIVE_WINDOW as usize,
+            (UNI, BIDI),
+            DEFAULT_FIRST_LENGTH,
+            STREAM_RECEIVE_WINDOW as usize,
         )
         .await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn reader_taking_streams_one_at_a_time_gets_every_stream_with_lowered_limits() {
-        // 32 streams in all: above 24, streams × stream window alone stalls a reader once
-        // every stream a peer of this crate may open holds a full window.
-        const LIMIT: u16 = 16;
+    async fn reader_taking_streams_one_at_a_time_gets_every_stream_with_raised_limits() {
+        // 200 streams in all: above 24, streams × stream window alone stalls a reader once
+        // every stream a peer of this crate may open holds a full window. The derived window
+        // leaves the first stream about 31 stream windows beside them.
+        const LIMIT: u16 = 100;
+        const WINDOW: u32 = 20_000;
+        const FIRST_LENGTH: usize = 40 * WINDOW as usize;
         let (server_builder, hash) = self_signed_server();
         let server_config = server_builder
+            .stream_receive_window(VarInt::from_u32(WINDOW))
             .max_concurrent_bidi_streams(LIMIT)
             .max_concurrent_uni_streams(LIMIT)
             .build();
         let client_config = client_pinning(hash)
+            .stream_receive_window(VarInt::from_u32(WINDOW))
             .max_concurrent_bidi_streams(LIMIT)
             .max_concurrent_uni_streams(LIMIT)
             .build();
         let (server, client) = session_between(server_config, client_config).await;
         let streams = usize::from(LIMIT);
-        let length = 4 * STREAM_RECEIVE_WINDOW as usize;
+        let window = WINDOW as usize;
 
-        read_streams_one_at_a_time(&client, &server, streams - 1, streams - 1, length).await;
-        read_streams_one_at_a_time(&server, &client, streams - 1, streams, length).await;
+        let from_client = (streams - 1, streams - 1);
+        read_streams_one_at_a_time(&client, &server, from_client, FIRST_LENGTH, window).await;
+        let from_server = (streams - 1, streams);
+        read_streams_one_at_a_time(&server, &client, from_server, FIRST_LENGTH, window).await;
     }
 
     #[tokio::test]

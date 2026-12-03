@@ -2622,12 +2622,11 @@ impl<F> DnsLookupAllFuture for F where F: Future<Output = std::io::Result<Vec<So
 /// Eyeballs) has it: the section "Addresses tried" of
 /// [`Endpoint::connect`](crate::Endpoint::connect) has the details. An address where nothing
 /// answers, as when the packets sent to it are dropped, so delays the connection by 250 ms if
-/// it comes before one that answers, rather than costing the whole
-/// [`handshake_timeout`](ClientConfigBuilder::handshake_timeout). If no address answers,
-/// `connect` fails with
-/// [`ConnectionError::TimedOut`](crate::error::ConnectionError::TimedOut) once the handshake
-/// timeout has passed. Only the QUIC handshake is raced: a rejection of the session request,
-/// or a protocol error, from the server at one address is final, with no other address tried.
+/// it comes before one that answers. If no address answers, `connect` fails with
+/// [`ConnectionError::TimedOut`](crate::error::ConnectionError::TimedOut) once the
+/// [`handshake_timeout`](ClientConfigBuilder::handshake_timeout) has passed. Only the QUIC
+/// handshake is raced: a rejection of the session request, or a protocol error, from the
+/// server at one address is final, with no other address tried.
 pub trait DnsResolver: Debug {
     /// Resolves a domain name to one IP address.
     fn resolve(&self, host: &str) -> Pin<Box<dyn DnsLookupFuture>>;

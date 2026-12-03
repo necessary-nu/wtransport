@@ -318,9 +318,10 @@ pub struct ClosedStream;
 /// `WEBTRANSPORT_SESSION_GONE` (`0x170d7b68`) for the reply half of a bidirectional stream
 /// that it dropped before its application accepted it, `WEBTRANSPORT_BUFFERED_STREAM_REJECTED`
 /// (`0x3994bd84`) for a stream of another session, and the `H3_*` codes; and for every code of
-/// a peer that does not map its codes, such as a release of this crate from before the mapping,
-/// whose `reset(7)` arrives as `Http3(7)`. Both ends have to be on releases with the mapping to
-/// read each other's application codes.
+/// a peer that does not map its codes but puts the code its application gives on the wire as
+/// it is: its `reset(7)` arrives as `Http3(7)`. Such a peer reads the code 7 given here as
+/// `0x52e4a40fa8e2`, the number it has on the wire, so two ends read each other's application
+/// codes only if both map them.
 ///
 /// [`proto::error::webtransport_code_to_http_code`](crate::proto::error::webtransport_code_to_http_code)
 /// gives the number an application code has on the wire.

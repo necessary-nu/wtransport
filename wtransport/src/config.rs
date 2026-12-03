@@ -2308,10 +2308,13 @@ impl ClientConfigBuilder<states::WantsTransportConfigClient> {
     /// Maximum time [`Endpoint::connect`](crate::Endpoint::connect) may take once it has parsed
     /// the URL.
     ///
-    /// The deadline covers resolving the server's name, the QUIC handshake, the server's HTTP/3
-    /// SETTINGS and its answer to the session request. Once it passes, the client closes the
-    /// connection if there is one, with `H3_MISSING_SETTINGS` if the SETTINGS never came and
-    /// `H3_NO_ERROR` if they did, and `connect` returns
+    /// The deadline covers resolving the server's name, the QUIC handshakes of every address
+    /// `connect` tries (see "Addresses tried" in [`Endpoint::connect`](crate::Endpoint::connect)),
+    /// the server's HTTP/3 SETTINGS and its answer to the session request. Once it passes, the
+    /// attempts still in their QUIC handshake are abandoned, and quinn closes them without an
+    /// HTTP/3 error code; the client closes the connection whose handshake completed, if there
+    /// is one, with `H3_MISSING_SETTINGS` if the SETTINGS never came and `H3_NO_ERROR` if they
+    /// did; and `connect` returns
     /// [`ConnectingError::ConnectionError`](crate::error::ConnectingError::ConnectionError) with
     /// [`ConnectionError::TimedOut`](crate::error::ConnectionError::TimedOut). The
     /// [`max_idle_timeout`](Self::max_idle_timeout) does not bound this phase: any packet from

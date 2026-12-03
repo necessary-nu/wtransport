@@ -2734,9 +2734,6 @@ mod tests {
     /// The number of streams of each kind a peer may open by default.
     const STREAMS: usize = DEFAULT_MAX_CONCURRENT_STREAMS as usize;
 
-    /// How long a write may stay pending before it counts as blocked on flow control.
-    const BLOCKED_AFTER: Duration = Duration::from_millis(250);
-
     /// More than any stream receive window under test.
     const NEVER_BLOCKS_AFTER: u64 = 2_000_000;
 
@@ -2834,7 +2831,8 @@ mod tests {
 
     /// Opens `uni` unidirectional and `bidi` bidirectional streams on `connection`, starts
     /// each as a stream of WebTransport session 0 and writes to all of them until every write
-    /// blocks, returning how many bytes each stream's writes accepted.
+    /// would wait, returning how many bytes each stream's writes accepted (see
+    /// [`write_until_blocked`]).
     ///
     /// Nothing reads the peer's side of these streams, so what the writes accepted is what the
     /// peer holds. Panics if the peer's stream limits do not let a stream open within a second.
@@ -2880,8 +2878,15 @@ mod tests {
             .expect("the peer lets the stream open")
     }
 
-    /// Writes `prefix` and then filler to `stream` until a write blocks, returning how many
+    /// Writes `prefix` and then filler to `stream` until a write would wait, returning how many
     /// bytes the writes accepted.
+    ///
+    /// quinn holds a write back only once the stream has used the flow control credit the
+    /// peer granted it, or the connection all the credit granted to it, or the sender's send
+    /// window is full, and it buffers what it takes without waiting for the network. So with a
+    /// send window larger than all the writes, the count is all that the peer lets the stream
+    /// take, if the peer's grants have all arrived: those of the handshake, and any it made
+    /// since, which the caller has to have waited for.
     async fn write_until_blocked(
         mut stream: quinn::SendStream,
         prefix: Vec<u8>,
@@ -2899,15 +2904,28 @@ mod tests {
                 pending = &filler;
             }
 
-            match tokio::time::timeout(BLOCKED_AFTER, stream.write(pending)).await {
-                Ok(written) => {
+            match poll_once(stream.write(pending)).await {
+                Poll::Ready(written) => {
                     let written = written.unwrap();
                     accepted += written as u64;
                     pending = &pending[written..];
                 }
-                Err(_) => return (accepted, stream),
+                Poll::Pending => return (accepted, stream),
             }
         }
+    }
+
+    /// Waits until `connection`, a client's, has received a `MAX_DATA` frame: the one that
+    /// raises the connection receive window as the server accepts the session. Before then,
+    /// the server reads too little of the client's streams for quinn to send one.
+    async fn connection_window_raised(connection: &quinn::Connection) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while connection.stats().frame_rx.max_data == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the server raises the connection receive window");
     }
 
     /// Whether `future` is pending when first polled.
@@ -3247,6 +3265,7 @@ mod tests {
         for reloaded in [false, true] {
             let mut handshake = DefaultServerHandshake::new(reloaded).await;
             let _session = handshake.session_request().await.accept().await.unwrap();
+            connection_window_raised(&handshake.connection).await;
 
             // The control stream and the session's request stream take one of each.
             let accepted = fill_streams(&handshake.connection, STREAMS - 1, STREAMS - 1).await;
@@ -3699,8 +3718,9 @@ mod tests {
 
     /// How long the reader of [`read_streams_one_at_a_time`] may wait for a stream or for data
     /// before it counts as stalled. A stall lasts for ever, while over loopback data comes
-    /// within milliseconds.
-    const STALLED_AFTER: Duration = Duration::from_secs(2);
+    /// within milliseconds, and a heavily loaded machine has been seen to take half a second:
+    /// this is twenty times that, so only a test that stalls waits it out.
+    const STALLED_AFTER: Duration = Duration::from_secs(10);
 
     /// Establishes a session between endpoints made from `server_config` and `client_config`,
     /// returning the server's and the client's side of it.

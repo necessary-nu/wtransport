@@ -14,12 +14,9 @@ const MAX_REPLY_SIZE: usize = 4096;
 /// the whole reply.
 const EXCHANGE_DEADLINE: Duration = Duration::from_secs(10);
 
-/// WebTransport application error code 1, as HTTP/3 carries it: the reply is longer than
+/// The application error code the reply's stream is stopped with when the reply is longer than
 /// [`MAX_REPLY_SIZE`].
-const REPLY_TOO_LARGE: VarInt = match VarInt::try_from_u64(0x52e4_a40f_a8dc) {
-    Ok(code) => code,
-    Err(_) => panic!("WebTransport application error codes are varints"),
-};
+const REPLY_TOO_LARGE: u32 = 1;
 
 #[tokio::main]
 async fn main() -> Result<()> {

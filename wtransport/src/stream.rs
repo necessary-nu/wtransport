@@ -10,30 +10,31 @@ use crate::error::StreamReadExactError;
 use crate::error::StreamWriteError;
 use crate::SessionId;
 use crate::StreamId;
-use crate::VarInt;
 use std::future::Future;
 use std::pin::Pin;
-use std::task::ready;
 use std::task::Context;
 use std::task::Poll;
 use tokio::io::ReadBuf;
+use wtransport_proto::error::webtransport_code_to_http_code;
 use wtransport_proto::stream_header::StreamHeader;
 
-/// The error code a [`SendStream`] is reset with when it is dropped before it is finished.
+/// The application error code a [`SendStream`] is reset with when it is dropped before it is
+/// finished, and a [`RecvStream`] stopped with when it is dropped before a read has returned
+/// its end or the peer's reset.
 ///
-/// A receiver that reads [`StreamReadError::Reset`] with this code knows that the peer let go
-/// of the stream before finishing it: the data read so far is incomplete, however whole a
-/// message it looks, and is not to be acted on as one.
+/// A receiver that reads [`StreamReadError::Reset`] carrying
+/// [`StreamErrorCode::Application`](crate::error::StreamErrorCode::Application) of this code
+/// knows that the peer let go of the stream before finishing it: the data read so far is
+/// incomplete, however whole a message it looks, and is not to be acted on as one. A peer can
+/// also [reset](SendStream::reset) a stream with this code on purpose, and a browser does for a
+/// stream a script aborts without a code.
 ///
-/// It is `0x52e4a40fa8db`, the HTTP/3 error code that WebTransport application error code 0
-/// goes on the wire as (`WT_APPLICATION_ERROR_FIRST` in draft-ietf-webtrans-http3): a browser
-/// or another WebTransport implementation reads it as a stream error with code 0, and sends it
-/// for one, as a browser does for a stream a script aborts without a code. wtransport passes
-/// stream error codes through without that mapping, so a wtransport receiver reads this
-/// number. [`SendStream::reset`] puts its code on the wire as given, so a peer can also send
-/// this one on purpose.
+/// It goes on the wire as `0x52e4a40fa8db`, the HTTP/3 error code of WebTransport application
+/// error code 0 (`WT_APPLICATION_ERROR_FIRST` in draft-ietf-webtrans-http3), which a browser or
+/// another WebTransport implementation reads as code 0 too.
 ///
 /// ```no_run
+/// use wtransport::error::StreamErrorCode;
 /// use wtransport::error::StreamReadError;
 /// use wtransport::stream::RESET_ON_DROP_CODE;
 /// use wtransport::RecvStream;
@@ -45,7 +46,7 @@ use wtransport_proto::stream_header::StreamHeader;
 ///     match stream.read(&mut buffer).await {
 ///         Ok(Some(read)) => message.extend_from_slice(&buffer[..read]),
 ///         Ok(None) => break,
-///         Err(StreamReadError::Reset(code)) if code == RESET_ON_DROP_CODE => {
+///         Err(StreamReadError::Reset(StreamErrorCode::Application(RESET_ON_DROP_CODE))) => {
 ///             anyhow::bail!("the sender gave up after {} bytes", message.len());
 ///         }
 ///         Err(error) => return Err(error.into()),
@@ -55,10 +56,7 @@ use wtransport_proto::stream_header::StreamHeader;
 /// # Ok(())
 /// # }
 /// ```
-pub const RESET_ON_DROP_CODE: VarInt = match VarInt::try_from_u64(0x52e4_a40f_a8db) {
-    Ok(code) => code,
-    Err(_) => panic!("WT_APPLICATION_ERROR_FIRST is a valid varint"),
-};
+pub const RESET_ON_DROP_CODE: u32 = 0;
 
 /// A stream that can only be used to send data.
 ///
@@ -74,9 +72,10 @@ pub const RESET_ON_DROP_CODE: VarInt = match VarInt::try_from_u64(0x52e4_a40f_a8
 /// stream is then dropped or reset, not written to again or finished (see
 /// [Cancel safety](Self#cancel-safety)).
 ///
-/// That reset carries [`RESET_ON_DROP_CODE`], which is WebTransport application error code 0:
-/// a browser or another WebTransport implementation reads it as a stream error with code 0, and
-/// a wtransport peer reads [`StreamReadError::Reset`] carrying [`RESET_ON_DROP_CODE`].
+/// That reset carries application error code [`RESET_ON_DROP_CODE`], 0: a wtransport peer reads
+/// [`StreamReadError::Reset`] carrying
+/// [`StreamErrorCode::Application`](crate::error::StreamErrorCode::Application) of it, and a
+/// browser or another WebTransport implementation a stream error with code 0.
 ///
 /// Dropping does nothing more once a [`finish`](Self::finish) future has been polled, the stream
 /// has been shut down through [`AsyncWrite::poll_shutdown`](tokio::io::AsyncWrite::poll_shutdown)
@@ -114,7 +113,6 @@ pub const RESET_ON_DROP_CODE: VarInt = match VarInt::try_from_u64(0x52e4_a40f_a8
 /// ```no_run
 /// use std::time::Duration;
 /// use wtransport::SendStream;
-/// use wtransport::VarInt;
 ///
 /// # async fn run(mut stream: SendStream, reply: &[u8]) -> anyhow::Result<()> {
 /// let sent = tokio::time::timeout(Duration::from_secs(10), async {
@@ -127,7 +125,7 @@ pub const RESET_ON_DROP_CODE: VarInt = match VarInt::try_from_u64(0x52e4_a40f_a8
 ///     Ok(result) => result?,
 ///     Err(_elapsed) => {
 ///         // `finish` may have been reached, so dropping the stream would not stop the reply.
-///         let _ = stream.reset(VarInt::from_u32(1));
+///         let _ = stream.reset(1);
 ///         anyhow::bail!("the peer took more than 10 s to take the reply");
 ///     }
 /// }
@@ -159,8 +157,10 @@ pub const RESET_ON_DROP_CODE: VarInt = match VarInt::try_from_u64(0x52e4_a40f_a8
 ///   [`StreamWriteError::Closed`]: the write came too late, which says nothing of the peer or
 ///   the connection.
 /// - [`ConnectionReset`](std::io::ErrorKind::ConnectionReset) once the peer has stopped the
-///   stream.
-/// - [`NotConnected`](std::io::ErrorKind::NotConnected) only if the connection is lost.
+///   stream. Its inner error is [`StreamWriteError::Stopped`], with the peer's code as
+///   [`write`](Self::write) reports it.
+/// - [`NotConnected`](std::io::ErrorKind::NotConnected) only if the connection is lost. Its
+///   inner error is [`StreamWriteError::NotConnected`].
 ///
 /// [`poll_shutdown`](tokio::io::AsyncWrite::poll_shutdown) finishes the stream without waiting
 /// for the peer. It succeeds again on a stream that is already finished, and fails with
@@ -289,11 +289,13 @@ impl SendStream {
     /// previously transmitted data will no longer be retransmitted if lost. If an attempt has
     /// already been made to finish the stream, the peer may still receive all written data.
     ///
-    /// The peer reads [`StreamReadError::Reset`] carrying `error_code`, which goes on the wire as
-    /// given: it is not mapped onto the HTTP/3 error codes WebTransport reserves for application
-    /// error codes. Dropping an unfinished stream resets it too, with [`RESET_ON_DROP_CODE`] (see
-    /// [Ending the stream](Self#ending-the-stream)); after this method has been called dropping
-    /// does nothing more.
+    /// `error_code` is a WebTransport application error code. It goes on the wire as the HTTP/3
+    /// error code that draft-ietf-webtrans-http3 maps it to, so a wtransport peer reads
+    /// [`StreamReadError::Reset`] carrying
+    /// [`StreamErrorCode::Application`](crate::error::StreamErrorCode::Application) of
+    /// `error_code`, and a browser reads `error_code` too. Dropping an unfinished stream resets
+    /// it too, with [`RESET_ON_DROP_CODE`] (see [Ending the stream](Self#ending-the-stream));
+    /// after this method has been called dropping does nothing more.
     ///
     /// Once the stream has been reset, [`finish`](Self::finish) and [`stopped`](Self::stopped)
     /// return [`StreamWriteError::Closed`] at once, and shutting it down through
@@ -301,9 +303,10 @@ impl SendStream {
     /// about a reset made directly on the QUIC stream reached through `quic_stream_mut`.
     ///
     /// If called more than once, subsequent calls will result in [`ClosedStream`] error.
-    pub fn reset(&mut self, error_code: VarInt) -> Result<(), ClosedStream> {
+    pub fn reset(&mut self, error_code: u32) -> Result<(), ClosedStream> {
         self.stream.set_reset_on_drop(false);
-        self.stream.reset(error_code)?;
+        self.stream
+            .reset(webtransport_code_to_http_code(error_code))?;
         self.reset = true;
         Ok(())
     }
@@ -311,7 +314,8 @@ impl SendStream {
     /// Passively waits for the send stream to be stopped for any reason.
     ///
     /// Returns [`StreamWriteError::Stopped`] with the peer's error code once the peer stops the
-    /// stream, and [`StreamWriteError::NotConnected`] if the connection is lost.
+    /// stream (see [`StreamErrorCode`](crate::error::StreamErrorCode)), and
+    /// [`StreamWriteError::NotConnected`] if the connection is lost.
     ///
     /// Once the stream has been [finished](Self::finish), returns [`StreamWriteError::Closed`]
     /// when the peer has acknowledged all of its data. Once it has been [reset](Self::reset),
@@ -324,6 +328,12 @@ impl SendStream {
     }
 
     /// Returns a reference to the underlying QUIC stream.
+    ///
+    /// Error codes there are the numbers on the wire, not mapped: a peer's
+    /// [`stop`](RecvStream::stop) with application error code `n` arrives there as the HTTP/3
+    /// error code that
+    /// [`webtransport_code_to_http_code`](crate::proto::error::webtransport_code_to_http_code)
+    /// gives for `n`.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     #[inline(always)]
@@ -337,6 +347,12 @@ impl SendStream {
     /// `SendStream` no longer resets the stream, and it ends as a dropped [`quinn::SendStream`]
     /// does, which is with a clean finish unless it was reset. Finish or reset it through the
     /// returned reference if a cancelled writer must not look like a complete one.
+    ///
+    /// Error codes there are the numbers on the wire, not mapped: reset the stream with the
+    /// code [`webtransport_code_to_http_code`](crate::proto::error::webtransport_code_to_http_code)
+    /// gives for an application error code, for the peer to read that application code, and
+    /// read the peer's stop code with
+    /// [`http_code_to_webtransport_code`](crate::proto::error::http_code_to_webtransport_code).
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     #[inline(always)]
@@ -369,20 +385,33 @@ impl SendStream {
 /// same holds through [`AsyncReadExt`](tokio::io::AsyncReadExt): its `read` is cancel safe and
 /// its `read_exact` is not.
 ///
+/// # Reading through `AsyncRead`
+///
+/// The [`AsyncRead`](tokio::io::AsyncRead) implementation, which [`BiStream`] shares, fails with
+/// an [`std::io::Error`] whose [inner error](std::io::Error::get_ref) is the
+/// [`StreamReadError`] that [`read`](Self::read) reports:
+///
+/// - [`ConnectionReset`](std::io::ErrorKind::ConnectionReset) once the peer has reset the
+///   stream, with [`StreamReadError::Reset`] and the peer's code.
+/// - [`NotConnected`](std::io::ErrorKind::NotConnected) if the connection is lost, with
+///   [`StreamReadError::NotConnected`].
+///
 /// # Dropping
 ///
 /// A `RecvStream` dropped before a read has returned the end of the stream, or the peer's
-/// reset, [stops](Self::stop) it with code 0, which goes on the wire as given, even if every
-/// byte has arrived. The peer's writes then fail with [`StreamWriteError::Stopped`], and so may its
-/// [`finish`](SendStream::finish), if the stop reaches it before the acknowledgement of its
-/// last bytes. Read a message to its end before dropping its stream, for the sender to see it
-/// delivered.
+/// reset, [stops](Self::stop) it with application error code [`RESET_ON_DROP_CODE`], 0, even
+/// if every byte has arrived. The peer's writes then fail with [`StreamWriteError::Stopped`]
+/// carrying [`StreamErrorCode::Application`](crate::error::StreamErrorCode::Application) of that
+/// code, and so may its [`finish`](SendStream::finish), if the stop reaches it before the
+/// acknowledgement of its last bytes. Read a message to its end before dropping its stream, for
+/// the sender to see it delivered.
 #[derive(Debug)]
 pub struct RecvStream(QuicRecvStream);
 
 impl RecvStream {
     #[inline(always)]
-    pub(crate) fn new(stream: QuicRecvStream) -> Self {
+    pub(crate) fn new(mut stream: QuicRecvStream) -> Self {
+        stream.set_stop_on_drop(true);
         Self(stream)
     }
 
@@ -413,8 +442,14 @@ impl RecvStream {
     /// Stops accepting data on the stream.
     ///
     /// Discards unread data and notifies the peer to stop transmitting.
-    pub fn stop(mut self, error_code: VarInt) {
-        let _ = self.0.stop(error_code);
+    ///
+    /// `error_code` is a WebTransport application error code. It goes on the wire as the HTTP/3
+    /// error code that draft-ietf-webtrans-http3 maps it to, so a wtransport peer's writes fail
+    /// with [`StreamWriteError::Stopped`] carrying
+    /// [`StreamErrorCode::Application`](crate::error::StreamErrorCode::Application) of
+    /// `error_code`, and a browser reads `error_code` too.
+    pub fn stop(mut self, error_code: u32) {
+        let _ = self.0.stop(webtransport_code_to_http_code(error_code));
     }
 
     /// Returns the [`StreamId`] associated.
@@ -424,6 +459,12 @@ impl RecvStream {
     }
 
     /// Returns a reference to the underlying QUIC stream.
+    ///
+    /// Error codes there are the numbers on the wire, not mapped: a peer's
+    /// [`reset`](SendStream::reset) with application error code `n` arrives there as the
+    /// HTTP/3 error code that
+    /// [`webtransport_code_to_http_code`](crate::proto::error::webtransport_code_to_http_code)
+    /// gives for `n`.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     #[inline(always)]
@@ -432,6 +473,15 @@ impl RecvStream {
     }
 
     /// Returns a mutable reference to the underlying QUIC stream.
+    ///
+    /// Error codes there are the numbers on the wire, not mapped: stop the stream with the code
+    /// [`webtransport_code_to_http_code`](crate::proto::error::webtransport_code_to_http_code)
+    /// gives for an application error code, for the peer to read that application code, and
+    /// read the peer's reset code with
+    /// [`http_code_to_webtransport_code`](crate::proto::error::http_code_to_webtransport_code).
+    /// Dropping this `RecvStream` stops the stream with [`RESET_ON_DROP_CODE`] unless it has been
+    /// stopped, or its end or reset read, here or through the returned reference (see
+    /// [Dropping](Self#dropping)).
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     #[inline(always)]
@@ -448,9 +498,12 @@ impl RecvStream {
 ///
 /// Its sending side ends as a [`SendStream`] does: unless that side has been shut down through
 /// [`AsyncWrite`](tokio::io::AsyncWrite) or [finished](SendStream::finish), dropping the
-/// `BiStream` resets it (see [Ending the stream](SendStream#ending-the-stream)). Writing to it
-/// fails as writing to a `SendStream` does (see
-/// [Writing through `AsyncWrite`](SendStream#writing-through-asyncwrite)), and its reads and
+/// `BiStream` resets it (see [Ending the stream](SendStream#ending-the-stream)), and stops its
+/// receiving side as dropping a [`RecvStream`] does (see [Dropping](RecvStream#dropping)).
+/// Writing to it fails as writing to a `SendStream` does (see
+/// [Writing through `AsyncWrite`](SendStream#writing-through-asyncwrite)), reading from it as
+/// reading from a `RecvStream` does (see
+/// [Reading through `AsyncRead`](RecvStream#reading-through-asyncread)), and its reads and
 /// writes are as cancel safe as its halves' are (see
 /// [`SendStream`'s cancel safety](SendStream#cancel-safety) and
 /// [`RecvStream`'s](RecvStream#cancel-safety)).
@@ -522,32 +575,6 @@ impl From<BiStream> for (SendStream, RecvStream) {
     }
 }
 
-/// Whether `error` is quinn's report of a stream that this side has already finished or reset.
-///
-/// quinn gives that report [`std::io::ErrorKind::NotConnected`], the kind it gives a lost
-/// connection too.
-fn is_closed_stream(error: &std::io::Error) -> bool {
-    error.get_ref().is_some_and(|inner| {
-        inner.is::<quinn::ClosedStream>()
-            || matches!(
-                inner.downcast_ref::<quinn::WriteError>(),
-                Some(quinn::WriteError::ClosedStream)
-            )
-    })
-}
-
-fn closed_stream_error() -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidInput, StreamWriteError::Closed)
-}
-
-fn map_closed_stream(error: std::io::Error) -> std::io::Error {
-    if is_closed_stream(&error) {
-        closed_stream_error()
-    } else {
-        error
-    }
-}
-
 impl tokio::io::AsyncWrite for SendStream {
     #[inline(always)]
     fn poll_write(
@@ -556,7 +583,6 @@ impl tokio::io::AsyncWrite for SendStream {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.stream), cx, buf)
-            .map_err(map_closed_stream)
     }
 
     #[inline(always)]
@@ -564,35 +590,19 @@ impl tokio::io::AsyncWrite for SendStream {
         tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.stream), cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        if self.reset {
-            return Poll::Ready(Err(closed_stream_error()));
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.reset {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                StreamWriteError::Closed,
+            )));
         }
-        self.stream.set_reset_on_drop(false);
-        match ready!(tokio::io::AsyncWrite::poll_shutdown(
-            Pin::new(&mut self.stream),
-            cx
-        )) {
-            // quinn reports a closed stream only once this side has finished or reset it, and
-            // this handle has not reset it.
-            Err(error) if is_closed_stream(&error) => Poll::Ready(Ok(())),
-            result => Poll::Ready(result),
-        }
-    }
-
-    #[inline(always)]
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[std::io::IoSlice<'_>],
-    ) -> Poll<Result<usize, std::io::Error>> {
-        tokio::io::AsyncWrite::poll_write_vectored(Pin::new(&mut self.stream), cx, bufs)
-            .map_err(map_closed_stream)
-    }
-
-    #[inline(always)]
-    fn is_write_vectored(&self) -> bool {
-        tokio::io::AsyncWrite::is_write_vectored(&self.stream)
+        this.stream.set_reset_on_drop(false);
+        // quinn refuses to finish only a stream that this side has already finished or reset,
+        // and this handle has not reset it.
+        this.stream.queue_finish();
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -684,7 +694,8 @@ type DynFutureBiStream =
 ///
 /// The QUIC stream is already open when this future is created. Dropping the future before it
 /// completes resets the sending side of that stream with [`RESET_ON_DROP_CODE`], as dropping an
-/// unfinished [`SendStream`] does, and stops its receiving side.
+/// unfinished [`SendStream`] does, and stops its receiving side with that code, as dropping a
+/// [`RecvStream`] does.
 ///
 /// See [`Connection::open_bi`](crate::Connection::open_bi).
 pub struct OpeningBiStream(Pin<Box<DynFutureBiStream>>);
@@ -717,12 +728,23 @@ impl Future for OpeningBiStream {
 #[cfg(all(test, feature = "self-signed"))]
 mod tests {
     use super::*;
+    use crate::config::ServerConfig;
+    use crate::endpoint::endpoint_side::Server;
+    use crate::error::StreamErrorCode;
+    use crate::test_utils::open_client_control_stream;
+    use crate::test_utils::plain_quic_client;
     use crate::test_utils::quic_connection_pair;
+    use crate::test_utils::send_session_request;
     use crate::test_utils::session_pair;
+    use crate::tls::Identity;
     use crate::Connection;
+    use crate::Endpoint;
+    use crate::VarInt;
+    use std::net::SocketAddr;
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;
+    use wtransport_proto::frame::Frame;
 
     const MESSAGE: &[u8] = b"DEBIT 100.00;CREDIT 100.00;";
 
@@ -766,21 +788,37 @@ mod tests {
     }
 
     fn reset_on_drop() -> StreamReadError {
-        StreamReadError::Reset(RESET_ON_DROP_CODE)
+        StreamReadError::Reset(StreamErrorCode::Application(RESET_ON_DROP_CODE))
     }
 
-    /// Decodes the WebTransport application error code that `http3_code` carries, as
-    /// draft-ietf-webtrans-http3 defines the mapping, or returns `None` if it carries none.
-    fn webtransport_code(http3_code: VarInt) -> Option<u32> {
-        const FIRST: u64 = 0x52e4_a40f_a8db;
-        const LAST: u64 = 0x52e5_ac98_3162;
+    /// `WT_APPLICATION_ERROR_FIRST`, the HTTP/3 error code of application error code 0.
+    const FIRST: u64 = 0x52e4_a40f_a8db;
 
-        let code = http3_code.into_inner();
-        if !(FIRST..=LAST).contains(&code) || (code - 0x21).is_multiple_of(0x1f) {
-            return None;
-        }
-        let shifted = code - FIRST;
-        u32::try_from(shifted - shifted / 0x1f).ok()
+    /// Application error codes at the edges of the mapping, each with the HTTP/3 error code
+    /// draft-ietf-webtrans-http3 maps it to.
+    const MAPPED: [(u32, u64); 5] = [
+        (0, FIRST),
+        (7, FIRST + 7),
+        (0x1d, FIRST + 0x1d),
+        // FIRST + 0x1e is reserved.
+        (0x1e, FIRST + 0x1f),
+        (u32::MAX, 0x52e5_ac98_3162),
+    ];
+
+    /// HTTP/3 error codes that carry no application error code: below the range, reserved
+    /// codepoints in it, `H3_REQUEST_CANCELLED`, `WEBTRANSPORT_SESSION_GONE`, and past it.
+    const UNMAPPED: [u64; 7] = [
+        0,
+        5,
+        FIRST + 0x1e,
+        0x52e5_ac98_3152,
+        0x10c,
+        0x170d_7b68,
+        0x52e5_ac98_3163,
+    ];
+
+    fn quinn_code(code: u64) -> quinn::VarInt {
+        quinn::VarInt::from_u64(code).unwrap()
     }
 
     #[tokio::test]
@@ -826,13 +864,13 @@ mod tests {
             .unwrap();
         drop(stream);
 
-        match read_to_end(&mut received_stream).await {
-            (received, Err(StreamReadError::Reset(code))) if received.is_empty() => {
-                assert_eq!(code, RESET_ON_DROP_CODE);
-                assert_eq!(webtransport_code(code), Some(0), "{code}")
-            }
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(
+            read_to_end(&mut received_stream).await,
+            (
+                Vec::new(),
+                Err(StreamReadError::Reset(StreamErrorCode::Application(0)))
+            )
+        );
     }
 
     #[tokio::test]
@@ -926,8 +964,7 @@ mod tests {
             .await
             .unwrap();
 
-        let code = VarInt::from_u32(7);
-        stream.reset(code).unwrap();
+        stream.reset(7).unwrap();
         assert_eq!(
             poll_once(stream.finish()).await,
             Poll::Ready(Err(StreamWriteError::Closed))
@@ -938,7 +975,10 @@ mod tests {
         );
         assert_eq!(
             read_to_end(&mut received_stream).await,
-            (Vec::new(), Err(StreamReadError::Reset(code)))
+            (
+                Vec::new(),
+                Err(StreamReadError::Reset(StreamErrorCode::Application(7)))
+            )
         );
 
         within(async {
@@ -980,7 +1020,7 @@ mod tests {
 
         let mut stream = open_uni(&client).await;
         stream.write_all(TRUNCATED).await.unwrap();
-        stream.reset(VarInt::from_u32(1)).unwrap();
+        stream.reset(1).unwrap();
         assert_eq!(
             within(stream.write(b";")).await,
             Err(StreamWriteError::Closed)
@@ -1028,24 +1068,15 @@ mod tests {
     #[tokio::test]
     async fn reply_the_peer_stops_fails_only_its_stream() {
         let (server, client) = session_pair(None, None).await;
-        let code = VarInt::from_u32(9);
+        let stopped = StreamWriteError::Stopped(StreamErrorCode::Application(9));
 
         let (_request, client_recv) = open_bi(&client).await.split();
         let (mut reply, _) = within(server.accept_bi()).await.unwrap();
-        client_recv.stop(code);
+        client_recv.stop(9);
 
-        assert_eq!(
-            within(reply.stopped()).await,
-            StreamWriteError::Stopped(code)
-        );
-        assert_eq!(
-            within(reply.write_all(MESSAGE)).await,
-            Err(StreamWriteError::Stopped(code))
-        );
-        assert_eq!(
-            within(reply.finish()).await,
-            Err(StreamWriteError::Stopped(code))
-        );
+        assert_eq!(within(reply.stopped()).await, stopped);
+        assert_eq!(within(reply.write_all(MESSAGE)).await, Err(stopped.clone()));
+        assert_eq!(within(reply.finish()).await, Err(stopped));
 
         let (mut request, _) = open_bi(&client).await.split();
         request.write_all(MESSAGE).await.unwrap();
@@ -1061,7 +1092,7 @@ mod tests {
     async fn reset_after_truncated(
         server: &Connection,
         client: &Connection,
-        code: VarInt,
+        code: u32,
     ) -> (SendStream, RecvStream) {
         let mut sender = open_uni(client).await;
         sender.write_all(TRUNCATED).await.unwrap();
@@ -1074,69 +1105,91 @@ mod tests {
         (sender, receiver)
     }
 
-    fn reset_code_of(error: &std::io::Error) -> Option<VarInt> {
-        match error.get_ref()?.downcast_ref::<quinn::ReadError>()? {
-            quinn::ReadError::Reset(code) => VarInt::try_from_u64(code.into_inner()).ok(),
-            _ => None,
-        }
+    /// Asserts that `error` is the one a read through [`AsyncRead`](tokio::io::AsyncRead)
+    /// reports for `expected`, which a read through [`RecvStream::read`] reports: of `kind`, with
+    /// `expected` as its inner error.
+    #[track_caller]
+    fn assert_read_io_error(
+        error: &std::io::Error,
+        kind: std::io::ErrorKind,
+        expected: &StreamReadError,
+    ) {
+        assert_eq!(error.kind(), kind, "{error:?}");
+        assert_eq!(
+            error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<StreamReadError>()),
+            Some(expected),
+            "{error:?}"
+        );
+    }
+
+    /// Asserts that `error` is the one a write through [`AsyncWrite`](tokio::io::AsyncWrite)
+    /// reports for `expected`, which a write through [`SendStream::write`] reports: of `kind`,
+    /// with `expected` as its inner error.
+    #[track_caller]
+    fn assert_write_io_error(
+        error: &std::io::Error,
+        kind: std::io::ErrorKind,
+        expected: &StreamWriteError,
+    ) {
+        assert_eq!(error.kind(), kind, "{error:?}");
+        assert_eq!(
+            error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<StreamWriteError>()),
+            Some(expected),
+            "{error:?}"
+        );
     }
 
     /// Asserts, twice over, that every way of reading `stream` reports a reset with `code`.
-    async fn assert_reads_report_reset(stream: &mut RecvStream, code: VarInt) {
+    async fn assert_reads_report_reset(stream: &mut RecvStream, code: StreamErrorCode) {
+        let reset = StreamReadError::Reset(code);
         let mut buffer = [0; 8];
         for _ in 0..2 {
-            assert_eq!(
-                within(stream.read(&mut buffer)).await,
-                Err(StreamReadError::Reset(code))
-            );
+            assert_eq!(within(stream.read(&mut buffer)).await, Err(reset.clone()));
 
             match within(stream.read_exact(&mut buffer)).await {
-                Err(StreamReadExactError::Read(error)) => {
-                    assert_eq!(error, StreamReadError::Reset(code))
-                }
+                Err(StreamReadExactError::Read(error)) => assert_eq!(error, reset),
                 other => panic!("read_exact after a reset: {other:?}"),
             }
 
             let error = within(AsyncReadExt::read(stream, &mut buffer))
                 .await
                 .unwrap_err();
-            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
-            assert_eq!(reset_code_of(&error), Some(code));
+            assert_read_io_error(&error, std::io::ErrorKind::ConnectionReset, &reset);
 
             let error = within(AsyncReadExt::read_to_end(stream, &mut Vec::new()))
                 .await
                 .unwrap_err();
-            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+            assert_read_io_error(&error, std::io::ErrorKind::ConnectionReset, &reset);
         }
     }
 
     #[tokio::test]
     async fn read_after_a_reset_reports_the_reset_again() {
         let (server, client) = session_pair(None, None).await;
-        let code = VarInt::from_u32(9);
+        let code = StreamErrorCode::Application(9);
+        let reset = StreamReadError::Reset(code);
         let mut buffer = [0; 8];
 
-        let (_sender, mut receiver) = reset_after_truncated(&server, &client, code).await;
-        assert_eq!(
-            within(receiver.read(&mut buffer)).await,
-            Err(StreamReadError::Reset(code))
-        );
+        let (_sender, mut receiver) = reset_after_truncated(&server, &client, 9).await;
+        assert_eq!(within(receiver.read(&mut buffer)).await, Err(reset.clone()));
         assert_reads_report_reset(&mut receiver, code).await;
 
-        let (_sender, mut receiver) = reset_after_truncated(&server, &client, code).await;
+        let (_sender, mut receiver) = reset_after_truncated(&server, &client, 9).await;
         match within(receiver.read_exact(&mut buffer)).await {
-            Err(StreamReadExactError::Read(error)) => {
-                assert_eq!(error, StreamReadError::Reset(code))
-            }
+            Err(StreamReadExactError::Read(error)) => assert_eq!(error, reset),
             other => panic!("read_exact of a reset stream: {other:?}"),
         }
         assert_reads_report_reset(&mut receiver, code).await;
 
-        let (_sender, mut receiver) = reset_after_truncated(&server, &client, code).await;
+        let (_sender, mut receiver) = reset_after_truncated(&server, &client, 9).await;
         let error = within(AsyncReadExt::read(&mut receiver, &mut buffer))
             .await
             .unwrap_err();
-        assert_eq!(reset_code_of(&error), Some(code));
+        assert_read_io_error(&error, std::io::ErrorKind::ConnectionReset, &reset);
         assert_reads_report_reset(&mut receiver, code).await;
     }
 
@@ -1159,13 +1212,10 @@ mod tests {
     /// reports on a stream this side has finished or reset.
     #[track_caller]
     fn assert_closed(error: std::io::Error) {
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error:?}");
-        assert_eq!(
-            error
-                .get_ref()
-                .and_then(|inner| inner.downcast_ref::<StreamWriteError>()),
-            Some(&StreamWriteError::Closed),
-            "{error:?}"
+        assert_write_io_error(
+            &error,
+            std::io::ErrorKind::InvalidInput,
+            &StreamWriteError::Closed,
         );
     }
 
@@ -1208,7 +1258,7 @@ mod tests {
 
         let mut stream = open_uni(&client).await;
         stream.write_all(TRUNCATED).await.unwrap();
-        stream.reset(VarInt::from_u32(1)).unwrap();
+        stream.reset(1).unwrap();
         assert_async_writes_report_closed(&mut stream).await;
         assert_closed(within(stream.shutdown()).await.unwrap_err());
         assert_closed(within(stream.shutdown()).await.unwrap_err());
@@ -1217,53 +1267,73 @@ mod tests {
         AsyncWriteExt::write_all(&mut stream, TRUNCATED)
             .await
             .unwrap();
-        stream.send_mut().reset(VarInt::from_u32(1)).unwrap();
+        stream.send_mut().reset(1).unwrap();
         assert_async_writes_report_closed(&mut stream).await;
         assert_closed(within(stream.shutdown()).await.unwrap_err());
 
         let mut stream = open_uni(&client).await;
         stream.write_all(TRUNCATED).await.unwrap();
         let _ = poll_once(stream.finish()).await;
-        stream.reset(VarInt::from_u32(1)).unwrap();
+        stream.reset(1).unwrap();
         assert_async_writes_report_closed(&mut stream).await;
         assert_closed(within(stream.shutdown()).await.unwrap_err());
 
         assert!(poll_once(server.closed()).await.is_pending());
         assert!(poll_once(client.closed()).await.is_pending());
+    }
 
-        let mut stream = open_uni(&client).await;
-        stream.write_all(TRUNCATED).await.unwrap();
+    #[tokio::test]
+    async fn async_read_and_write_once_the_connection_is_lost_report_not_connected() {
+        let (server, client) = session_pair(None, None).await;
+
+        let mut stream = open_bi(&client).await;
+        AsyncWriteExt::write_all(&mut stream, TRUNCATED)
+            .await
+            .unwrap();
+        let _server_streams = within(server.accept_bi()).await.unwrap();
         client.close(VarInt::from_u32(0), b"");
+
         let error = within(AsyncWriteExt::write(&mut stream, b";"))
             .await
             .unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::NotConnected, "{error:?}");
+        assert_write_io_error(
+            &error,
+            std::io::ErrorKind::NotConnected,
+            &StreamWriteError::NotConnected,
+        );
+
+        let error = within(AsyncReadExt::read(&mut stream, &mut [0; 8]))
+            .await
+            .unwrap_err();
+        assert_read_io_error(
+            &error,
+            std::io::ErrorKind::NotConnected,
+            &StreamReadError::NotConnected,
+        );
     }
 
     #[tokio::test]
     async fn async_write_to_a_stream_the_peer_stopped_reports_connection_reset() {
         let (server, client) = session_pair(None, None).await;
-        let code = VarInt::from_u32(9);
+        let stopped = StreamWriteError::Stopped(StreamErrorCode::Application(9));
 
         let mut request = open_bi(&client).await;
         AsyncWriteExt::write_all(&mut request, TRUNCATED)
             .await
             .unwrap();
         let (_reply, server_recv) = within(server.accept_bi()).await.unwrap();
-        server_recv.stop(code);
-        assert_eq!(
-            within(request.send_mut().stopped()).await,
-            StreamWriteError::Stopped(code)
-        );
+        server_recv.stop(9);
+        assert_eq!(within(request.send_mut().stopped()).await, stopped);
 
         let error = within(AsyncWriteExt::write(&mut request, b";"))
             .await
             .unwrap_err();
-        assert_eq!(
-            error.kind(),
-            std::io::ErrorKind::ConnectionReset,
-            "{error:?}"
-        );
+        assert_write_io_error(&error, std::io::ErrorKind::ConnectionReset, &stopped);
+
+        let error = within(AsyncWriteExt::write_all(request.send_mut(), b";"))
+            .await
+            .unwrap_err();
+        assert_write_io_error(&error, std::io::ErrorKind::ConnectionReset, &stopped);
     }
 
     #[tokio::test]
@@ -1332,8 +1402,9 @@ mod tests {
         let session_id =
             SessionId::try_from_session_stream(StreamId::new(VarInt::from_u32(0))).unwrap();
         let reset = Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(
-            quinn::VarInt::from_u64(RESET_ON_DROP_CODE.into_inner()).unwrap(),
+            quinn_code(FIRST),
         )));
+        let stopped = Ok(Some(quinn_code(FIRST)));
 
         let opening = OpeningUniStream::new(
             session_id,
@@ -1363,8 +1434,9 @@ mod tests {
                 .unwrap(),
         );
         drop(opening);
-        let (_, mut stream) = within(peer.accept_bi()).await.unwrap();
+        let (reply, mut stream) = within(peer.accept_bi()).await.unwrap();
         assert_eq!(within(stream.read_to_end(64)).await, reset);
+        assert_eq!(within(reply.stopped()).await, stopped);
 
         let mut opening = OpeningBiStream::new(
             session_id,
@@ -1374,8 +1446,9 @@ mod tests {
         );
         assert!(poll_once(&mut opening).await.is_pending());
         drop(opening);
-        let (_, mut stream) = within(peer.accept_bi()).await.unwrap();
+        let (reply, mut stream) = within(peer.accept_bi()).await.unwrap();
         assert_eq!(within(stream.read_to_end(64)).await, reset);
+        assert_eq!(within(reply.stopped()).await, stopped);
     }
 
     #[tokio::test]
@@ -1406,5 +1479,237 @@ mod tests {
 
         let mut stream = within(server.accept_uni()).await.unwrap();
         assert_eq!(read_to_end(&mut stream).await, (MESSAGE.to_vec(), Ok(())));
+    }
+
+    /// A session that a server endpoint of this crate accepted from a plain QUIC client, which
+    /// puts stream error codes on the wire, and reads them from it, as the numbers they are.
+    struct RawPeer {
+        _server: Endpoint<Server>,
+        _client: quinn::Endpoint,
+        /// The server's side of the session.
+        session: Connection,
+        /// The client's side of the QUIC connection.
+        connection: quinn::Connection,
+        /// The client's control stream and CONNECT stream: ending either ends the session.
+        _client_streams: (quinn::SendStream, quinn::SendStream, quinn::RecvStream),
+        /// The server's control stream, once accepted: stopping it ends the connection.
+        server_streams: Vec<quinn::RecvStream>,
+    }
+
+    impl RawPeer {
+        async fn new() -> Self {
+            let identity = Identity::self_signed(["localhost"]).unwrap();
+            let client = plain_quic_client(identity.certificate_chain(), Default::default());
+            let server = Endpoint::server(
+                ServerConfig::builder()
+                    .with_bind_address(SocketAddr::from(([127, 0, 0, 1], 0)))
+                    .with_identity(identity)
+                    .unwrap()
+                    .build(),
+            )
+            .unwrap();
+            let address = server.local_addr().unwrap();
+
+            let (session, (connection, control, (request, response))) =
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(
+                        async {
+                            let incoming = server.accept().await.unwrap();
+                            incoming.await.unwrap().accept().await.unwrap()
+                        },
+                        async {
+                            let connecting = client.connect(address, "localhost").unwrap();
+                            let connection = connecting.await.unwrap();
+                            let control = open_client_control_stream(&connection).await;
+                            let request =
+                                send_session_request(&connection, "https://localhost/").await;
+                            (connection, control, request)
+                        },
+                    )
+                })
+                .await
+                .expect("the session is established");
+
+            Self {
+                _server: server,
+                _client: client,
+                session,
+                connection,
+                _client_streams: (control, request, response),
+                server_streams: Vec::new(),
+            }
+        }
+
+        /// Opens a WebTransport unidirectional stream to the server, and writes its header and
+        /// `payload` on it.
+        async fn open_uni(&self, payload: &[u8]) -> quinn::SendStream {
+            let mut buffer = Vec::new();
+            StreamHeader::new_webtransport(self.session.session_id())
+                .write(&mut buffer)
+                .unwrap();
+            buffer.extend_from_slice(payload);
+
+            let mut stream = within(self.connection.open_uni()).await.unwrap();
+            within(stream.write_all(&buffer)).await.unwrap();
+            stream
+        }
+
+        /// Opens a WebTransport bidirectional stream to the server, and writes the frame that
+        /// starts it and `payload` on it.
+        async fn open_bi(&self, payload: &[u8]) -> (quinn::SendStream, quinn::RecvStream) {
+            let mut buffer = Vec::new();
+            Frame::new_webtransport(self.session.session_id())
+                .write(&mut buffer)
+                .unwrap();
+            buffer.extend_from_slice(payload);
+
+            let (mut send, recv) = within(self.connection.open_bi()).await.unwrap();
+            within(send.write_all(&buffer)).await.unwrap();
+            (send, recv)
+        }
+
+        /// Accepts the next WebTransport unidirectional stream that the server opened, and
+        /// reads its header, keeping any other stream the server opened.
+        async fn accept_uni(&mut self) -> quinn::RecvStream {
+            let mut header = Vec::new();
+            StreamHeader::new_webtransport(self.session.session_id())
+                .write(&mut header)
+                .unwrap();
+
+            loop {
+                let mut stream = within(self.connection.accept_uni()).await.unwrap();
+                let mut first = [0; 1];
+                within(stream.read_exact(&mut first)).await.unwrap();
+                if first[0] != header[0] {
+                    self.server_streams.push(stream);
+                    continue;
+                }
+
+                let mut rest = vec![0; header.len() - 1];
+                within(stream.read_exact(&mut rest)).await.unwrap();
+                assert_eq!(rest, header[1..]);
+                return stream;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_and_stop_put_application_codes_on_the_wire_as_webtransport_maps_them() {
+        let mut peer = RawPeer::new().await;
+
+        for (code, wire) in MAPPED {
+            let mut sending = open_uni(&peer.session).await;
+            let mut receiving = peer.accept_uni().await;
+            sending.reset(code).unwrap();
+            assert_eq!(
+                within(receiving.read_to_end(64)).await,
+                Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(
+                    quinn_code(wire)
+                ))),
+                "reset({code:#x})"
+            );
+
+            let sending = peer.open_uni(b"").await;
+            let receiving = within(peer.session.accept_uni()).await.unwrap();
+            receiving.stop(code);
+            assert_eq!(
+                within(sending.stopped()).await,
+                Ok(Some(quinn_code(wire))),
+                "stop({code:#x})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn application_codes_read_back_as_given_between_two_endpoints() {
+        let (server, client) = session_pair(None, None).await;
+
+        for (code, _) in MAPPED {
+            let code_read = StreamErrorCode::Application(code);
+
+            let (_sender, mut receiver) = reset_after_truncated(&server, &client, code).await;
+            assert_eq!(
+                read_to_end(&mut receiver).await,
+                (Vec::new(), Err(StreamReadError::Reset(code_read))),
+                "reset({code:#x})"
+            );
+
+            let (mut request, _reply) = open_bi(&client).await.split();
+            request.write_all(TRUNCATED).await.unwrap();
+            let (_server_send, server_recv) = within(server.accept_bi()).await.unwrap();
+            server_recv.stop(code);
+            assert_eq!(
+                within(request.stopped()).await,
+                StreamWriteError::Stopped(code_read),
+                "stop({code:#x})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn codes_on_the_wire_read_as_application_codes_only_in_the_webtransport_range() {
+        let mut peer = RawPeer::new().await;
+
+        let mapped = MAPPED.map(|(code, wire)| (wire, StreamErrorCode::Application(code)));
+        let unmapped = UNMAPPED.map(|wire| {
+            let code = VarInt::try_from_u64(wire).unwrap();
+            (wire, StreamErrorCode::Http3(code))
+        });
+
+        for (wire, code) in mapped.into_iter().chain(unmapped) {
+            let mut sending = peer.open_uni(TRUNCATED).await;
+            let mut receiving = within(peer.session.accept_uni()).await.unwrap();
+            let mut received = [0; TRUNCATED.len()];
+            within(receiving.read_exact(&mut received)).await.unwrap();
+            sending.reset(quinn_code(wire)).unwrap();
+            assert_reads_report_reset(&mut receiving, code).await;
+
+            let mut sending = open_uni(&peer.session).await;
+            let mut receiving = peer.accept_uni().await;
+            receiving.stop(quinn_code(wire)).unwrap();
+            let stopped = StreamWriteError::Stopped(code);
+            assert_eq!(within(sending.stopped()).await, stopped, "{wire:#x}");
+            assert_eq!(
+                within(sending.write(b";")).await,
+                Err(stopped.clone()),
+                "{wire:#x}"
+            );
+            let error = within(AsyncWriteExt::write(&mut sending, b";"))
+                .await
+                .unwrap_err();
+            assert_write_io_error(&error, std::io::ErrorKind::ConnectionReset, &stopped);
+        }
+    }
+
+    #[tokio::test]
+    async fn recv_stream_dropped_before_its_end_stops_the_stream_with_application_code_0() {
+        let (server, client) = session_pair(None, None).await;
+        let stopped = StreamWriteError::Stopped(StreamErrorCode::Application(RESET_ON_DROP_CODE));
+
+        let mut sender = open_uni(&client).await;
+        sender.write_all(TRUNCATED).await.unwrap();
+        drop(within(server.accept_uni()).await.unwrap());
+        assert_eq!(within(sender.stopped()).await, stopped);
+        assert_eq!(within(sender.write_all(b";")).await, Err(stopped.clone()));
+
+        let (mut request, _reply) = open_bi(&client).await.split();
+        request.write_all(MESSAGE).await.unwrap();
+        let (_server_send, mut server_recv) = within(server.accept_bi()).await.unwrap();
+        let mut received = [0; TRUNCATED.len()];
+        within(server_recv.read_exact(&mut received)).await.unwrap();
+        drop(server_recv);
+        assert_eq!(within(request.stopped()).await, stopped);
+
+        let peer = RawPeer::new().await;
+        let on_the_wire = Ok(Some(quinn_code(FIRST)));
+
+        let sending = peer.open_uni(TRUNCATED).await;
+        drop(within(peer.session.accept_uni()).await.unwrap());
+        assert_eq!(within(sending.stopped()).await, on_the_wire);
+
+        let (sending, _reply) = peer.open_bi(TRUNCATED).await;
+        let stream = BiStream::join(within(peer.session.accept_bi()).await.unwrap());
+        drop(stream);
+        assert_eq!(within(sending.stopped()).await, on_the_wire);
     }
 }

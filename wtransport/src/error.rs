@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::fmt::Write;
 use std::net::SocketAddr;
+use wtransport_proto::error::http_code_to_webtransport_code;
 use wtransport_proto::error::ErrorCode;
 use wtransport_proto::headers::InvalidHeader;
 use wtransport_proto::ids::StatusCode;
@@ -301,26 +302,93 @@ pub enum HeadersTooLarge {
 #[error("closed stream")]
 pub struct ClosedStream;
 
+/// The error code a peer reset or stopped a stream with, in [`StreamReadError::Reset`] and
+/// [`StreamWriteError::Stopped`].
+///
+/// WebTransport gives an application's stream error code 32 bits and carries it as an HTTP/3
+/// error code of a range of its own (draft-ietf-webtrans-http3):
+/// [`SendStream::reset`](crate::stream::SendStream::reset) and
+/// [`RecvStream::stop`](crate::stream::RecvStream::stop) put their code on the wire that way,
+/// and a code read from that range is decoded to [`Application`](Self::Application). A browser
+/// maps its codes the same way, so it reads the code a wtransport peer gave, and the code a
+/// script gives arrives here as itself.
+///
+/// Any other code is [`Http3`](Self::Http3), as it is on the wire. That is what a receiver sees
+/// for the HTTP/3 error codes this crate itself puts on streams, such as
+/// `WEBTRANSPORT_SESSION_GONE` (`0x170d7b68`) for the reply half of a bidirectional stream
+/// that it dropped before its application accepted it, `WEBTRANSPORT_BUFFERED_STREAM_REJECTED`
+/// (`0x3994bd84`) for a stream of another session, and the `H3_*` codes; and for every code of
+/// a peer that does not map its codes, such as a release of this crate from before the mapping,
+/// whose `reset(7)` arrives as `Http3(7)`. Both ends have to be on releases with the mapping to
+/// read each other's application codes.
+///
+/// [`proto::error::webtransport_code_to_http_code`](crate::proto::error::webtransport_code_to_http_code)
+/// gives the number an application code has on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StreamErrorCode {
+    /// A WebTransport application error code.
+    Application(u32),
+
+    /// An HTTP/3 error code that carries no WebTransport application error code, as it is on
+    /// the wire.
+    Http3(VarInt),
+}
+
+impl StreamErrorCode {
+    /// Decodes the code a stream was reset or stopped with, as it is on the wire.
+    pub(crate) fn from_http3(code: VarInt) -> Self {
+        match http_code_to_webtransport_code(code) {
+            Some(code) => Self::Application(code),
+            None => Self::Http3(code),
+        }
+    }
+
+    /// The WebTransport application error code, if this is one.
+    pub fn application(&self) -> Option<u32> {
+        match self {
+            Self::Application(code) => Some(*code),
+            Self::Http3(_) => None,
+        }
+    }
+}
+
+impl Display for StreamErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Application(code) => write!(f, "application error code {code}"),
+            Self::Http3(code) => write!(f, "HTTP/3 error code {:#x}", code.into_inner()),
+        }
+    }
+}
+
 /// An error that arise from writing to a stream.
 #[derive(thiserror::Error, Debug, Clone, Eq, PartialEq)]
 pub enum StreamWriteError {
     /// Connection has been dropped.
+    ///
+    /// The [`AsyncWrite`](tokio::io::AsyncWrite) implementations of
+    /// [`SendStream`](crate::stream::SendStream) and [`BiStream`](crate::stream::BiStream)
+    /// report it as an [`std::io::Error`] of kind
+    /// [`NotConnected`](std::io::ErrorKind::NotConnected), whose
+    /// [inner error](std::io::Error::get_ref) is this variant.
     #[error("not connected")]
     NotConnected,
 
     /// The stream was already finished or reset locally.
     ///
-    /// The [`AsyncWrite`](tokio::io::AsyncWrite) implementations of
-    /// [`SendStream`](crate::stream::SendStream) and [`BiStream`](crate::stream::BiStream)
-    /// report it as an [`std::io::Error`] of kind
-    /// [`InvalidInput`](std::io::ErrorKind::InvalidInput), whose
-    /// [inner error](std::io::Error::get_ref) is this variant.
+    /// The [`AsyncWrite`](tokio::io::AsyncWrite) implementations report it as an
+    /// [`std::io::Error`] of kind [`InvalidInput`](std::io::ErrorKind::InvalidInput), whose
+    /// inner error is this variant.
     #[error("stream closed")]
     Closed,
 
-    /// The peer is no longer accepting data on this stream.
-    #[error("stream stopped (code: {0})")]
-    Stopped(VarInt),
+    /// The peer is no longer accepting data on this stream, and stopped it with this code.
+    ///
+    /// The [`AsyncWrite`](tokio::io::AsyncWrite) implementations report it as an
+    /// [`std::io::Error`] of kind [`ConnectionReset`](std::io::ErrorKind::ConnectionReset),
+    /// whose inner error is this variant.
+    #[error("stream stopped with {0}")]
+    Stopped(StreamErrorCode),
 
     /// QUIC protocol error.
     #[error("QUIC protocol error")]
@@ -331,17 +399,28 @@ pub enum StreamWriteError {
 #[derive(thiserror::Error, Debug, Clone, Eq, PartialEq)]
 pub enum StreamReadError {
     /// Connection has been dropped.
+    ///
+    /// The [`AsyncRead`](tokio::io::AsyncRead) implementations of
+    /// [`RecvStream`](crate::stream::RecvStream) and [`BiStream`](crate::stream::BiStream)
+    /// report it as an [`std::io::Error`] of kind
+    /// [`NotConnected`](std::io::ErrorKind::NotConnected), whose
+    /// [inner error](std::io::Error::get_ref) is this variant.
     #[error("not connected")]
     NotConnected,
 
-    /// The peer abandoned transmitting data on this stream, with this error code, as it is on
-    /// the wire.
+    /// The peer abandoned transmitting data on this stream, with this error code.
     ///
+    /// [`StreamErrorCode::Application`] of
     /// [`RESET_ON_DROP_CODE`](crate::stream::RESET_ON_DROP_CODE) means that the peer let go of
     /// the stream before finishing it, as a wtransport peer does by dropping its
-    /// [`SendStream`](crate::stream::SendStream): the data read so far is incomplete.
-    #[error("stream reset (code: {0})")]
-    Reset(VarInt),
+    /// [`SendStream`](crate::stream::SendStream), and a browser does for a stream a script
+    /// aborts without a code: the data read so far is incomplete.
+    ///
+    /// The [`AsyncRead`](tokio::io::AsyncRead) implementations report it as an
+    /// [`std::io::Error`] of kind [`ConnectionReset`](std::io::ErrorKind::ConnectionReset),
+    /// whose inner error is this variant.
+    #[error("stream reset with {0}")]
+    Reset(StreamErrorCode),
 
     /// QUIC protocol error.
     #[error("QUIC protocol error")]
@@ -674,6 +753,46 @@ mod tests {
 
         assert_eq!(error.code(), ErrorCode::Message);
         assert_eq!(error.code().to_code(), VarInt::from_u32(0x10e));
+    }
+
+    #[test]
+    fn stream_error_codes_decode_only_the_webtransport_range() {
+        for (wire, expected) in [
+            (0x52e4_a40f_a8db, StreamErrorCode::Application(0)),
+            (0x52e4_a40f_a8fa, StreamErrorCode::Application(0x1e)),
+            (0x52e5_ac98_3162, StreamErrorCode::Application(u32::MAX)),
+            (7, StreamErrorCode::Http3(VarInt::from_u32(7))),
+            (
+                0x52e4_a40f_a8f9,
+                StreamErrorCode::Http3(VarInt::try_from_u64(0x52e4_a40f_a8f9).unwrap()),
+            ),
+            (
+                0x52e5_ac98_3163,
+                StreamErrorCode::Http3(VarInt::try_from_u64(0x52e5_ac98_3163).unwrap()),
+            ),
+        ] {
+            let code = StreamErrorCode::from_http3(VarInt::try_from_u64(wire).unwrap());
+            assert_eq!(code, expected, "{wire:#x}");
+        }
+    }
+
+    #[test]
+    fn stream_error_code_says_which_kind_of_code_it_is() {
+        let application = StreamErrorCode::Application(42);
+        let http3 = StreamErrorCode::Http3(VarInt::from_u32(0x10c));
+
+        assert_eq!(application.application(), Some(42));
+        assert_eq!(http3.application(), None);
+        assert_eq!(application.to_string(), "application error code 42");
+        assert_eq!(http3.to_string(), "HTTP/3 error code 0x10c");
+        assert_eq!(
+            StreamReadError::Reset(application).to_string(),
+            "stream reset with application error code 42"
+        );
+        assert_eq!(
+            StreamWriteError::Stopped(http3).to_string(),
+            "stream stopped with HTTP/3 error code 0x10c"
+        );
     }
 
     #[test]

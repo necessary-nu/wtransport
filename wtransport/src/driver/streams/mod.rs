@@ -2,6 +2,7 @@ use crate::driver::utils::streamid_q2w;
 use crate::driver::utils::varint_q2w;
 use crate::driver::utils::varint_w2q;
 use crate::error::ClosedStream;
+use crate::error::StreamErrorCode;
 use crate::error::StreamReadError;
 use crate::error::StreamReadExactError;
 use crate::error::StreamWriteError;
@@ -18,6 +19,7 @@ use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 use tokio::io::ReadBuf;
+use wtransport_proto::error::webtransport_code_to_http_code;
 use wtransport_proto::error::ErrorCode;
 use wtransport_proto::frame::Frame;
 use wtransport_proto::session::SessionRequest;
@@ -55,11 +57,13 @@ impl QuicSendStream {
         self.reset_on_drop = code;
     }
 
-    /// Sets whether dropping this handle resets the stream with [`RESET_ON_DROP_CODE`] (see
-    /// [`set_reset_on_drop_code`](Self::set_reset_on_drop_code)).
+    /// Sets whether dropping this handle resets the stream with application error code
+    /// [`RESET_ON_DROP_CODE`] (see [`set_reset_on_drop_code`](Self::set_reset_on_drop_code)).
     #[inline(always)]
     pub fn set_reset_on_drop(&mut self, reset_on_drop: bool) {
-        self.set_reset_on_drop_code(reset_on_drop.then_some(RESET_ON_DROP_CODE));
+        self.set_reset_on_drop_code(
+            reset_on_drop.then_some(webtransport_code_to_http_code(RESET_ON_DROP_CODE)),
+        );
     }
 
     #[inline(always)]
@@ -118,7 +122,9 @@ impl QuicSendStream {
     pub async fn stopped(&mut self) -> StreamWriteError {
         match self.stream.stopped().await {
             Ok(None) => StreamWriteError::Closed,
-            Ok(Some(code)) => StreamWriteError::Stopped(varint_q2w(code)),
+            Ok(Some(code)) => {
+                StreamWriteError::Stopped(StreamErrorCode::from_http3(varint_q2w(code)))
+            }
             Err(quinn::StoppedError::ConnectionLost(_)) => StreamWriteError::NotConnected,
             Err(quinn::StoppedError::ZeroRttRejected) => StreamWriteError::QuicProto,
         }
@@ -169,7 +175,7 @@ impl tokio::io::AsyncWrite for QuicSendStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, std::io::Error>> {
-        tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.stream), cx, buf)
+        quinn::SendStream::poll_write(Pin::new(&mut self.stream), cx, buf).map_err(write_io_error)
     }
 
     #[inline(always)]
@@ -186,19 +192,6 @@ impl tokio::io::AsyncWrite for QuicSendStream {
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), std::io::Error>> {
         tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.stream), cx)
-    }
-
-    #[inline(always)]
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[std::io::IoSlice<'_>],
-    ) -> Poll<Result<usize, std::io::Error>> {
-        tokio::io::AsyncWrite::poll_write_vectored(Pin::new(&mut self.stream), cx, bufs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        tokio::io::AsyncWrite::is_write_vectored(&self.stream)
     }
 }
 
@@ -217,6 +210,9 @@ pub struct QuicRecvStream {
     /// read and a clean end of the stream to every read after it, so every later read reports
     /// this error instead: a reader that retries never takes a truncated message for a whole one.
     error: Option<quinn::ReadError>,
+    /// The code dropping this handle stops the stream with, if it has not been stopped yet.
+    /// Without one, quinn's own drop stops the stream with 0.
+    stop_on_drop: Option<VarInt>,
 }
 
 impl QuicRecvStream {
@@ -224,7 +220,16 @@ impl QuicRecvStream {
         Self {
             stream,
             error: None,
+            stop_on_drop: None,
         }
+    }
+
+    /// Sets whether dropping this handle stops the stream with application error code
+    /// [`RESET_ON_DROP_CODE`], rather than with HTTP/3 error code 0 as quinn does.
+    #[inline(always)]
+    pub fn set_stop_on_drop(&mut self, stop_on_drop: bool) {
+        self.stop_on_drop =
+            stop_on_drop.then_some(webtransport_code_to_http_code(RESET_ON_DROP_CODE));
     }
 
     /// Reads into `buf` as [`quinn::RecvStream::poll_read_buf`] does, except that once a read has
@@ -284,6 +289,7 @@ impl QuicRecvStream {
 
     #[inline(always)]
     pub fn stop(&mut self, error_code: VarInt) -> Result<(), AlreadyStop> {
+        self.stop_on_drop = None;
         self.stream
             .stop(varint_w2q(error_code))
             .map_err(|_| AlreadyStop)
@@ -327,8 +333,18 @@ impl tokio::io::AsyncRead for QuicRecvStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        ready!(self.poll_read_buf(cx, buf))?;
+        ready!(self.poll_read_buf(cx, buf)).map_err(read_io_error)?;
         Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for QuicRecvStream {
+    fn drop(&mut self) {
+        // quinn refuses to stop a stream whose end or reset has been read, so this stops only
+        // one that quinn's own drop would stop.
+        if let Some(code) = self.stop_on_drop {
+            let _ = self.stream.stop(varint_w2q(code));
+        }
     }
 }
 
@@ -460,10 +476,12 @@ pub mod bilocal {
             }
         }
 
-        /// Makes dropping the stream, from now on, reset its sending side (see
-        /// [`QuicSendStream::set_reset_on_drop`]).
+        /// Makes dropping the stream, from now on, reset its sending side and stop its
+        /// receiving side with application error code [`RESET_ON_DROP_CODE`] (see
+        /// [`QuicSendStream::set_reset_on_drop`] and [`QuicRecvStream::set_stop_on_drop`]).
         pub fn reset_on_drop(mut self) -> Self {
             self.stream.0.set_reset_on_drop(true);
+            self.stream.1.set_stop_on_drop(true);
             self
         }
     }
@@ -718,7 +736,9 @@ pub mod session {
 impl From<quinn::WriteError> for StreamWriteError {
     fn from(error: quinn::WriteError) -> Self {
         match error {
-            quinn::WriteError::Stopped(code) => StreamWriteError::Stopped(varint_q2w(code)),
+            quinn::WriteError::Stopped(code) => {
+                StreamWriteError::Stopped(StreamErrorCode::from_http3(varint_q2w(code)))
+            }
             quinn::WriteError::ConnectionLost(_) => StreamWriteError::NotConnected,
             // quinn reports a lost connection ahead of this, so it always means that this side
             // finished or reset the stream.
@@ -731,7 +751,9 @@ impl From<quinn::WriteError> for StreamWriteError {
 impl From<quinn::ReadError> for StreamReadError {
     fn from(error: quinn::ReadError) -> Self {
         match error {
-            quinn::ReadError::Reset(code) => StreamReadError::Reset(varint_q2w(code)),
+            quinn::ReadError::Reset(code) => {
+                StreamReadError::Reset(StreamErrorCode::from_http3(varint_q2w(code)))
+            }
             quinn::ReadError::ConnectionLost(_) | quinn::ReadError::ClosedStream => {
                 StreamReadError::NotConnected
             }
@@ -739,6 +761,26 @@ impl From<quinn::ReadError> for StreamReadError {
             quinn::ReadError::ZeroRttRejected => StreamReadError::QuicProto,
         }
     }
+}
+
+/// The error a read through [`AsyncRead`](tokio::io::AsyncRead) fails with for `error`: of the
+/// kind quinn gives it, carrying the [`StreamReadError`] that the stream's own reads give, so
+/// that both report a reset's code decoded.
+fn read_io_error(error: quinn::ReadError) -> std::io::Error {
+    let kind = std::io::Error::from(error.clone()).kind();
+    std::io::Error::new(kind, StreamReadError::from(error))
+}
+
+/// The error a write through [`AsyncWrite`](tokio::io::AsyncWrite) fails with for `error`, as
+/// [`read_io_error`] gives a read's. A write to a stream that this side has finished or reset is
+/// [`InvalidInput`](std::io::ErrorKind::InvalidInput), not quinn's `NotConnected`, which would
+/// make it look like a lost connection.
+fn write_io_error(error: quinn::WriteError) -> std::io::Error {
+    let kind = match error {
+        quinn::WriteError::ClosedStream => std::io::ErrorKind::InvalidInput,
+        _ => std::io::Error::from(error.clone()).kind(),
+    };
+    std::io::Error::new(kind, StreamWriteError::from(error))
 }
 
 pub mod connect;
@@ -756,6 +798,7 @@ mod tests {
     use crate::StreamId;
     use crate::VarInt;
     use std::time::Duration;
+    use wtransport_proto::error::webtransport_code_to_http_code;
     use wtransport_proto::error::ErrorCode;
     use wtransport_proto::session::SessionRequest;
 
@@ -813,7 +856,9 @@ mod tests {
 
         assert_eq!(
             reply_after(accepted).await,
-            Err(varint_w2q(RESET_ON_DROP_CODE))
+            Err(varint_w2q(webtransport_code_to_http_code(
+                RESET_ON_DROP_CODE
+            )))
         );
     }
 

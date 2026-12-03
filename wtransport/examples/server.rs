@@ -16,7 +16,6 @@ use wtransport::Identity;
 use wtransport::RecvStream;
 use wtransport::SendStream;
 use wtransport::ServerConfig;
-use wtransport::VarInt;
 
 /// The longest message read from a stream. A longer one is refused, never cut short.
 const MAX_MESSAGE_SIZE: usize = 4096;
@@ -28,27 +27,17 @@ const MAX_CONNECTIONS: usize = 1_000;
 /// How long a stream may take to bring its whole message, and then to take the reply.
 const STREAM_DEADLINE: Duration = Duration::from_secs(10);
 
-/// The WebTransport application error codes a stream is stopped or reset with, as HTTP/3
-/// carries them: code `n` is `0x52e4a40fa8db + n + n / 0x1e`. A browser reports `n`.
+/// The application error codes a stream is stopped or reset with, which a browser reports as
+/// they are.
 mod code {
-    use wtransport::VarInt;
-
-    const fn application(code: u32) -> VarInt {
-        let code = code as u64;
-        match VarInt::try_from_u64(0x52e4_a40f_a8db + code + code / 0x1e) {
-            Ok(code) => code,
-            Err(_) => panic!("WebTransport application error codes are varints"),
-        }
-    }
-
     /// The message is longer than [`MAX_MESSAGE_SIZE`](super::MAX_MESSAGE_SIZE).
-    pub const MESSAGE_TOO_LARGE: VarInt = application(1);
+    pub const MESSAGE_TOO_LARGE: u32 = 1;
 
     /// The message or the reply took longer than [`STREAM_DEADLINE`](super::STREAM_DEADLINE).
-    pub const TIMED_OUT: VarInt = application(2);
+    pub const TIMED_OUT: u32 = 2;
 
     /// The message did not arrive whole: the client reset its stream, or the read failed.
-    pub const MESSAGE_INCOMPLETE: VarInt = application(3);
+    pub const MESSAGE_INCOMPLETE: u32 = 3;
 }
 
 #[tokio::main]
@@ -184,7 +173,7 @@ async fn reply_uni(connection: Connection, recv_stream: RecvStream) -> Result<()
 #[derive(Debug, thiserror::Error)]
 #[error("message refused: {reason}")]
 struct Refused {
-    code: VarInt,
+    code: u32,
     reason: String,
 }
 

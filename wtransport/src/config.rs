@@ -2326,8 +2326,8 @@ impl ClientConfigBuilder<states::WantsTransportConfigClient> {
     /// The default is 10 seconds. `None` removes the deadline: a server can then hold `connect`
     /// for as long as it keeps the connection alive, and if no attempt completes its QUIC
     /// handshake, `connect` ends only once every attempt has failed, an attempt to an address
-    /// where nothing answers once the `max_idle_timeout` has passed, and never if there is no
-    /// idle timeout either.
+    /// where nothing answers once the `max_idle_timeout`, or three probe timeouts, about 3
+    /// seconds, if that is longer, has passed, and never if there is no idle timeout either.
     pub fn handshake_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.0.handshake_timeout = timeout;
         self
@@ -2638,10 +2638,11 @@ impl<F> DnsLookupAllFuture for F where F: Future<Output = std::io::Result<Vec<So
 /// refused, or with [`ConnectionError::TimedOut`](crate::error::ConnectionError::TimedOut) if
 /// there is none, as when no address answers. With no handshake timeout, it ends only once
 /// every attempt has failed, an attempt to an address where nothing answers once the
-/// [`max_idle_timeout`](ClientConfigBuilder::max_idle_timeout) has passed, and never if there
-/// is no idle timeout either. Only the QUIC handshake is raced: a rejection of the session
-/// request, a protocol error or the handshake timeout on the connection to the server at one
-/// address is final, with no other address tried.
+/// [`max_idle_timeout`](ClientConfigBuilder::max_idle_timeout), or three probe timeouts, about
+/// 3 seconds, if that is longer, has passed, and never if there is no idle timeout either. Only
+/// the QUIC handshake is raced: a rejection of the session request, a protocol error or the
+/// handshake timeout on the connection to the server at one address is final, with no other
+/// address tried.
 pub trait DnsResolver: Debug {
     /// Resolves a domain name to one IP address.
     fn resolve(&self, host: &str) -> Pin<Box<dyn DnsLookupFuture>>;

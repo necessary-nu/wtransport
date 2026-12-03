@@ -427,9 +427,11 @@ impl Endpoint<endpoint_side::Client> {
     /// one that works. It then returns the error of the earliest address, in the order above,
     /// whose attempt failed other than by timing out: the server refused the connection, the
     /// client refused the server's certificate, or the like. An attempt times out, with
-    /// [`ConnectionError::TimedOut`], as it does when nothing answers at its address within the
-    /// [`max_idle_timeout`](crate::config::ClientConfigBuilder::max_idle_timeout). If no
-    /// attempt has failed other than by timing out, this returns [`ConnectionError::TimedOut`].
+    /// [`ConnectionError::TimedOut`], once nothing has come from its address for the
+    /// [`max_idle_timeout`](crate::config::ClientConfigBuilder::max_idle_timeout), or for
+    /// three probe timeouts if that is longer, which for an attempt that never heard from its
+    /// address is about 3 seconds. If no attempt has failed other than by timing out, this
+    /// returns [`ConnectionError::TimedOut`].
     ///
     /// Only the QUIC handshake is raced. The server's SETTINGS, the session request and its
     /// response pass on the one connection that won, and whatever they end in is final: a
@@ -439,11 +441,11 @@ impl Endpoint<endpoint_side::Client> {
     ///
     /// An address where nothing answers, as when the packets sent to it are dropped, delays
     /// the connection by 250 ms if it is tried before one that answers. Without a handshake
-    /// timeout, an attempt that gets no answer fails only once the `max_idle_timeout` has
-    /// passed: if no attempt completes its QUIC handshake, this ends once every attempt has
-    /// failed, each after the idle timeout at the latest, and never if there is no idle
-    /// timeout either and an address does not answer. A resolver that gives one address, as
-    /// one that implements only [`DnsResolver::resolve`] does, has only that address tried.
+    /// timeout, if no attempt completes its QUIC handshake, this ends only once every attempt
+    /// has failed, which an attempt that gets no answer does once it has timed out as above,
+    /// and never if there is no idle timeout either and an address does not answer. A resolver
+    /// that gives one address, as one that implements only [`DnsResolver::resolve`] does, has
+    /// only that address tried.
     ///
     /// Each attempt that fails is logged at debug level with `tracing`, with its address and
     /// error, and so is the number of resolved addresses left untried when more than 8

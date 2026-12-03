@@ -3102,6 +3102,56 @@ mod tests {
         ));
     }
 
+    /// The deadline connect applies is the one configured, `None` none at all, and the default
+    /// one is 10 seconds: checked on the paused clock, which takes no real time, with a name
+    /// that never resolves, so that only the deadline can end connect.
+    #[tokio::test(start_paused = true)]
+    async fn connect_applies_the_handshake_timeout_configured() {
+        /// Longer than any deadline under test.
+        const WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+        let config = |handshake_timeout| {
+            let builder = ClientConfig::builder()
+                .with_bind_address(loopback())
+                .with_server_certificate_hashes([])
+                .dns_resolver(UnresponsiveResolver);
+            match handshake_timeout {
+                Some(handshake_timeout) => builder.handshake_timeout(handshake_timeout).build(),
+                None => builder.build(),
+            }
+        };
+
+        for (configured, applied) in [
+            (Some(Some(KEPT_DEADLINE)), Some(KEPT_DEADLINE)),
+            (Some(None), None),
+            (None, Some(Duration::from_secs(10))),
+        ] {
+            let client = Endpoint::client(config(configured)).unwrap();
+            let started = tokio::time::Instant::now();
+
+            let connected = tokio::time::timeout(WAIT, client.connect("https://localhost/")).await;
+
+            let elapsed = started.elapsed();
+            match applied {
+                Some(deadline) => {
+                    assert!(
+                        matches!(
+                            connected,
+                            Ok(Err(ConnectingError::ConnectionError(
+                                ConnectionError::TimedOut
+                            )))
+                        ),
+                        "{configured:?}: {connected:?}"
+                    );
+                    assert_eq!(elapsed, deadline, "{configured:?}");
+                }
+                None => {
+                    assert!(connected.is_err(), "{configured:?}: {connected:?}");
+                    assert_eq!(elapsed, WAIT);
+                }
+            }
+        }
+    }
+
     #[cfg(feature = "quinn")]
     #[tokio::test]
     async fn unsupported_quic_version_is_an_error() {

@@ -2604,27 +2604,42 @@ impl<F> DnsLookupAllFuture for F where F: Future<Output = std::io::Result<Vec<So
 /// A trait for asynchronously resolving domain names to IP addresses using DNS.
 ///
 /// [`Endpoint::connect`](crate::Endpoint::connect) calls
-/// [`resolve_all`](Self::resolve_all), and connects to the first address it returns of an
-/// address family the client's socket can send to: an IPv4 socket cannot send to IPv6
-/// addresses, nor an IPv6 socket that is IPv6-only, or bound to a given IPv6 address, to IPv4
-/// or IPv4-mapped ones. If none is of such a family, `connect` fails at once with
+/// [`resolve_all`](Self::resolve_all), and tries the addresses it returns of an address family
+/// the client's socket can send to: an IPv4 socket cannot send to IPv6 addresses, nor an IPv6
+/// socket that is IPv6-only, or bound to a given IPv6 address, to IPv4 or IPv4-mapped ones. A
+/// socket bound to the unspecified IPv6 address and open to IPv4 too, as the default binding
+/// is, sends to both. If no address is of such a family, `connect` fails at once with
 /// [`ConnectingError::InvalidRemoteAddress`](crate::error::ConnectingError::InvalidRemoteAddress).
 ///
-/// Only that one address is tried, never the next. If nothing answers there, as when the
-/// packets sent to it are dropped, `connect` waits out the whole
-/// [`handshake_timeout`](ClientConfigBuilder::handshake_timeout) and fails with
-/// [`ConnectionError::TimedOut`](crate::error::ConnectionError::TimedOut). A socket bound to
-/// the unspecified IPv6 address and open to IPv4 too, as the default binding is, sends to
-/// both families, so it tries the first address resolved. Order the addresses accordingly,
-/// or bind the client to the family that reaches the server.
+/// It tries each of those addresses once, at most 8 of them, in the order returned but with
+/// the address families alternating, starting with the family of the first address. It
+/// starts a QUIC connection attempt to the first, then one to the next each time 250 ms pass
+/// without any attempt having completed its QUIC handshake, or at once when an attempt fails,
+/// and goes on with the first attempt to complete its QUIC handshake, as RFC 8305 (Happy
+/// Eyeballs) has it: the section "Addresses tried" of
+/// [`Endpoint::connect`](crate::Endpoint::connect) has the details. An address where nothing
+/// answers, as when the packets sent to it are dropped, so delays the connection by 250 ms if
+/// it comes before one that answers, rather than costing the whole
+/// [`handshake_timeout`](ClientConfigBuilder::handshake_timeout). If no address answers,
+/// `connect` fails with
+/// [`ConnectionError::TimedOut`](crate::error::ConnectionError::TimedOut) once the handshake
+/// timeout has passed. Only the QUIC handshake is raced: a rejection of the session request,
+/// or a protocol error, from the server at one address is final, with no other address tried.
 pub trait DnsResolver: Debug {
     /// Resolves a domain name to one IP address.
     fn resolve(&self, host: &str) -> Pin<Box<dyn DnsLookupFuture>>;
 
     /// Resolves a domain name to every IP address it has, in the order to prefer them.
     ///
-    /// The default returns the one address [`resolve`](Self::resolve) gives, which may be of
-    /// a family the client's socket cannot send to while the name has addresses of the other.
+    /// [`Endpoint::connect`](crate::Endpoint::connect) tries them in that order, but with the
+    /// address families alternating, starting with the family of the first, and tries at most
+    /// 8 of them.
+    ///
+    /// The default returns the one address [`resolve`](Self::resolve) gives, the only one
+    /// `connect` then tries: if nothing answers there, `connect` waits out the whole
+    /// [`handshake_timeout`](ClientConfigBuilder::handshake_timeout), and that address may be
+    /// of a family the client's socket cannot send to while the name has addresses of the
+    /// other.
     fn resolve_all(&self, host: &str) -> Pin<Box<dyn DnsLookupAllFuture>> {
         let lookup = self.resolve(host);
 

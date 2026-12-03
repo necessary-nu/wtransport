@@ -411,9 +411,12 @@ impl Endpoint<endpoint_side::Client> {
     /// address is left. Attempts already started go on. The first attempt to complete its QUIC
     /// handshake, the one to the earlier address if two complete together, gives the
     /// connection, and every other attempt is abandoned and its connection closed at that
-    /// moment. If every attempt fails, this returns the error of the attempt to the first
-    /// address. An error that no other address would change ends it at once, with no further
-    /// address tried: [`ConnectingError::EndpointStopping`],
+    /// moment. A closed attempt still counts in [`open_connections`](Endpoint::open_connections),
+    /// and [`wait_idle`](Endpoint::wait_idle) waits for it, until quinn has drained it: three
+    /// probe timeouts, about 3 seconds for an attempt that never heard from its address. If
+    /// every attempt fails, this returns the error of the attempt to the first address. An
+    /// error that no other address would change ends it at once, with no further address
+    /// tried: [`ConnectingError::EndpointStopping`],
     /// [`ConnectingError::InvalidServerName`], [`ConnectingError::InvalidQuicConfig`],
     /// [`ConnectingError::CidsExhausted`] and [`ConnectionError::CidsExhausted`], and
     /// [`ConnectionError::LocallyClosed`] once the endpoint is [closed](Endpoint::close).

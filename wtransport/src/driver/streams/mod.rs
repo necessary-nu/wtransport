@@ -78,6 +78,19 @@ impl QuicSendStream {
         Ok(())
     }
 
+    /// Writes as [`write`](Self::write) does, for an implementation of
+    /// [`tokio::io::AsyncWrite`]: the error is an [`std::io::Error`] of the kind quinn gives,
+    /// or [`InvalidInput`](std::io::ErrorKind::InvalidInput) on a stream this side has
+    /// finished or reset, whose inner error is the [`StreamWriteError`] `write` reports.
+    #[inline(always)]
+    pub fn poll_write_io(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        quinn::SendStream::poll_write(Pin::new(&mut self.stream), cx, buf).map_err(write_io_error)
+    }
+
     #[inline(always)]
     pub async fn finish(&mut self) -> Result<(), StreamWriteError> {
         self.queue_finish();
@@ -165,33 +178,6 @@ impl wtransport_proto::bytes::AsyncWrite for QuicSendStream {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.stream), cx, buf)
-    }
-}
-
-impl tokio::io::AsyncWrite for QuicSendStream {
-    #[inline(always)]
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<Result<usize, std::io::Error>> {
-        quinn::SendStream::poll_write(Pin::new(&mut self.stream), cx, buf).map_err(write_io_error)
-    }
-
-    #[inline(always)]
-    fn poll_flush(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
-        tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.stream), cx)
-    }
-
-    #[inline(always)]
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
-        tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.stream), cx)
     }
 }
 

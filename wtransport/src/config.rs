@@ -232,18 +232,22 @@ const TLS_PROBE_SERVER_NAME: &str = "wtransport.invalid";
 /// rustls checks a configuration for QUIC only when a connection is made with it, and quinn
 /// panics if that fails, while it holds its endpoint's lock: the panic poisons the lock and
 /// aborts the process. Making a connection here moves the check to configuration time.
+///
+/// quinn's own check comes first: some rustls releases also refuse a configuration without the
+/// cipher suite of initial packets, and the reason given must not depend on the release.
 fn quic_server_crypto(
     tls_config: TlsServerConfig,
 ) -> Result<Arc<quinn::crypto::rustls::QuicServerConfig>, InvalidTlsConfig> {
     check_alpn(&tls_config.alpn_protocols)?;
     let tls_config = Arc::new(tls_config);
 
-    rustls::quic::ServerConnection::new(tls_config.clone(), rustls::quic::Version::V1, Vec::new())
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls_config.clone())
+        .map_err(|_| InvalidTlsConfig(TlsConfigRefusal::NoInitialCipherSuite))?;
+
+    rustls::quic::ServerConnection::new(tls_config, rustls::quic::Version::V1, Vec::new())
         .map_err(|error| InvalidTlsConfig(TlsConfigRefusal::Rustls(error)))?;
 
-    quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)
-        .map(Arc::new)
-        .map_err(|_| InvalidTlsConfig(TlsConfigRefusal::NoInitialCipherSuite))
+    Ok(Arc::new(crypto))
 }
 
 /// quinn's crypto configuration of a client TLS configuration this crate makes.
@@ -262,17 +266,18 @@ fn quic_client_crypto(
     let server_name = rustls::pki_types::ServerName::try_from(TLS_PROBE_SERVER_NAME)
         .expect("the probe's server name is a DNS name");
 
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config.clone())
+        .map_err(|_| InvalidTlsConfig(TlsConfigRefusal::NoInitialCipherSuite))?;
+
     rustls::quic::ClientConnection::new(
-        tls_config.clone(),
+        tls_config,
         rustls::quic::Version::V1,
         server_name,
         Vec::new(),
     )
     .map_err(|error| InvalidTlsConfig(TlsConfigRefusal::Rustls(error)))?;
 
-    quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
-        .map(Arc::new)
-        .map_err(|_| InvalidTlsConfig(TlsConfigRefusal::NoInitialCipherSuite))
+    Ok(Arc::new(crypto))
 }
 
 /// Handshake timeout of every configuration whose builder was not given one.
@@ -3881,8 +3886,8 @@ mod tests {
              cipher suite, which protects QUIC initial packets",
         ));
 
-        // Each configuration is refused by one check alone: the rustls connection made from it,
-        // or quinn's.
+        // The first configuration of each side passes quinn's check and is refused by the rustls
+        // connection made from it; the second is refused by quinn's check.
         let mut tcp_early_data = server_tls(identity.clone_identity(), &[]);
         tcp_early_data.max_early_data_size = 16_384;
         let no_initial_suite_server =

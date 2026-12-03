@@ -413,28 +413,41 @@ impl Endpoint<endpoint_side::Client> {
     /// connection, and every other attempt is abandoned and its connection closed at that
     /// moment. A closed attempt still counts in [`open_connections`](Endpoint::open_connections),
     /// and [`wait_idle`](Endpoint::wait_idle) waits for it, until quinn has drained it: three
-    /// probe timeouts, about 3 seconds for an attempt that never heard from its address. If
-    /// every attempt fails, this returns the error of the attempt to the first address. An
+    /// probe timeouts, about 3 seconds for an attempt that never heard from its address. An
     /// error that no other address would change ends it at once, with no further address
-    /// tried: [`ConnectingError::EndpointStopping`],
+    /// tried, and is what this returns: [`ConnectingError::EndpointStopping`],
     /// [`ConnectingError::InvalidServerName`], [`ConnectingError::InvalidQuicConfig`],
     /// [`ConnectingError::CidsExhausted`] and [`ConnectionError::CidsExhausted`], and
     /// [`ConnectionError::LocallyClosed`] once the endpoint is [closed](Endpoint::close).
     ///
+    /// If no attempt completes its QUIC handshake, this ends once every attempt has failed, or
+    /// once the [`handshake_timeout`](crate::config::ClientConfigBuilder::handshake_timeout)
+    /// has passed, whichever comes first. Until then, it waits for the addresses that have not
+    /// answered, though an attempt to another address has failed, since one of them may be the
+    /// one that works. It then returns the error of the earliest address, in the order above,
+    /// whose attempt failed other than by timing out: the server refused the connection, the
+    /// client refused the server's certificate, or the like. An attempt times out, with
+    /// [`ConnectionError::TimedOut`], as it does when nothing answers at its address within the
+    /// [`max_idle_timeout`](crate::config::ClientConfigBuilder::max_idle_timeout). If no
+    /// attempt has failed other than by timing out, this returns [`ConnectionError::TimedOut`].
+    ///
     /// Only the QUIC handshake is raced. The server's SETTINGS, the session request and its
     /// response pass on the one connection that won, and whatever they end in is final: a
     /// rejection or a protocol error from the server at one address is not followed by an
-    /// attempt at another.
+    /// attempt at another, and the handshake timeout passing then gives
+    /// [`ConnectionError::TimedOut`], whatever the other attempts failed with.
     ///
     /// An address where nothing answers, as when the packets sent to it are dropped, delays
-    /// the connection by 250 ms if it is tried before one that answers. If none answers, this
-    /// waits out the whole
-    /// [`handshake_timeout`](crate::config::ClientConfigBuilder::handshake_timeout) and fails
-    /// with [`ConnectionError::TimedOut`]. Without a handshake timeout, it fails once every
-    /// attempt has, and an attempt that gets no answer fails only once the
-    /// [`max_idle_timeout`](crate::config::ClientConfigBuilder::max_idle_timeout) has passed,
-    /// or never if there is none. A resolver that gives one address, as one that implements
-    /// only [`DnsResolver::resolve`] does, has only that address tried.
+    /// the connection by 250 ms if it is tried before one that answers. Without a handshake
+    /// timeout, an attempt that gets no answer fails only once the `max_idle_timeout` has
+    /// passed: if no attempt completes its QUIC handshake, this ends once every attempt has
+    /// failed, each after the idle timeout at the latest, and never if there is no idle
+    /// timeout either and an address does not answer. A resolver that gives one address, as
+    /// one that implements only [`DnsResolver::resolve`] does, has only that address tried.
+    ///
+    /// Each attempt that fails is logged at debug level with `tracing`, with its address and
+    /// error, and so is the number of resolved addresses left untried when more than 8
+    /// resolve.
     ///
     /// # Examples
     ///
@@ -481,7 +494,11 @@ impl Endpoint<endpoint_side::Client> {
     ///
     /// Returns [`ConnectingError::ConnectionError`] with [`ConnectionError::TimedOut`] if the
     /// connection is not established within the
-    /// [`handshake_timeout`](crate::config::ClientConfigBuilder::handshake_timeout).
+    /// [`handshake_timeout`](crate::config::ClientConfigBuilder::handshake_timeout), unless no
+    /// attempt has completed its QUIC handshake and one has failed other than by timing out:
+    /// it then returns, at that deadline or once every attempt has failed if that comes first,
+    /// the error of the earliest address whose attempt failed that way (see "Addresses
+    /// tried"). If every attempt times out first, it returns [`ConnectionError::TimedOut`] too.
     ///
     /// Returns [`ConnectingError::InvalidRemoteAddress`] at once if the client's socket cannot
     /// send to the URL's IP address, or to any address its host resolves to: an IPv4 socket
@@ -528,14 +545,17 @@ impl Endpoint<endpoint_side::Client> {
         let session_request = session_request(&url, &options.additional_headers)?;
 
         let progress = HandshakeProgress::default();
-        let connecting = self.connect_url(url, session_request, &progress);
+        let failure = RaceFailure::default();
+        let connecting = self.connect_url(url, session_request, &progress, &failure);
 
         match progress
             .within(self.side.handshake_timeout, connecting)
             .await
         {
             Ok(result) => result,
-            Err(Elapsed { .. }) => Err(ConnectingError::ConnectionError(ConnectionError::TimedOut)),
+            Err(Elapsed { .. }) => Err(failure
+                .take()
+                .unwrap_or(ConnectingError::ConnectionError(ConnectionError::TimedOut))),
         }
     }
 
@@ -544,6 +564,7 @@ impl Endpoint<endpoint_side::Client> {
         url: Url,
         session_request_proto: SessionRequestProto,
         progress: &HandshakeProgress,
+        failure: &RaceFailure<ConnectingError>,
     ) -> Result<Connection, ConnectingError> {
         let host = url.host().expect("https scheme must have an host");
         let port = url.port().unwrap_or(443);
@@ -570,7 +591,14 @@ impl Endpoint<endpoint_side::Client> {
         };
 
         let candidates = self.side.reach.candidates(&socket_addresses);
-        let raced = race(&candidates, |socket_address| {
+        if socket_addresses.len() > MAX_CONNECTION_ATTEMPTS {
+            debug!(
+                "{} of the {} addresses resolved left untried",
+                socket_addresses.len() - candidates.len(),
+                socket_addresses.len()
+            );
+        }
+        let raced = race(&candidates, failure, |socket_address| {
             attempt(&self.endpoint, socket_address, &server_name)
         });
 
@@ -1819,8 +1847,11 @@ const MAX_CONNECTION_ATTEMPTS: usize = 8;
 /// How an attempt to connect to one address failed.
 #[derive(Debug)]
 enum AttemptError<E> {
-    /// Another address may do better.
+    /// Another address may do better, and the error says what went wrong at this one.
     Address(E),
+    /// The attempt timed out, as one does when nothing answers at its address: another address
+    /// may do better, and the error says no more than that nothing answered in time.
+    TimedOut(E),
     /// Any other address would fail the same way, as when the endpoint is closing: nothing
     /// more is tried.
     Final(E),
@@ -1836,29 +1867,69 @@ fn attempt(
     let connecting = endpoint.connect(socket_address, server_name);
 
     async move {
-        let connecting = connecting.map_err(|connect_error| {
-            let of_the_address =
-                matches!(connect_error, quinn::ConnectError::InvalidRemoteAddress(_));
-            let error = ConnectingError::with_connect_error(connect_error);
-            match of_the_address {
-                true => AttemptError::Address(error),
-                false => AttemptError::Final(error),
+        let result = match connecting {
+            Ok(connecting) => connecting.await.map_err(|connection_error| {
+                let kind = match connection_error {
+                    // Both are the endpoint's doing: on this side, nothing else closes a
+                    // connection still in its handshake, and the connection IDs are the
+                    // endpoint's.
+                    quinn::ConnectionError::LocallyClosed
+                    | quinn::ConnectionError::CidsExhausted => AttemptError::Final,
+                    quinn::ConnectionError::TimedOut => AttemptError::TimedOut,
+                    _ => AttemptError::Address,
+                };
+                kind(ConnectingError::ConnectionError(connection_error.into()))
+            }),
+            Err(connect_error) => {
+                let of_the_address =
+                    matches!(connect_error, quinn::ConnectError::InvalidRemoteAddress(_));
+                let error = ConnectingError::with_connect_error(connect_error);
+                Err(match of_the_address {
+                    true => AttemptError::Address(error),
+                    false => AttemptError::Final(error),
+                })
             }
-        })?;
+        };
 
-        connecting.await.map_err(|connection_error| {
-            // Both are the endpoint's doing: on this side, nothing else closes a connection
-            // still in its handshake, and the connection IDs are the endpoint's.
-            let of_the_endpoint = matches!(
-                connection_error,
-                quinn::ConnectionError::LocallyClosed | quinn::ConnectionError::CidsExhausted
-            );
-            let error = ConnectingError::ConnectionError(connection_error.into());
-            match of_the_endpoint {
-                true => AttemptError::Final(error),
-                false => AttemptError::Address(error),
-            }
-        })
+        if let Err(
+            AttemptError::Address(error)
+            | AttemptError::TimedOut(error)
+            | AttemptError::Final(error),
+        ) = &result
+        {
+            debug!("Connection attempt to {socket_address} failed: {error}");
+        }
+        result
+    }
+}
+
+/// The failure a race that ends with no winner reports: that of the earliest candidate whose
+/// attempt failed with [`AttemptError::Address`]. Kept apart from the race's future, which
+/// records it, so that it outlives that future when a deadline drops it.
+struct RaceFailure<E>(Mutex<Option<(usize, E)>>);
+
+impl<E> Default for RaceFailure<E> {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+impl<E> RaceFailure<E> {
+    /// Records that the attempt to candidate `candidate` failed with `error`, unless an
+    /// earlier candidate's failure is recorded.
+    fn record(&self, candidate: usize, error: E) {
+        let mut recorded = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if recorded
+            .as_ref()
+            .is_none_or(|&(earliest, _)| candidate < earliest)
+        {
+            *recorded = Some((candidate, error));
+        }
+    }
+
+    fn take(&self) -> Option<E> {
+        let mut recorded = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        recorded.take().map(|(_, error)| error)
     }
 }
 
@@ -1867,16 +1938,20 @@ fn attempt(
 ///
 /// It starts the attempt to the first candidate at once, and the next candidate's once
 /// [`CONNECTION_ATTEMPT_DELAY`] has passed since it last started one, or at once for each
-/// attempt that fails with [`AttemptError::Address`], until there are no more candidates.
-/// Attempts already started go on.
+/// attempt that fails with [`AttemptError::Address`] or [`AttemptError::TimedOut`], until there
+/// are no more candidates. Attempts already started go on.
 ///
 /// Returns the output of the first attempt to succeed, of the earliest candidate among those
-/// that succeed together; or else the error of the first to fail with
-/// [`AttemptError::Final`]; or else, once every attempt has failed, the error of the first
-/// candidate's attempt, `None` only if there are no candidates. The attempts still running are
-/// dropped as it returns, whatever they would have ended in.
+/// that succeed together, and leaves `failure` empty; or else the error of the first to fail
+/// with [`AttemptError::Final`]; or else, once every attempt has failed, the error `failure`
+/// holds, or if it holds none the error of the first candidate's attempt, `None` only if there
+/// are no candidates. Until then, `failure` holds the error of the earliest candidate whose
+/// attempt has failed with [`AttemptError::Address`], for a caller whose deadline drops this
+/// future to report. The attempts still running are dropped as it returns, whatever they would
+/// have ended in.
 async fn race<T, E, F>(
     candidates: &[SocketAddr],
+    failure: &RaceFailure<E>,
     mut attempt: impl FnMut(SocketAddr) -> F,
 ) -> Result<T, Option<E>>
 where
@@ -1885,7 +1960,7 @@ where
     let mut waiting = candidates.iter().copied().enumerate();
     let mut running: Vec<(usize, Pin<Box<F>>)> = Vec::new();
     let mut to_start = 1;
-    let mut first_error = None;
+    let mut first_timeout = None;
     let mut next_start = pin!(tokio::time::sleep(CONNECTION_ATTEMPT_DELAY));
 
     std::future::poll_fn(|cx| loop {
@@ -1904,13 +1979,21 @@ where
         while let Some((candidate, attempting)) = running.get_mut(index) {
             match attempting.as_mut().poll(cx) {
                 Poll::Pending => index += 1,
-                Poll::Ready(Ok(output)) => return Poll::Ready(Ok(output)),
+                Poll::Ready(Ok(output)) => {
+                    failure.take();
+                    return Poll::Ready(Ok(output));
+                }
                 Poll::Ready(Err(AttemptError::Final(error))) => {
                     return Poll::Ready(Err(Some(error)));
                 }
                 Poll::Ready(Err(AttemptError::Address(error))) => {
+                    failure.record(*candidate, error);
+                    running.remove(index);
+                    to_start += 1;
+                }
+                Poll::Ready(Err(AttemptError::TimedOut(error))) => {
                     if *candidate == 0 {
-                        first_error = Some(error);
+                        first_timeout = Some(error);
                     }
                     running.remove(index);
                     to_start += 1;
@@ -1920,7 +2003,7 @@ where
 
         if waiting.len() == 0 {
             return match running.is_empty() {
-                true => Poll::Ready(Err(first_error.take())),
+                true => Poll::Ready(Err(failure.take().or(first_timeout.take()))),
                 false => Poll::Pending,
             };
         }
@@ -2016,8 +2099,13 @@ mod race_tests {
     enum Outcome {
         /// Completes its handshake after this long.
         Succeeds(Duration),
+        /// Completes its QUIC handshake after this long, and the rest of the session's
+        /// handshake on its connection never ends.
+        Connects(Duration),
         /// Fails after this long, as another address might not.
         Fails(Duration),
+        /// Times out after this long, as an attempt does when nothing answers.
+        TimesOut(Duration),
         /// Fails after this long, as any other address would.
         FailsFinally(Duration),
         /// Never ends.
@@ -2027,8 +2115,10 @@ mod race_tests {
     /// What a race did, each time counted from its start.
     #[derive(Debug, Default)]
     struct Raced {
-        /// What it returned, `None` if the deadline passed first. An attempt's output and
-        /// error are its address.
+        /// What it returned; or, if the deadline passed first, what [`Endpoint::connect`]
+        /// returns then: the failure the race recorded, `None` for a timeout. Also `None` if a
+        /// race with no deadline has not ended in a day. An attempt's output and error are its
+        /// address.
         result: Option<Result<SocketAddr, Option<SocketAddr>>>,
         /// When it returned, or the deadline passed.
         ended: Duration,
@@ -2056,7 +2146,8 @@ mod race_tests {
     }
 
     /// Races attempts to the addresses of `outcomes`, in that order, each doing what its
-    /// outcome says, within `deadline`, or a day if there is none.
+    /// outcome says, then runs the rest of the session's handshake on the connection that won,
+    /// all within `deadline`, or a day if there is none.
     async fn race_outcomes(
         outcomes: &[(SocketAddr, Outcome)],
         deadline: Option<Duration>,
@@ -2064,13 +2155,18 @@ mod race_tests {
         let start = Instant::now();
         let raced = Arc::new(Mutex::new(Raced::default()));
         let candidates: Vec<SocketAddr> = outcomes.iter().map(|&(address, _)| address).collect();
-
-        let racing = race(&candidates, |socket_address| {
+        let outcome_of = |socket_address| {
             let (_, outcome) = outcomes
                 .iter()
                 .find(|&&(address, _)| address == socket_address)
                 .copied()
                 .unwrap();
+            outcome
+        };
+        let failure = RaceFailure::default();
+
+        let racing = race(&candidates, &failure, |socket_address| {
+            let outcome = outcome_of(socket_address);
             raced
                 .lock()
                 .unwrap()
@@ -2087,8 +2183,13 @@ mod race_tests {
                 // Moved whole: the block would otherwise capture only the field it sets.
                 let mut abandoned = abandoned;
                 let (after, result) = match outcome {
-                    Outcome::Succeeds(after) => (after, Ok(socket_address)),
+                    Outcome::Succeeds(after) | Outcome::Connects(after) => {
+                        (after, Ok(socket_address))
+                    }
                     Outcome::Fails(after) => (after, Err(AttemptError::Address(socket_address))),
+                    Outcome::TimesOut(after) => {
+                        (after, Err(AttemptError::TimedOut(socket_address)))
+                    }
                     Outcome::FailsFinally(after) => {
                         (after, Err(AttemptError::Final(socket_address)))
                     }
@@ -2102,10 +2203,27 @@ mod race_tests {
                 result
             }
         });
-        // So that a race that never ends fails its test, and at once, as the paused clock skips
-        // ahead whenever every task waits on a timer.
-        let deadline = deadline.unwrap_or(Duration::from_secs(24 * 60 * 60));
-        let result = tokio::time::timeout(deadline, racing).await.ok();
+        let connecting = async {
+            let won = racing.await;
+            if let Ok(winner) = won {
+                if let Outcome::Connects(_) = outcome_of(winner) {
+                    std::future::pending::<()>().await;
+                }
+            }
+            won
+        };
+        let result = match deadline {
+            Some(deadline) => match tokio::time::timeout(deadline, connecting).await {
+                Ok(result) => Some(result),
+                Err(Elapsed { .. }) => failure.take().map(|error| Err(Some(error))),
+            },
+            // So that a race that never ends fails its test, and at once, as the paused clock
+            // skips ahead whenever every task waits on a timer.
+            None => {
+                let day = Duration::from_secs(24 * 60 * 60);
+                tokio::time::timeout(day, connecting).await.ok()
+            }
+        };
 
         let mut raced = Arc::into_inner(raced).unwrap().into_inner().unwrap();
         raced.result = result;
@@ -2306,6 +2424,141 @@ mod race_tests {
             raced.abandoned,
             [(v6(1), deadline), (v4(1), deadline), (v6(2), deadline)]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failure_is_reported_at_the_deadline_while_another_address_does_not_answer() {
+        let deadline = ms(1000);
+        let raced = race_outcomes(
+            &[
+                (v6(1), Outcome::Fails(Duration::ZERO)),
+                (v4(1), Outcome::Hangs),
+            ],
+            Some(deadline),
+        )
+        .await;
+
+        assert_eq!(raced.result, Some(Err(Some(v6(1)))));
+        assert_eq!(raced.ended, deadline);
+        assert_eq!(
+            raced.started,
+            [(v6(1), Duration::ZERO), (v4(1), Duration::ZERO)]
+        );
+        assert_eq!(raced.abandoned, [(v4(1), deadline)]);
+
+        let raced = race_outcomes(
+            &[(v6(1), Outcome::Hangs), (v4(1), Outcome::Fails(ms(10)))],
+            Some(deadline),
+        )
+        .await;
+
+        assert_eq!(raced.result, Some(Err(Some(v4(1)))));
+        assert_eq!(raced.ended, deadline);
+        assert_eq!(raced.started, [(v6(1), Duration::ZERO), (v4(1), DELAY)]);
+        assert_eq!(raced.abandoned, [(v6(1), deadline)]);
+    }
+
+    /// The first candidate's attempt times out last.
+    #[tokio::test(start_paused = true)]
+    async fn failure_is_reported_over_the_first_candidate_timing_out() {
+        let raced = race_outcomes(
+            &[
+                (v6(1), Outcome::TimesOut(ms(1000))),
+                (v4(1), Outcome::Fails(ms(10))),
+            ],
+            None,
+        )
+        .await;
+
+        assert_eq!(raced.result, Some(Err(Some(v4(1)))));
+        assert_eq!(raced.ended, ms(1000));
+        assert_eq!(raced.started, [(v6(1), Duration::ZERO), (v4(1), DELAY)]);
+        assert!(raced.abandoned.is_empty(), "{:?}", raced.abandoned);
+    }
+
+    /// The later candidate's attempt fails first.
+    #[tokio::test(start_paused = true)]
+    async fn failure_of_the_earlier_candidate_is_reported() {
+        let deadline = ms(1000);
+        let raced = race_outcomes(
+            &[
+                (v6(1), Outcome::Fails(DELAY + ms(100))),
+                (v4(1), Outcome::Fails(ms(10))),
+                (v6(2), Outcome::Hangs),
+            ],
+            Some(deadline),
+        )
+        .await;
+
+        assert_eq!(raced.result, Some(Err(Some(v6(1)))));
+        assert_eq!(raced.ended, deadline);
+        assert_eq!(
+            raced.started,
+            [
+                (v6(1), Duration::ZERO),
+                (v4(1), DELAY),
+                (v6(2), DELAY + ms(10))
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attempts_that_only_time_out_give_the_first_candidate_error_or_a_timeout() {
+        let raced = race_outcomes(
+            &[
+                (v6(1), Outcome::TimesOut(ms(1000))),
+                (v4(1), Outcome::TimesOut(ms(10))),
+            ],
+            None,
+        )
+        .await;
+
+        assert_eq!(raced.result, Some(Err(Some(v6(1)))));
+        assert_eq!(raced.ended, ms(1000));
+
+        let deadline = ms(1000);
+        let raced = race_outcomes(
+            &[(v6(1), Outcome::TimesOut(ms(10))), (v4(1), Outcome::Hangs)],
+            Some(deadline),
+        )
+        .await;
+
+        assert_eq!(raced.result, None);
+        assert_eq!(raced.ended, deadline);
+    }
+
+    /// Once an attempt has won, the deadline that passes during the rest of the handshake is a
+    /// timeout, whatever the attempts that lost failed with.
+    #[tokio::test(start_paused = true)]
+    async fn failures_before_a_winner_are_not_reported() {
+        let deadline = ms(1000);
+        let raced = race_outcomes(
+            &[
+                (v6(1), Outcome::Fails(Duration::ZERO)),
+                (v4(1), Outcome::Connects(ms(100))),
+            ],
+            Some(deadline),
+        )
+        .await;
+
+        assert_eq!(raced.result, None);
+        assert_eq!(raced.ended, deadline);
+        assert_eq!(
+            raced.started,
+            [(v6(1), Duration::ZERO), (v4(1), Duration::ZERO)]
+        );
+
+        let raced = race_outcomes(
+            &[
+                (v6(1), Outcome::Fails(Duration::ZERO)),
+                (v4(1), Outcome::Succeeds(ms(100))),
+            ],
+            Some(deadline),
+        )
+        .await;
+
+        assert_eq!(raced.result, Some(Ok(v4(1))));
+        assert_eq!(raced.ended, ms(100));
     }
 
     #[tokio::test(start_paused = true)]
@@ -3504,6 +3757,128 @@ mod tests {
         assert_eq!(client.open_connections(), 0);
     }
 
+    /// What this crate's endpoint module logs at debug level on the current thread while the
+    /// guard [`capture`](Self::capture) returns is held.
+    #[derive(Clone, Default)]
+    struct DebugLog(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for DebugLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl DebugLog {
+        fn capture(&self) -> tracing::subscriber::DefaultGuard {
+            let log = self.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || log.clone())
+                .with_env_filter("wtransport::endpoint=debug")
+                .with_ansi(false)
+                .without_time()
+                .with_target(false)
+                .finish();
+            tracing::subscriber::set_default(subscriber)
+        }
+
+        fn lines(&self) -> Vec<String> {
+            let log = self.0.lock().unwrap();
+            String::from_utf8_lossy(&log)
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    /// The client's refusal of the certificate of the server at one address is what connect
+    /// reports, though it waits until the deadline for another address, where nothing answers.
+    #[tokio::test]
+    async fn connect_reports_the_failure_of_an_address_that_answered() {
+        let (server, _) = server_with_handshake_timeout(None);
+        let refusing = server.local_addr().unwrap();
+        let (_socket, silent) = silent_address();
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+        let untrusted = identity.certificate_chain();
+        let accepting = tokio::spawn(async move {
+            while let Some(incoming) = server.accept().await {
+                tokio::spawn(incoming.into_future());
+            }
+        });
+        let log = DebugLog::default();
+        let _logging = log.capture();
+
+        let connect = |socket_addresses: Vec<SocketAddr>| {
+            let client = racing_client(untrusted, socket_addresses, Some(RACE_DEADLINE));
+            async move {
+                let started = Instant::now();
+                let connected = client.connect("https://localhost/").await;
+                (connected, started.elapsed())
+            }
+        };
+        let (refusing_first, silent_first) = tokio::time::timeout(HANG_GUARD, async {
+            tokio::join!(
+                connect(vec![refusing, silent]),
+                connect(vec![silent, refusing])
+            )
+        })
+        .await
+        .expect("connect ends");
+        accepting.abort();
+
+        for (connected, elapsed) in [refusing_first, silent_first] {
+            assert!(
+                matches!(
+                    &connected,
+                    Err(ConnectingError::ConnectionError(ConnectionError::QuicProto(error)))
+                        if error.to_string().contains("invalid peer certificate")
+                ),
+                "{connected:?}"
+            );
+            assert!(elapsed >= RACE_DEADLINE, "{elapsed:?}");
+        }
+        let log = log.lines();
+        let failed = format!("Connection attempt to {refusing} failed: QUIC protocol error: ");
+        let logged = log.iter().filter(|line| line.contains(&failed)).count();
+        assert_eq!(logged, 2, "{log:#?}");
+        let silent = silent.to_string();
+        assert!(!log.iter().any(|line| line.contains(&silent)), "{log:#?}");
+    }
+
+    #[tokio::test]
+    async fn addresses_left_untried_are_logged() {
+        let (_server, certificate_chain) = server_with_handshake_timeout(None);
+        let sockets: Vec<(std::net::UdpSocket, SocketAddr)> =
+            (0..10).map(|_| silent_address()).collect();
+        let addresses = sockets.iter().map(|&(_, address)| address).collect();
+        let client = racing_client(&certificate_chain, addresses, Some(DEADLINE));
+        let log = DebugLog::default();
+        let _logging = log.capture();
+
+        let connected = tokio::time::timeout(HANG_GUARD, client.connect("https://localhost/"))
+            .await
+            .expect("connect ends");
+
+        assert!(
+            matches!(
+                connected,
+                Err(ConnectingError::ConnectionError(ConnectionError::TimedOut))
+            ),
+            "{connected:?}"
+        );
+        let log = log.lines();
+        let untried = "2 of the 10 addresses resolved left untried";
+        assert_eq!(
+            log.iter().filter(|line| line.contains(untried)).count(),
+            1,
+            "{log:#?}"
+        );
+    }
+
     /// Only the QUIC handshake is raced: what the server that answered first does with the
     /// session request is final, though an attempt to another address is still running, or
     /// still to start.
@@ -3617,6 +3992,34 @@ mod tests {
             matches!(
                 &failed,
                 Err(AttemptError::Final(ConnectingError::InvalidServerName(_)))
+            ),
+            "{failed:?}"
+        );
+
+        let mut config = ClientConfig::builder()
+            .with_bind_address(loopback())
+            .with_server_certificate_hashes([])
+            .build();
+        let mut transport_config = quinn::TransportConfig::default();
+        transport_config
+            .initial_rtt(Duration::from_millis(10))
+            .max_idle_timeout(Some(Duration::from_millis(200).try_into().unwrap()));
+        config
+            .quic_config
+            .transport_config(Arc::new(transport_config));
+        let impatient = Endpoint::client(config).unwrap();
+        let failed = tokio::time::timeout(
+            HANG_GUARD,
+            attempt(&impatient.endpoint, silent, "localhost"),
+        )
+        .await
+        .expect("the attempt ends");
+        assert!(
+            matches!(
+                &failed,
+                Err(AttemptError::TimedOut(ConnectingError::ConnectionError(
+                    ConnectionError::TimedOut
+                )))
             ),
             "{failed:?}"
         );

@@ -2316,12 +2316,18 @@ impl ClientConfigBuilder<states::WantsTransportConfigClient> {
     /// is one, with `H3_MISSING_SETTINGS` if the SETTINGS never came and `H3_NO_ERROR` if they
     /// did; and `connect` returns
     /// [`ConnectingError::ConnectionError`](crate::error::ConnectingError::ConnectionError) with
-    /// [`ConnectionError::TimedOut`](crate::error::ConnectionError::TimedOut). The
-    /// [`max_idle_timeout`](Self::max_idle_timeout) does not bound this phase: any packet from
-    /// the server, a keep-alive included, restarts it.
+    /// [`ConnectionError::TimedOut`](crate::error::ConnectionError::TimedOut), unless no
+    /// attempt has completed its QUIC handshake and one has failed other than by timing out,
+    /// as when the client refused the certificate of the server at one address while nothing
+    /// answered at another: it then returns the error of the earliest address whose attempt
+    /// failed that way. The [`max_idle_timeout`](Self::max_idle_timeout) does not bound this
+    /// phase: any packet from the server, a keep-alive included, restarts it.
     ///
     /// The default is 10 seconds. `None` removes the deadline: a server can then hold `connect`
-    /// for as long as it keeps the connection alive.
+    /// for as long as it keeps the connection alive, and if no attempt completes its QUIC
+    /// handshake, `connect` ends only once every attempt has failed, an attempt to an address
+    /// where nothing answers once the `max_idle_timeout` has passed, and never if there is no
+    /// idle timeout either.
     pub fn handshake_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.0.handshake_timeout = timeout;
         self
@@ -2622,11 +2628,20 @@ impl<F> DnsLookupAllFuture for F where F: Future<Output = std::io::Result<Vec<So
 /// Eyeballs) has it: the section "Addresses tried" of
 /// [`Endpoint::connect`](crate::Endpoint::connect) has the details. An address where nothing
 /// answers, as when the packets sent to it are dropped, so delays the connection by 250 ms if
-/// it comes before one that answers. If no address answers, `connect` fails with
-/// [`ConnectionError::TimedOut`](crate::error::ConnectionError::TimedOut) once the
-/// [`handshake_timeout`](ClientConfigBuilder::handshake_timeout) has passed. Only the QUIC
-/// handshake is raced: a rejection of the session request, or a protocol error, from the
-/// server at one address is final, with no other address tried.
+/// it comes before one that answers.
+///
+/// If no attempt completes its QUIC handshake, `connect` waits for the addresses that have not
+/// answered, though an attempt to another address has failed, until the
+/// [`handshake_timeout`](ClientConfigBuilder::handshake_timeout) passes or every attempt has
+/// failed. It then fails with the error of the earliest address, in the order tried, whose
+/// attempt failed other than by timing out, such as one whose server's certificate the client
+/// refused, or with [`ConnectionError::TimedOut`](crate::error::ConnectionError::TimedOut) if
+/// there is none, as when no address answers. With no handshake timeout, it ends only once
+/// every attempt has failed, an attempt to an address where nothing answers once the
+/// [`max_idle_timeout`](ClientConfigBuilder::max_idle_timeout) has passed, and never if there
+/// is no idle timeout either. Only the QUIC handshake is raced: a rejection of the session
+/// request, a protocol error or the handshake timeout on the connection to the server at one
+/// address is final, with no other address tried.
 pub trait DnsResolver: Debug {
     /// Resolves a domain name to one IP address.
     fn resolve(&self, host: &str) -> Pin<Box<dyn DnsLookupFuture>>;

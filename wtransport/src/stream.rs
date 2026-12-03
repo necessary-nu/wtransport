@@ -331,9 +331,7 @@ impl SendStream {
     ///
     /// Error codes there are the numbers on the wire, not mapped: a peer's
     /// [`stop`](RecvStream::stop) with application error code `n` arrives there as the HTTP/3
-    /// error code that
-    /// [`webtransport_code_to_http_code`](crate::proto::error::webtransport_code_to_http_code)
-    /// gives for `n`.
+    /// error code that [`webtransport_code_to_http_code`] gives for `n`.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     #[inline(always)]
@@ -349,9 +347,8 @@ impl SendStream {
     /// returned reference if a cancelled writer must not look like a complete one.
     ///
     /// Error codes there are the numbers on the wire, not mapped: reset the stream with the
-    /// code [`webtransport_code_to_http_code`](crate::proto::error::webtransport_code_to_http_code)
-    /// gives for an application error code, for the peer to read that application code, and
-    /// read the peer's stop code with
+    /// code [`webtransport_code_to_http_code`] gives for an application error code, for the peer
+    /// to read that application code, and read the peer's stop code with
     /// [`http_code_to_webtransport_code`](crate::proto::error::http_code_to_webtransport_code).
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
@@ -462,9 +459,7 @@ impl RecvStream {
     ///
     /// Error codes there are the numbers on the wire, not mapped: a peer's
     /// [`reset`](SendStream::reset) with application error code `n` arrives there as the
-    /// HTTP/3 error code that
-    /// [`webtransport_code_to_http_code`](crate::proto::error::webtransport_code_to_http_code)
-    /// gives for `n`.
+    /// HTTP/3 error code that [`webtransport_code_to_http_code`] gives for `n`.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     #[inline(always)]
@@ -475,9 +470,8 @@ impl RecvStream {
     /// Returns a mutable reference to the underlying QUIC stream.
     ///
     /// Error codes there are the numbers on the wire, not mapped: stop the stream with the code
-    /// [`webtransport_code_to_http_code`](crate::proto::error::webtransport_code_to_http_code)
-    /// gives for an application error code, for the peer to read that application code, and
-    /// read the peer's reset code with
+    /// [`webtransport_code_to_http_code`] gives for an application error code, for the peer to
+    /// read that application code, and read the peer's reset code with
     /// [`http_code_to_webtransport_code`](crate::proto::error::http_code_to_webtransport_code).
     /// Dropping this `RecvStream` stops the stream with [`RESET_ON_DROP_CODE`] unless it has been
     /// stopped, or its end or reset read, here or through the returned reference (see

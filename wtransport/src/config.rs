@@ -976,8 +976,10 @@ impl ServerConfigBuilder<states::WantsIdentity> {
 
     /// Allows for manual configuration of a custom TLS setup using a provided
     /// [`rustls::ServerConfig`], which must be able to secure QUIC connections (see
-    /// *Errors* below). A suitable configuration can be obtained using the `ring` crypto
-    /// provider with a set of versions containing [`rustls::version::TLS13`].
+    /// *Errors* below). A suitable configuration can be obtained using
+    /// [`rustls::crypto::aws_lc_rs::default_provider`], whose first key exchange group is
+    /// the hybrid post-quantum X25519MLKEM768, with a set of versions containing
+    /// [`rustls::version::TLS13`].
     ///
     /// This method is provided for advanced users who need fine-grained control over the
     /// TLS configuration. It allows you to pass a preconfigured [`rustls::ServerConfig`]
@@ -2004,8 +2006,10 @@ impl ClientConfigBuilder<states::WantsRootStore> {
 
     /// Allows for manual configuration of a custom TLS setup using a provided
     /// [`rustls::ClientConfig`], which must be able to secure QUIC connections (see
-    /// *Errors* below). A suitable configuration can be obtained using the `ring` crypto
-    /// provider with a set of versions containing [`rustls::version::TLS13`].
+    /// *Errors* below). A suitable configuration can be obtained using
+    /// [`rustls::crypto::aws_lc_rs::default_provider`], whose first key exchange group is
+    /// the hybrid post-quantum X25519MLKEM768, with a set of versions containing
+    /// [`rustls::version::TLS13`].
     ///
     /// This method is provided for advanced users who need fine-grained control over the
     /// TLS configuration. It allows you to pass a preconfigured [`rustls::ClientConfig`]

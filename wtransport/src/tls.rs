@@ -1301,16 +1301,12 @@ fn read_cert_file(path: &Path, seen: &mut SeenFiles) -> std::io::Result<Option<(
     Ok(Some((contents, whole)))
 }
 
+/// The aws-lc-rs provider, whose first key exchange group is the hybrid post-quantum
+/// X25519MLKEM768 because the manifest enables rustls's `prefer-post-quantum` feature.
+/// The order matters on the client: a rustls server takes the first group in the client's
+/// list that it supports.
 fn default_crypto_provider() -> CryptoProvider {
-    #[cfg(feature = "ring")]
-    {
-        rustls::crypto::ring::default_provider()
-    }
-
-    #[cfg(not(feature = "ring"))]
-    {
-        rustls::crypto::aws_lc_rs::default_provider()
-    }
+    rustls::crypto::aws_lc_rs::default_provider()
 }
 
 /// TLS configurations and utilities server-side.
@@ -1326,6 +1322,13 @@ pub mod server {
     /// in the input argument of the function.
     ///
     /// Client authentication is not required in this configuration.
+    ///
+    /// # Key exchange
+    ///
+    /// The server accepts the hybrid post-quantum group X25519MLKEM768 and the classical
+    /// groups X25519, P-256 and P-384 (X25519 is left out with the `fips` feature). A
+    /// connection uses the first of them in the client's list, so a client that puts
+    /// X25519MLKEM768 first, as this crate's client does, gets it.
     ///
     /// # Arguments
     ///
@@ -1370,6 +1373,14 @@ pub mod client {
     /// it will use the standard safe default mechanism (using the Web PKI mechanism).
     ///
     /// Client authentication is not required in this configuration.
+    ///
+    /// # Key exchange
+    ///
+    /// The client offers the hybrid post-quantum group X25519MLKEM768 first, then the
+    /// classical groups X25519, P-256 and P-384. Its first message also carries the X25519
+    /// half of the hybrid share on its own, so a server without ML-KEM can pick X25519
+    /// without another round trip. With the `fips` feature X25519 is left out, and such a
+    /// server has to ask for a P-256 or P-384 share.
     ///
     /// # Arguments
     ///
@@ -2177,6 +2188,203 @@ mod tests {
                     let _ = std::fs::remove_file(&self.0);
                 }
             }
+        }
+    }
+
+    #[cfg(feature = "self-signed")]
+    mod key_exchange {
+        use super::*;
+        use rustls::crypto::aws_lc_rs::kx_group;
+        use rustls::crypto::SupportedKxGroup;
+        use rustls::quic::Connection;
+        use rustls::quic::KeyChange;
+        use rustls::quic::Space;
+        use rustls::sign::SingleCertAndKey;
+        use rustls::HandshakeKind;
+        use rustls::NamedGroup;
+
+        fn identity() -> Identity {
+            Identity::self_signed(["localhost"]).unwrap()
+        }
+
+        fn roots(identity: &Identity) -> Arc<RootCertStore> {
+            let mut roots = RootCertStore::empty();
+            roots
+                .add(CertificateDer::from(
+                    identity.certificate_chain().as_slice()[0].der().to_vec(),
+                ))
+                .unwrap();
+            Arc::new(roots)
+        }
+
+        fn provider_with(kx_groups: &[&'static dyn SupportedKxGroup]) -> Arc<CryptoProvider> {
+            Arc::new(CryptoProvider {
+                kx_groups: kx_groups.to_vec(),
+                ..default_crypto_provider()
+            })
+        }
+
+        fn server_with(identity: &Identity, provider: Arc<CryptoProvider>) -> rustls::ServerConfig {
+            let certified_key = identity.certified_key(&provider).unwrap();
+            let mut config = rustls::ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified_key)));
+            config.alpn_protocols = vec![WEBTRANSPORT_ALPN.to_vec()];
+            config
+        }
+
+        fn client_with(identity: &Identity, provider: Arc<CryptoProvider>) -> rustls::ClientConfig {
+            let mut config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots(identity))
+                .with_no_client_auth();
+            config.alpn_protocols = vec![WEBTRANSPORT_ALPN.to_vec()];
+            config
+        }
+
+        /// One end of an in-memory QUIC handshake and the packet number space its next
+        /// handshake messages belong to.
+        struct Peer {
+            connection: Connection,
+            space: Space,
+        }
+
+        impl Peer {
+            fn new(connection: impl Into<Connection>) -> Self {
+                Self {
+                    connection: connection.into(),
+                    space: Space::Initial,
+                }
+            }
+        }
+
+        /// Passes every handshake message `from` has to send to `to`, one packet number
+        /// space at a time, as QUIC would.
+        fn deliver(from: &mut Peer, to: &mut Peer) {
+            loop {
+                let mut messages = Vec::new();
+                let key_change = from.connection.write_hs(&mut messages);
+                if !messages.is_empty() {
+                    to.connection
+                        .read_hs_in_space(&messages, from.space)
+                        .unwrap();
+                }
+                match key_change {
+                    Some(KeyChange::Handshake { .. }) => from.space = Space::Handshake,
+                    Some(KeyChange::OneRtt { .. }) => from.space = Space::ApplicationData,
+                    None if messages.is_empty() => break,
+                    None => {}
+                }
+            }
+        }
+
+        /// Runs a QUIC handshake in memory and returns the group each side negotiated and
+        /// the kind of handshake the server saw.
+        fn handshake(
+            client: rustls::ClientConfig,
+            server: rustls::ServerConfig,
+        ) -> (NamedGroup, NamedGroup, HandshakeKind) {
+            let mut client = Peer::new(
+                rustls::quic::ClientConnection::new(
+                    Arc::new(client),
+                    rustls::quic::Version::V1,
+                    "localhost".try_into().unwrap(),
+                    b"client transport parameters".to_vec(),
+                )
+                .unwrap(),
+            );
+            let mut server = Peer::new(
+                rustls::quic::ServerConnection::new(
+                    Arc::new(server),
+                    rustls::quic::Version::V1,
+                    b"server transport parameters".to_vec(),
+                )
+                .unwrap(),
+            );
+
+            for _ in 0..4 {
+                deliver(&mut client, &mut server);
+                deliver(&mut server, &mut client);
+            }
+            let (client, server) = (client.connection, server.connection);
+            assert!(!client.is_handshaking() && !server.is_handshaking());
+
+            (
+                client.negotiated_key_exchange_group().unwrap().name(),
+                server.negotiated_key_exchange_group().unwrap().name(),
+                server.handshake_kind().unwrap(),
+            )
+        }
+
+        #[test]
+        fn crate_configurations_prefer_hybrid_post_quantum_group() {
+            let identity = identity();
+            let server = server::build_default_tls_config(identity.clone_identity()).unwrap();
+            let client = client::build_default_tls_config(roots(&identity), None);
+
+            for provider in [server.crypto_provider(), client.crypto_provider()] {
+                assert_eq!(provider.kx_groups[0].name(), NamedGroup::X25519MLKEM768);
+            }
+        }
+
+        #[test]
+        fn crate_client_and_server_agree_on_hybrid_post_quantum_group() {
+            let identity = identity();
+            let server = server::build_default_tls_config(identity.clone_identity()).unwrap();
+            let client = client::build_default_tls_config(roots(&identity), None);
+
+            assert_eq!(
+                handshake(client, server),
+                (
+                    NamedGroup::X25519MLKEM768,
+                    NamedGroup::X25519MLKEM768,
+                    HandshakeKind::Full
+                )
+            );
+        }
+
+        /// The first classical group of the crate's configurations, and the handshake the
+        /// crate's client has with a server that supports only that group. The client sends
+        /// the X25519 half of its hybrid share on its own as well, so such a server answers
+        /// at once; FIPS builds have no X25519, so the server must ask for a P-256 share.
+        fn classical() -> (&'static dyn SupportedKxGroup, HandshakeKind) {
+            if cfg!(feature = "aws-lc-rs-fips") {
+                (
+                    kx_group::SECP256R1,
+                    HandshakeKind::FullWithHelloRetryRequest,
+                )
+            } else {
+                (kx_group::X25519, HandshakeKind::Full)
+            }
+        }
+
+        #[test]
+        fn crate_server_accepts_client_without_post_quantum_group() {
+            let (group, _) = classical();
+            let identity = identity();
+            let server = server::build_default_tls_config(identity.clone_identity()).unwrap();
+            let client = client_with(&identity, provider_with(&[group]));
+
+            assert_eq!(
+                handshake(client, server),
+                (group.name(), group.name(), HandshakeKind::Full)
+            );
+        }
+
+        #[test]
+        fn crate_client_reaches_server_without_post_quantum_group() {
+            let (group, kind) = classical();
+            let identity = identity();
+            let server = server_with(&identity, provider_with(&[group]));
+            let client = client::build_default_tls_config(roots(&identity), None);
+
+            assert_eq!(
+                handshake(client, server),
+                (group.name(), group.name(), kind)
+            );
         }
     }
 

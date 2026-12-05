@@ -31,9 +31,9 @@ required-features = ["self-signed"]
 [dependencies]
 bytes = "1.4.0"
 pem = "3.0.4"
-quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio"] }
-rcgen = { version = "0.14.5", default-features = false, optional = true }
-rustls = { version = "0.23.46", default-features = false }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rcgen = { version = "0.14.5", default-features = false, features = ["aws_lc_rs"], optional = true }
+rustls = { version = "0.23.47", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 rustls-native-certs = "0.8.0"
 rustls-pki-types = "1.13.2"
 sha2 = "0.11.0"
@@ -47,7 +47,7 @@ wtransport-proto = { version = "0.7.2", path = "../wtransport-proto", features =
 x509-parser = "0.18.1"
 
 # Version floors only, never used from code. quinn 0.11.12 accepts quinn-proto 0.11.18 and
-# any quinn-udp 0.5, and rustls 0.23.46 accepts rustls-webpki 0.103.14; the RustSec fixes
+# any quinn-udp 0.5, and rustls 0.23.47 accepts rustls-webpki 0.103.14; the RustSec fixes
 # need the versions below. Default features stay off so these add no features of their own.
 quinn-proto = { version = "0.11.19", default-features = false }
 quinn-udp = { version = "0.5.16", default-features = false }
@@ -64,14 +64,12 @@ tokio = { version = "1.28.1", default-features = false, features = ["rt-multi-th
 tracing-subscriber = { version = "0.3.17", features = ["env-filter"] }
 
 [features]
-default = ["self-signed", "ring"]
-aws-lc-rs = ["quinn/aws-lc-rs", "quinn/rustls-aws-lc-rs", "rustls/aws-lc-rs", "rcgen?/aws_lc_rs"]
+default = ["self-signed"]
 aws-lc-rs-fips = ["quinn/aws-lc-rs-fips", "quinn/rustls-aws-lc-rs-fips", "rustls/fips", "rcgen?/fips"]
 dangerous-configuration = []
 fips = ["aws-lc-rs-fips"]
 quinn = []
 quinn-log = ["quinn/log"]
-ring = ["quinn/ring", "quinn/rustls", "rustls/ring", "rcgen?/ring"]
 self-signed = ["dep:rcgen"]
 
 [lints]
